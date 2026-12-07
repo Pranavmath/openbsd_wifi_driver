@@ -223,6 +223,319 @@ struct rtwb_rf_reg_info {
 	uint16_t	curr_idx;
 };
 
+/*
+ * Current channel (struct rtw89_chan, the fields used so far). Until a
+ * channel is set it holds rtw89's default chandef: 2 GHz channel 1, 20 MHz
+ * (rtw89_get_default_chandef).
+ */
+struct rtwb_chan {
+	uint8_t		channel;	/* center channel */
+	uint8_t		primary_channel;
+	uint8_t		band_type;	/* enum rtw89_band */
+	uint8_t		band_width;	/* enum rtw89_bandwidth */
+	uint32_t	freq;		/* center frequency, MHz */
+	uint8_t		subband_type;	/* enum rtw89_subband */
+};
+
+/*
+ * Dynamic mechanism state (rtwb_dm.c). Only PHY_0 exists (no DBCC), so the
+ * per-BB contexts of rtw89 (struct rtw89_bb_ctx) are single members here.
+ */
+struct rtwb_phy_stat {			/* struct rtw89_phy_stat */
+	unsigned long	avg_thermal[RTWB_RF_PATH_NUM];	/* ewma_thermal */
+	uint8_t		last_thermal_max;
+};
+
+struct rtwb_env_monitor_info {		/* struct rtw89_env_monitor_info */
+	int		ccx_manual_ctrl;
+	int		ccx_ongoing;
+	uint8_t		ccx_rac_lv;
+	uint16_t	ccx_period;
+	uint8_t		ccx_unit_idx;
+	uint8_t		ifs_clm_app;
+	uint16_t	ifs_clm_mntr_time;
+	uint16_t	ifs_clm_th_l[RTW89_IFS_CLM_NUM];
+	uint16_t	ifs_clm_th_h[RTW89_IFS_CLM_NUM];
+};
+
+struct rtwb_agc_gaincode_set {		/* struct rtw89_agc_gaincode_set */
+	uint8_t		lna_idx;
+	uint8_t		tia_idx;
+	uint8_t		rxb_idx;
+};
+
+struct rtwb_dig_info {			/* struct rtw89_dig_info */
+	struct rtwb_agc_gaincode_set cur_gaincode;
+	struct rtwb_agc_gaincode_set force_gaincode;
+	int		bypass_dig;
+	int		force_gaincode_idx_en;
+	int		dyn_pd_th_en;
+	int		is_linked_pre;
+	uint8_t		dyn_igi_max;
+	uint8_t		dyn_igi_min;
+	uint8_t		dyn_pd_th_max;
+	uint8_t		dyn_pd_max_cnt;
+	uint8_t		pd_low_th_ofst;
+	uint8_t		igi_rssi;
+	uint8_t		igi_rssi_th[IGI_RSSI_TH_NUM];
+	uint16_t	fa_th[FA_TH_NUM];
+	uint32_t	bak_dig;
+};
+
+struct rtwb_cfo_tracking_info {		/* struct rtw89_cfo_tracking_info */
+	uint8_t		crystal_cap_default;
+	uint8_t		crystal_cap;
+	uint8_t		def_x_cap;
+	uint8_t		x_cap_ub;
+	uint8_t		x_cap_lb;
+	int8_t		x_cap_ofst;
+	int		is_adjust;
+	int		divergence_lock_en;
+	uint8_t		lock_cnt;
+	uint8_t		rtw89_multi_cfo_mode;
+	int		apply_compensation;
+	int32_t		residual_cfo_acc;
+	uint16_t	cfo_timer_ms;
+	int		cfo_trig_by_timer_en;
+	uint8_t		phy_cfo_trk_cnt;
+	uint8_t		phy_cfo_status;
+	uint8_t		cfo_ul_ofdma_acc_mode;
+};
+
+struct rtwb_phy_ul_tb_info {		/* struct rtw89_phy_ul_tb_info */
+	int		dyn_tb_tri_en;
+	uint8_t		def_if_bandedge;
+};
+
+/* Efuse RX gain calibration (struct rtw89_phy_efuse_gain, AX fields). */
+struct rtwb_phy_efuse_gain {
+	int		offset_valid;
+	int		comp_valid;
+	int8_t		offset[RTWB_RF_PATH_NUM][RTW89_GAIN_OFFSET_NR];
+	int8_t		offset_base;	/* PHY_0, S(8, 4) */
+	int8_t		rssi_base;	/* PHY_0, S(8, 4) */
+	int8_t		comp[RTWB_RF_PATH_NUM][RTW89_SUBBAND_NR];
+};
+
+/* Efuse RF trims (struct rtw89_power_trim_info, the 8852B fields). */
+struct rtwb_power_trim_info {
+	int		pg_thermal_trim;
+	int		pg_pa_bias_trim;
+	uint8_t		thermal_trim[RTWB_RF_PATH_NUM];
+	uint8_t		pa_bias_trim[RTWB_RF_PATH_NUM];
+};
+
+/* RF calibration state (rtwb_rfk.c). */
+struct rtwb_dack_info {			/* struct rtw89_dack_info */
+	int		dack_done;
+	uint8_t		msbk_d[RTW89_DACK_PATH_NR][RTW89_DACK_IDX_NR]
+			    [RTW89_DACK_MSBK_NR];
+	uint8_t		dadck_d[RTW89_DACK_PATH_NR][RTW89_DACK_IDX_NR];
+	uint16_t	addck_d[RTW89_DACK_PATH_NR][RTW89_DACK_IDX_NR];
+	uint16_t	biask_d[RTW89_DACK_PATH_NR][RTW89_DACK_IDX_NR];
+	uint32_t	dack_cnt;
+	int		addck_timeout[RTW89_DACK_PATH_NR];
+	int		dadck_timeout[RTW89_DACK_PATH_NR];
+	int		msbk_timeout[RTW89_DACK_PATH_NR];
+};
+
+struct rtwb_rfk {
+	struct rtwb_dack_info dack;
+	uint8_t		dpk_gs[RTW89_PHY_NUM];	/* rtw89_dpk_info.dpk_gs */
+	int		is_tssi_mode[RTWB_RF_PATH_NUM];
+};
+
+/*
+ * Wi-Fi/BT coexistence state (struct rtw89_btc, the fields used so far;
+ * rtwb_coex.c).
+ */
+struct rtwb_btc_ant_info {		/* struct rtw89_btc_ant_info */
+	uint8_t		type;		/* shared, dedicated */
+	uint8_t		num;
+	uint8_t		isolation;
+	uint8_t		single_pos;
+	uint8_t		diversity;
+	uint8_t		btg_pos;
+	uint8_t		stream_cnt;
+};
+
+struct rtwb_btc_module {		/* struct rtw89_btc_module */
+	struct rtwb_btc_ant_info ant;
+	uint8_t		rfe_type;
+	uint8_t		kt_ver;
+	uint8_t		kt_ver_adie;
+	uint8_t		bt_solo;
+	uint8_t		bt0_pos;	/* BTC_BT_* */
+	uint8_t		bt0_sw_type;
+	uint8_t		wa_type;
+};
+
+struct rtwb_btc_wl_rlink {		/* struct rtw89_btc_wl_role_info_v2 */
+	uint8_t		connected;
+	uint8_t		pid;
+	uint8_t		phy;
+	uint8_t		noa;
+	uint8_t		rf_band;
+	uint8_t		client_ps;
+	uint8_t		bw;
+	uint8_t		role;
+	uint8_t		ch;
+	uint32_t	noa_dur;
+};
+
+struct rtwb_btc_wl_role_info {		/* struct rtw89_btc_wl_role_info_v2 */
+	struct rtwb_btc_wl_rlink rlink[RTW89_PORT_NUM];
+	uint32_t	role_map;
+	uint8_t		connect_cnt;
+	uint8_t		link_mode;	/* BTC_WLINK_* */
+	uint8_t		link_mode_chg;
+	uint8_t		pta_req_band;
+	uint32_t	mrole_type;
+	uint32_t	mrole_noa_duration;
+	uint8_t		dbcc_en;
+	uint8_t		dbcc_chg;
+	uint8_t		dbcc_2g_phy;
+};
+
+struct rtwb_btc_wl_rfk_info {		/* struct rtw89_btc_wl_rfk_info */
+	uint8_t		state;		/* BTC_WRFK_* */
+	uint8_t		path_map;
+	uint8_t		phy_map;
+	uint8_t		band;
+	uint8_t		type;
+};
+
+struct rtwb_btc_wl_info {		/* struct rtw89_btc_wl_info */
+	struct rtwb_btc_wl_role_info role_info;
+	struct rtwb_btc_wl_rfk_info rfk_info;
+	uint8_t		coex_mode;	/* BTC_MODE_* */
+	uint8_t		rf_band_map[RTW89_PHY_NUM];
+	uint8_t		pta_req_mac;
+	/* status.map */
+	uint8_t		init_ok;
+	uint8_t		rf_off;
+	uint8_t		rf_off_pre;
+	uint8_t		lps;
+	uint8_t		lps_pre;
+	uint32_t	scbd;		/* scoreboard bits shown to BT */
+	int		scbd_chg;
+};
+
+struct rtwb_btc_bt_info {		/* struct rtw89_btc_bt_info */
+	uint32_t	scbd_c2h;	/* BT scoreboard as reported by firmware */
+	uint32_t	scbd;
+	uint32_t	ver_info_fw;
+	uint8_t		enable_now;
+	uint8_t		enable_last;
+	uint8_t		run_patch_code;
+	uint8_t		mbx_avl;
+	uint8_t		whql_test;
+	uint8_t		btg_type;
+	uint8_t		lna_constrain;
+	uint8_t		hi_lna_rx;
+	uint8_t		connect;
+	uint8_t		scan_rx_low_pri;
+	uint8_t		rf_band_map;
+	uint8_t		link_weight[BTC_BT_BMAX];
+	/* link_info */
+	uint8_t		link_cnt_now;
+	uint8_t		a2dp_exist;
+	uint8_t		a2dp_play_latency;
+	uint8_t		hfp_exist;
+	uint8_t		hid_exist;
+	uint8_t		pan_exist;
+};
+
+struct rtwb_btc_gnt {			/* struct rtw89_mac_ax_gnt */
+	uint8_t		gnt_bt_sw_en;
+	uint8_t		gnt_bt;
+	uint8_t		gnt_wl_sw_en;
+	uint8_t		gnt_wl;
+};
+
+struct rtwb_btc_fbtc_tdma {		/* struct rtw89_btc_fbtc_tdma */
+	uint8_t		type;
+	uint8_t		rxflctrl;
+	uint8_t		txflctrl;
+	uint8_t		bind;
+	uint8_t		leak_n;
+	uint8_t		ext_ctrl;
+	uint8_t		rxflctrl_role;
+	uint8_t		option_ctrl;
+} __packed;
+
+struct rtwb_btc_fbtc_slot {		/* struct rtw89_btc_fbtc_slot, host order */
+	uint16_t	dur;
+	uint32_t	cxtbl;
+	uint16_t	cxtype;
+} __packed;
+
+struct rtwb_btc_bind_info {		/* struct rtw89_btc_bind_info */
+	uint8_t		rf_band;
+	uint8_t		wl_hwb_sel;
+	uint8_t		bt_sel;
+	uint8_t		wl_link_mode;
+	uint8_t		bt_link_weight;
+};
+
+struct rtwb_btc_wl_tx_limit_para {	/* struct rtw89_btc_wl_tx_limit_para */
+	uint8_t		enable;
+	uint32_t	tx_time;
+	uint32_t	tx_retry;
+};
+
+struct rtwb_btc_dm {			/* struct rtw89_btc_dm */
+	struct rtwb_btc_fbtc_tdma tdma;
+	struct rtwb_btc_fbtc_tdma tdma_now;
+	struct rtwb_btc_fbtc_slot slot[CXST_MAX];
+	struct rtwb_btc_fbtc_slot slot_now[CXST_MAX];
+	struct rtwb_btc_bind_info tdd_bind;
+	struct rtwb_btc_bind_info fdd_bind;
+	struct rtwb_btc_gnt gnt_set[RTW89_PHY_NUM];
+	struct rtwb_btc_wl_tx_limit_para wl_tx_limit;
+	uint32_t	set_ant_path;
+	uint32_t	wl_tx_power[RTW89_PHY_NUM];
+	uint8_t		run_reason;	/* BTC_RSN_* */
+	uint8_t		run_action;	/* BTC_ACT_* */
+	uint8_t		wl_only;
+	uint8_t		bt_only;
+	uint8_t		tdd_en;
+	uint8_t		fdd_en;
+	uint8_t		out_of_band;
+	uint8_t		freerun;
+	uint8_t		freerun_chk;
+	uint8_t		fddt_train;
+	uint8_t		trx_para_level;
+	uint8_t		lps_ctrl_scbd;
+	uint8_t		lps_ctrl_change;
+	uint8_t		tdma_instant_excute;
+	uint8_t		wl_btg_rx;
+	uint8_t		wl_pre_agc;
+	uint8_t		wl_pre_agc_rb;
+};
+
+struct rtwb_btc_ctrl {			/* struct rtw89_btc_ctrl */
+	uint8_t		manual;
+	uint8_t		igno_bt;
+	uint8_t		always_freerun;
+};
+
+struct rtwb_btc {
+	struct rtwb_btc_module mdinfo;
+	struct rtwb_btc_wl_info wl;
+	struct rtwb_btc_bt_info bt0;
+	struct rtwb_btc_dm dm;
+	struct rtwb_btc_ctrl ctrl;
+	uint8_t		ant_type;
+	uint8_t		btg_pos;
+	uint8_t		update_policy_force;
+	uint8_t		btc_ctrl_lps;
+	uint32_t	rpt_en_map;
+	uint16_t	policy_type;
+	uint16_t	policy_len;
+	uint8_t		policy[RTW89_BTC_POLICY_MAXLEN];
+};
+
 struct rtwb_softc {
 	struct device		sc_dev;
 
@@ -236,6 +549,7 @@ struct rtwb_softc {
 	int			sc_flags;
 #define RTWB_F_POWERON		0x0001
 #define RTWB_F_PROBE_DONE	0x0002
+#define RTWB_F_FW_RDY		0x0004	/* firmware running */
 
 	uint8_t			sc_cv;		/* chip cut version */
 	uint8_t			sc_acv;		/* analog cut version */
@@ -262,6 +576,24 @@ struct rtwb_softc {
 
 	/* PHY (rtwb_phy.c) */
 	struct rtwb_bb_gain_info sc_bb_gain;
+	struct rtwb_chan	sc_chan;
+
+	/* Efuse-derived PHY calibration (rtwb_efuse.c) */
+	struct rtwb_phy_efuse_gain sc_efuse_gain;
+	struct rtwb_power_trim_info sc_pwr_trim;
+
+	/* Dynamic mechanisms (rtwb_dm.c) */
+	struct rtwb_phy_stat	sc_phystat;
+	struct rtwb_env_monitor_info sc_env_monitor;
+	struct rtwb_dig_info	sc_dig;
+	struct rtwb_cfo_tracking_info sc_cfo;
+	struct rtwb_phy_ul_tb_info sc_ul_tb;
+
+	/* RF calibration (rtwb_rfk.c) */
+	struct rtwb_rfk		sc_rfk;
+
+	/* Wi-Fi/BT coexistence (rtwb_coex.c) */
+	struct rtwb_btc		sc_btc;
 };
 
 #define DEVNAME(sc)	((sc)->sc_dev.dv_xname)
@@ -277,24 +609,43 @@ struct rtwb_softc {
 #define FIELD_PREP(_m, _v)	(((_v) << (__builtin_ctz(_m))) & (_m))
 #define FIELD_PREP_CONST(_m, _v)	FIELD_PREP(_m, _v)
 
+/* rtw89 core.h */
+#define RTW89_FW_VER_CODE(major, minor, sub, idx)	\
+	(((major) << 24) | ((minor) << 16) | ((sub) << 8) | (idx))
+
 /*
  * MMIO accessors, mirroring rtw89_{read,write}{8,16,32}[_set,_clr,_mask].
+ * As in rtw89_pci_ops_read{8,16,32}, reads in the CMAC range are aligned
+ * 32-bit reads (rtwb_pci_read32_cmac).
  */
+#define RTWB_ACCESS_CMAC(reg)	\
+	((reg) >= R_AX_CMAC_REG_START && (reg) <= R_AX_CMAC_REG_END)
+
+uint32_t rtwb_pci_read32_cmac(struct rtwb_softc *, uint32_t);
+
 static inline uint32_t
 rtwb_read32(struct rtwb_softc *sc, uint32_t reg)
 {
+	if (RTWB_ACCESS_CMAC(reg))
+		return rtwb_pci_read32_cmac(sc, reg);
 	return bus_space_read_4(sc->sc_st, sc->sc_sh, reg);
 }
 
 static inline uint16_t
 rtwb_read16(struct rtwb_softc *sc, uint32_t reg)
 {
+	if (RTWB_ACCESS_CMAC(reg))
+		return rtwb_pci_read32_cmac(sc, reg & ~0x3) >>
+		    ((reg & 0x3) * 8);
 	return bus_space_read_2(sc->sc_st, sc->sc_sh, reg);
 }
 
 static inline uint8_t
 rtwb_read8(struct rtwb_softc *sc, uint32_t reg)
 {
+	if (RTWB_ACCESS_CMAC(reg))
+		return rtwb_pci_read32_cmac(sc, reg & ~0x3) >>
+		    ((reg & 0x3) * 8);
 	return bus_space_read_1(sc->sc_st, sc->sc_sh, reg);
 }
 
@@ -444,7 +795,14 @@ void	rtwb_mac_disable_cpu(struct rtwb_softc *);
 int	rtwb_mac_enable_cpu(struct rtwb_softc *, uint8_t, int);
 int	rtwb_mac_fwdl_check_path_ready(struct rtwb_softc *, int);
 int	rtwb_mac_reset_bb_rf(struct rtwb_softc *);
+int	rtwb_mac_check_cmac_en(struct rtwb_softc *);
 int	rtwb_mac_txpwr_write32(struct rtwb_softc *, uint32_t, uint32_t);
+int	rtwb_mac_stop_sch_tx(struct rtwb_softc *, uint32_t *);
+int	rtwb_mac_resume_sch_tx(struct rtwb_softc *, uint32_t);
+int	rtwb_mac_txpwr_write32_mask(struct rtwb_softc *, uint32_t, uint32_t,
+	    uint32_t);
+int	rtwb_mac_cfg_ppdu_status(struct rtwb_softc *, int);
+void	rtwb_mac_update_rts_threshold(struct rtwb_softc *);
 
 /* rtwb_pci.c */
 int	rtwb_pci_alloc(struct rtwb_softc *);
@@ -460,6 +818,8 @@ int	rtwb_fw_setup_phycap(struct rtwb_softc *);
 int	rtwb_fw_h2c_send(struct rtwb_softc *, uint8_t, uint8_t, uint8_t, int,
 	    int, const void *, size_t);
 int	rtwb_fw_h2c_set_ofld_cfg(struct rtwb_softc *);
+int	rtwb_fw_msg_reg(struct rtwb_softc *, uint8_t, int, uint32_t *,
+	    uint8_t *, uint32_t *);
 int	rtwb_fw_h2c_rf_reg(struct rtwb_softc *, const struct rtwb_rf_reg_info *,
 	    uint16_t, uint8_t);
 
@@ -469,6 +829,21 @@ int	rtwb_phy_write_rf_v1(struct rtwb_softc *, int, uint32_t, uint32_t,
 	    uint32_t);
 int	rtwb_phy_init_bb_reg(struct rtwb_softc *);
 int	rtwb_phy_init_rf_reg(struct rtwb_softc *);
+int	rtwb_phy_init_rf_nctl(struct rtwb_softc *);
+
+/* rtwb_dm.c */
+void	rtwb_phy_dm_init(struct rtwb_softc *);
+void	rtwb_phy_ctrl_btg_bt_rx(struct rtwb_softc *, int);
+void	rtwb_phy_set_gain_offset(struct rtwb_softc *, uint8_t);
+
+/* rtwb_coex.c */
+void	rtwb_coex_init(struct rtwb_softc *);
+void	rtwb_coex_ntfy_init(struct rtwb_softc *, uint8_t);
+void	rtwb_coex_ntfy_wl_rfk(struct rtwb_softc *, uint8_t, uint8_t, uint8_t);
+uint8_t	rtwb_coex_phymap(struct rtwb_softc *, int, uint8_t);
+
+/* rtwb_rfk.c */
+void	rtwb_rfk_init(struct rtwb_softc *);
 
 /* rtwb_efuse.c */
 int	rtwb_efuse_read_fw_secure(struct rtwb_softc *);

@@ -378,7 +378,7 @@ rtwb_mac_power_off(struct rtwb_softc *sc)
 	if (error)
 		return error;
 
-	sc->sc_flags &= ~RTWB_F_POWERON;
+	sc->sc_flags &= ~(RTWB_F_POWERON | RTWB_F_FW_RDY);
 	rtwb_mac_update_scoreboard(sc, MAC_AX_NOTIFY_PWR_MAJOR);
 	return 0;
 }
@@ -832,6 +832,8 @@ rtwb_mac_dmac_pre_init(struct rtwb_softc *sc)
 void
 rtwb_mac_disable_cpu(struct rtwb_softc *sc)
 {
+	sc->sc_flags &= ~RTWB_F_FW_RDY;
+
 	rtwb_write32_clr(sc, R_AX_PLATFORM_ENABLE, B_AX_WCPU_EN);
 	rtwb_write32_clr(sc, R_AX_WCPU_FW_CTRL, B_AX_WCPU_FWDL_EN |
 	    B_AX_H2C_PATH_RDY | B_AX_FWDL_PATH_RDY);
@@ -1089,7 +1091,7 @@ rtwb_mac_dmac_init(struct rtwb_softc *sc)
 }
 
 /* rtw89_mac_check_mac_en_ax(MAC_0, RTW89_CMAC_SEL) */
-static int
+int
 rtwb_mac_check_cmac_en(struct rtwb_softc *sc)
 {
 	uint32_t v = rtwb_read32(sc, R_AX_CMAC_FUNC_EN);
@@ -1097,6 +1099,66 @@ rtwb_mac_check_cmac_en(struct rtwb_softc *sc)
 	if (v == RTW89_R32_EA || v == RTW89_R32_DEAD || !(v & B_AX_CMAC_EN))
 		return EIO;
 	return 0;
+}
+
+/* rtw89_hw_sch_tx_en_h2c (band 0) */
+static int
+rtwb_hw_sch_tx_en_h2c(struct rtwb_softc *sc, uint16_t tx_en, uint16_t mask)
+{
+	uint32_t h2c[4] = { 0 }, c2h[4];
+	uint8_t func;
+	int error;
+
+	/* struct rtw89_h2creg_sch_tx_en: two words, header included. */
+	h2c[0] = FIELD_PREP(RTW89_H2CREG_SCH_TX_EN_W0_EN, tx_en);
+	h2c[1] = FIELD_PREP(RTW89_H2CREG_SCH_TX_EN_W1_MASK, mask) |
+	    FIELD_PREP(RTW89_H2CREG_SCH_TX_EN_W1_BAND, 0);
+	error = rtwb_fw_msg_reg(sc, RTW89_FWCMD_H2CREG_FUNC_SCH_TX_EN,
+	    2 * sizeof(uint32_t) - RTW89_H2CREG_HDR_LEN, h2c, &func, c2h);
+	if (error)
+		return error;
+	if (func != RTW89_FWCMD_C2HREG_FUNC_TX_PAUSE_RPT)
+		return EINVAL;
+	return 0;
+}
+
+/* rtw89_set_hw_sch_tx_en (MAC_0) */
+static int
+rtwb_set_hw_sch_tx_en(struct rtwb_softc *sc, uint16_t tx_en,
+    uint16_t tx_en_mask)
+{
+	uint16_t val;
+	int error;
+
+	if ((error = rtwb_mac_check_cmac_en(sc)) != 0)
+		return error;
+
+	if (sc->sc_flags & RTWB_F_FW_RDY)
+		return rtwb_hw_sch_tx_en_h2c(sc, tx_en, tx_en_mask);
+
+	val = rtwb_read16(sc, R_AX_CTN_TXEN);
+	val = (val & ~tx_en_mask) | (tx_en & tx_en_mask);
+	rtwb_write16(sc, R_AX_CTN_TXEN, val);
+	return 0;
+}
+
+/*
+ * rtw89_mac_stop_sch_tx (MAC_0, RTW89_SCH_TX_SEL_ALL, the only selector
+ * used so far): stop the TX scheduler, returning the previous enables.
+ */
+int
+rtwb_mac_stop_sch_tx(struct rtwb_softc *sc, uint32_t *tx_en)
+{
+	*tx_en = rtwb_read16(sc, R_AX_CTN_TXEN);
+
+	return rtwb_set_hw_sch_tx_en(sc, 0, B_AX_CTN_TXEN_ALL_MASK);
+}
+
+/* rtw89_mac_resume_sch_tx (MAC_0) */
+int
+rtwb_mac_resume_sch_tx(struct rtwb_softc *sc, uint32_t tx_en)
+{
+	return rtwb_set_hw_sch_tx_en(sc, tx_en, B_AX_CTN_TXEN_ALL_MASK);
 }
 
 /* scheduler_init_ax */
@@ -1593,4 +1655,76 @@ rtwb_mac_txpwr_write32(struct rtwb_softc *sc, uint32_t reg_base,
 		return error;
 	rtwb_write32(sc, cr, val);
 	return 0;
+}
+
+/* rtw89_mac_txpwr_write32_mask(rtwdev, RTW89_PHY_0, ...) */
+int
+rtwb_mac_txpwr_write32_mask(struct rtwb_softc *sc, uint32_t reg_base,
+    uint32_t mask, uint32_t val)
+{
+	uint32_t cr;
+	int error;
+
+	if ((error = rtwb_mac_get_txpwr_cr(sc, reg_base, &cr)) != 0)
+		return error;
+	rtwb_write32_mask(sc, cr, mask, val);
+	return 0;
+}
+
+/*
+ * rtw89_mac_cfg_ppdu_status_bands -> rtw89_mac_cfg_ppdu_status_ax (MAC_0;
+ * DBCC is never enabled). Their siblings rtw89_mac_set_edcca_mode_bands
+ * and rtw89_mac_cfg_phy_rpt_bands do nothing on AX chips (no
+ * set_edcca_mode / cfg_phy_rpt hooks in rtw89_mac_gen_ax).
+ */
+int
+rtwb_mac_cfg_ppdu_status(struct rtwb_softc *sc, int enable)
+{
+	int error;
+
+	if ((error = rtwb_mac_check_cmac_en(sc)) != 0)
+		return error;
+
+	if (!enable) {
+		rtwb_write32_clr(sc, R_AX_PPDU_STAT, B_AX_PPDU_STAT_RPT_EN);
+		return 0;
+	}
+
+	rtwb_write32(sc, R_AX_PPDU_STAT, B_AX_PPDU_STAT_RPT_EN |
+	    B_AX_APP_MAC_INFO_RPT | B_AX_APP_PLCP_HDR_RPT |
+	    B_AX_PPDU_STAT_RPT_CRC32);
+	rtwb_write32_mask(sc, R_AX_HW_RPT_FWD, B_AX_FWD_PPDU_STAT_MASK,
+	    RTW89_PRPT_DEST_HOST);
+	return 0;
+}
+
+/*
+ * rtw89_mac_update_rts_threshold (MAC_0). rtw89 takes the threshold from
+ * wiphy->rts_threshold, which is (u32)-1 ("off") unless userspace sets
+ * one; nothing sets one here, so the defaults apply.
+ */
+void
+rtwb_mac_update_rts_threshold(struct rtwb_softc *sc)
+{
+#define MAC_AX_TIME_TH_SH	5
+#define MAC_AX_LEN_TH_SH	4
+#define MAC_AX_TIME_TH_MAX	255
+#define MAC_AX_LEN_TH_MAX	255
+#define MAC_AX_TIME_TH_DEF	88
+#define MAC_AX_LEN_TH_DEF	4080
+	uint32_t time_th = MAC_AX_TIME_TH_DEF;
+	uint32_t len_th = MAC_AX_LEN_TH_DEF;
+
+	time_th = MIN(time_th >> MAC_AX_TIME_TH_SH, MAC_AX_TIME_TH_MAX);
+	len_th = MIN(len_th >> MAC_AX_LEN_TH_SH, MAC_AX_LEN_TH_MAX);
+
+	rtwb_write16_mask(sc, R_AX_AGG_LEN_HT_0, B_AX_RTS_TXTIME_TH_MASK,
+	    time_th);
+	rtwb_write16_mask(sc, R_AX_AGG_LEN_HT_0, B_AX_RTS_LEN_TH_MASK, len_th);
+#undef MAC_AX_TIME_TH_SH
+#undef MAC_AX_LEN_TH_SH
+#undef MAC_AX_TIME_TH_MAX
+#undef MAC_AX_LEN_TH_MAX
+#undef MAC_AX_TIME_TH_DEF
+#undef MAC_AX_LEN_TH_DEF
 }

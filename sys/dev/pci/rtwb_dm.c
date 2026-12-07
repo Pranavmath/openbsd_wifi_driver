@@ -1,0 +1,981 @@
+/*	$OpenBSD$	*/
+
+/*
+ * Copyright (c) 2026 The rtwb authors
+ *
+ * Permission to use, copy, modify, and distribute this software for any
+ * purpose with or without fee is hereby granted, provided that the above
+ * copyright notice and this permission notice appear in all copies.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+ * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+ * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+ * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+ * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+ */
+
+/*
+ * Baseband dynamic mechanisms and their init (rtw89 phy.c
+ * rtw89_phy_dm_init, rtw8852b_common.c).
+ *
+ * Only the 8852B paths are here: an AX chip with two RF paths, no DBCC
+ * (so only PHY_0), no noise monitor (support_noise), no antenna
+ * diversity (rf_path_num != 1), no IGI control (support_igi is 8852A
+ * only), no BB wrapper or channel info blocks (AX phy_def hooks NULL).
+ */
+
+#include <sys/param.h>
+#include <sys/systm.h>
+#include <sys/device.h>
+
+#include <machine/bus.h>
+
+#include <net/if.h>
+#include <netinet/in.h>
+#include <netinet/if_ether.h>
+
+#include <dev/pci/pcivar.h>
+
+#include <dev/pci/if_rtwbreg.h>
+#include <dev/pci/if_rtwbvar.h>
+
+/* DECLARE_EWMA(thermal, 4, 4) */
+#define EWMA_THERMAL_PRECISION	4
+#define EWMA_THERMAL_WEIGHT_RCP	2	/* ilog2(4) */
+
+static void
+rtwb_ewma_thermal_add(unsigned long *internal, unsigned long val)
+{
+	unsigned long v = *internal;
+
+	*internal = v ? (((v << EWMA_THERMAL_WEIGHT_RCP) - v) +
+	    (val << EWMA_THERMAL_PRECISION)) >> EWMA_THERMAL_WEIGHT_RCP :
+	    (val << EWMA_THERMAL_PRECISION);
+}
+
+/* rtw8852bx_get_thermal (__rtw8852bx_get_thermal) */
+static uint8_t
+rtwb_dm_get_thermal(struct rtwb_softc *sc, int rf_path)
+{
+	if (sc->sc_rfk.is_tssi_mode[rf_path]) {
+		uint32_t addr = 0x1c10 + (rf_path << 13);
+
+		return rtwb_phy_read32_mask(sc, addr, 0x3F000000);
+	}
+
+	rtwb_phy_write_rf_v1(sc, rf_path, RR_TM, RR_TM_TRI, 0x1);
+	rtwb_phy_write_rf_v1(sc, rf_path, RR_TM, RR_TM_TRI, 0x0);
+	rtwb_phy_write_rf_v1(sc, rf_path, RR_TM, RR_TM_TRI, 0x1);
+
+	delay(200);
+
+	return rtwb_phy_read_rf_v1(sc, rf_path, RR_TM, RR_TM_VAL);
+}
+
+/* rtw89_phy_stat_thermal_update */
+static void
+rtwb_dm_stat_thermal_update(struct rtwb_softc *sc)
+{
+	struct rtwb_phy_stat *phystat = &sc->sc_phystat;
+	uint8_t th, th_max = 0;
+	int i;
+
+	for (i = 0; i < RTWB_RF_PATH_NUM; i++) {
+		th = rtwb_dm_get_thermal(sc, i);
+		if (th)
+			rtwb_ewma_thermal_add(&phystat->avg_thermal[i], th);
+
+		th_max = MAX(th_max, th);
+	}
+
+	phystat->last_thermal_max = th_max;
+}
+
+/*
+ * rtw89_phy_stat_init. The RX packet statistics, beacon RSSI and path
+ * difference averages it also resets belong to the RX path and are not
+ * kept yet; thermal protection (hal.thermal_prot_lv) is not ported.
+ */
+static void
+rtwb_dm_stat_init(struct rtwb_softc *sc)
+{
+	struct rtwb_phy_stat *phystat = &sc->sc_phystat;
+	int i;
+
+	for (i = 0; i < RTWB_RF_PATH_NUM; i++)
+		phystat->avg_thermal[i] = 0;	/* ewma_thermal_init */
+
+	rtwb_dm_stat_thermal_update(sc);
+}
+
+/* rtw8852bx_bb_macid_ctrl_init (PHY_0) */
+static void
+rtwb_dm_bb_macid_ctrl_init(struct rtwb_softc *sc)
+{
+	uint32_t addr;
+
+	for (addr = R_AX_PWR_MACID_LMT_TABLE0;
+	    addr <= R_AX_PWR_MACID_LMT_TABLE127; addr += 4)
+		rtwb_mac_txpwr_write32(sc, addr, 0);
+}
+
+/* rtw8852bx_bb_sethw (__rtw8852bx_bb_sethw) */
+static void
+rtwb_dm_bb_sethw(struct rtwb_softc *sc)
+{
+	struct rtwb_phy_efuse_gain *gain = &sc->sc_efuse_gain;
+
+	rtwb_phy_write32_clr(sc, R_P0_EN_SOUND_WO_NDP, B_P0_EN_SOUND_WO_NDP);
+	rtwb_phy_write32_clr(sc, R_P1_EN_SOUND_WO_NDP, B_P1_EN_SOUND_WO_NDP);
+
+	rtwb_dm_bb_macid_ctrl_init(sc);
+
+	/* read these registers after loading BB parameters */
+	gain->offset_base =
+	    rtwb_phy_read32_mask(sc, R_P0_RPL1, B_P0_RPL1_BIAS_MASK);
+	gain->rssi_base =
+	    rtwb_phy_read32_mask(sc, R_P1_RPL1, B_P0_RPL1_BIAS_MASK);
+}
+
+/* rtw89_phy_ccx_top_setting_init (rtw89_ccx_regs_ax) */
+static void
+rtwb_dm_ccx_top_setting_init(struct rtwb_softc *sc)
+{
+	struct rtwb_env_monitor_info *env = &sc->sc_env_monitor;
+
+	env->ccx_manual_ctrl = 0;
+	env->ccx_ongoing = 0;
+	env->ccx_rac_lv = RTW89_RAC_RELEASE;
+	env->ccx_period = 0;
+	env->ccx_unit_idx = RTW89_CCX_32_US;
+
+	rtwb_phy_write32_mask(sc, R_CCX, B_CCX_EN_MSK, 1);
+	rtwb_phy_write32_mask(sc, R_CCX, B_CCX_TRIG_OPT_MSK, 1);
+	rtwb_phy_write32_mask(sc, R_CCX, B_MEASUREMENT_TRIG_MSK, 1);
+	rtwb_phy_write32_mask(sc, R_CCX, B_CCX_EDCCA_OPT_MSK,
+	    RTW89_CCX_EDCCA_BW20_0);
+}
+
+/* rtw89_phy_ccx_us_to_idx: ilog2(CCX_US_BASE_RATIO) is 2. */
+static uint16_t
+rtwb_dm_ccx_us_to_idx(struct rtwb_softc *sc, uint32_t time_us)
+{
+	return time_us >> (2 + sc->sc_env_monitor.ccx_unit_idx);
+}
+
+/*
+ * rtw89_phy_ifs_clm_th_update_check. Only the fixed-threshold
+ * applications exist here; RTW89_IFS_CLM_DBG_MANUAL is a debugfs knob.
+ */
+static int
+rtwb_dm_ifs_clm_th_update_check(struct rtwb_softc *sc, uint8_t ifs_clm_app)
+{
+	struct rtwb_env_monitor_info *env = &sc->sc_env_monitor;
+	uint16_t *ifs_th_l = env->ifs_clm_th_l;
+	uint16_t *ifs_th_h = env->ifs_clm_th_h;
+	uint32_t ifs_th0_us = 0, ifs_th_times = 0;
+	uint32_t ifs_th_h_us[RTW89_IFS_CLM_NUM] = { 0 };
+	int i;
+
+	if (env->ifs_clm_app == ifs_clm_app)
+		return 0;
+
+	switch (ifs_clm_app) {
+	case RTW89_IFS_CLM_INIT:
+	case RTW89_IFS_CLM_BACKGROUND:
+	case RTW89_IFS_CLM_ACS:
+	case RTW89_IFS_CLM_DBG:
+	case RTW89_IFS_CLM_DIG:
+	case RTW89_IFS_CLM_TDMA_DIG:
+		ifs_th0_us = IFS_CLM_TH0_UPPER;
+		ifs_th_times = IFS_CLM_TH_MUL;
+		break;
+	default:
+		break;
+	}
+
+	/*
+	 * Set sampling threshold for 4 different regions, unit in idx_cnt.
+	 * low[i] = high[i-1] + 1
+	 * high[i] = high[i-1] * ifs_th_times
+	 */
+	ifs_th_l[IFS_CLM_TH_START_IDX] = 0;
+	ifs_th_h_us[IFS_CLM_TH_START_IDX] = ifs_th0_us;
+	ifs_th_h[IFS_CLM_TH_START_IDX] = rtwb_dm_ccx_us_to_idx(sc, ifs_th0_us);
+	for (i = 1; i < RTW89_IFS_CLM_NUM; i++) {
+		ifs_th_l[i] = ifs_th_h[i - 1] + 1;
+		ifs_th_h_us[i] = ifs_th_h_us[i - 1] * ifs_th_times;
+		ifs_th_h[i] = rtwb_dm_ccx_us_to_idx(sc, ifs_th_h_us[i]);
+	}
+	return 1;
+}
+
+/* rtw89_phy_ifs_clm_set_th_reg */
+static void
+rtwb_dm_ifs_clm_set_th_reg(struct rtwb_softc *sc)
+{
+	struct rtwb_env_monitor_info *env = &sc->sc_env_monitor;
+
+	rtwb_phy_write32_mask(sc, R_IFS_T1, B_IFS_T1_TH_LOW_MSK,
+	    env->ifs_clm_th_l[0]);
+	rtwb_phy_write32_mask(sc, R_IFS_T2, B_IFS_T2_TH_LOW_MSK,
+	    env->ifs_clm_th_l[1]);
+	rtwb_phy_write32_mask(sc, R_IFS_T3, B_IFS_T3_TH_LOW_MSK,
+	    env->ifs_clm_th_l[2]);
+	rtwb_phy_write32_mask(sc, R_IFS_T4, B_IFS_T4_TH_LOW_MSK,
+	    env->ifs_clm_th_l[3]);
+
+	rtwb_phy_write32_mask(sc, R_IFS_T1, B_IFS_T1_TH_HIGH_MSK,
+	    env->ifs_clm_th_h[0]);
+	rtwb_phy_write32_mask(sc, R_IFS_T2, B_IFS_T2_TH_HIGH_MSK,
+	    env->ifs_clm_th_h[1]);
+	rtwb_phy_write32_mask(sc, R_IFS_T3, B_IFS_T3_TH_HIGH_MSK,
+	    env->ifs_clm_th_h[2]);
+	rtwb_phy_write32_mask(sc, R_IFS_T4, B_IFS_T4_TH_HIGH_MSK,
+	    env->ifs_clm_th_h[3]);
+}
+
+/* rtw89_phy_ifs_clm_setting_init */
+static void
+rtwb_dm_ifs_clm_setting_init(struct rtwb_softc *sc)
+{
+	struct rtwb_env_monitor_info *env = &sc->sc_env_monitor;
+
+	env->ifs_clm_app = RTW89_IFS_CLM_BACKGROUND;
+	env->ifs_clm_mntr_time = 0;
+
+	if (rtwb_dm_ifs_clm_th_update_check(sc, RTW89_IFS_CLM_INIT))
+		rtwb_dm_ifs_clm_set_th_reg(sc);
+
+	rtwb_phy_write32_mask(sc, R_IFS_COUNTER, B_IFS_COLLECT_EN, 1);
+	rtwb_phy_write32_mask(sc, R_IFS_T1, B_IFS_T1_EN_MSK, 1);
+	rtwb_phy_write32_mask(sc, R_IFS_T2, B_IFS_T2_EN_MSK, 1);
+	rtwb_phy_write32_mask(sc, R_IFS_T3, B_IFS_T3_EN_MSK, 1);
+	rtwb_phy_write32_mask(sc, R_IFS_T4, B_IFS_T4_EN_MSK, 1);
+}
+
+/* rtw89_phy_env_monitor_init (__rtw89_phy_env_monitor_init) */
+static void
+rtwb_dm_env_monitor_init(struct rtwb_softc *sc)
+{
+	rtwb_dm_ccx_top_setting_init(sc);
+	rtwb_dm_ifs_clm_setting_init(sc);
+}
+
+/*
+ * rtw89_physts_ie_page_valid + rtw89_phy_get_ie_bitmap_addr: AX chips
+ * have no EHT page, and the pages after RSVD_9 move down by one.
+ */
+static int
+rtwb_dm_physts_ie_bitmap_addr(int ie_page, uint32_t *addr)
+{
+	if (ie_page >= RTW89_PHYSTS_BITMAP_NUM || ie_page == RTW89_RSVD_9)
+		return 0;
+	else if (ie_page > RTW89_RSVD_9 && ie_page < RTW89_EHT_PKT)
+		ie_page -= 1;
+
+	if (ie_page == RTW89_EHT_PKT)
+		return 0;
+
+	*addr = R_PHY_STS_BITMAP_ADDR_START + (ie_page << 2);
+	return 1;
+}
+
+/*
+ * rtw89_physts_parsing_init (PHY_0). The interface is never in monitor
+ * mode here, so the monitor-mode IEs are not added.
+ */
+static void
+rtwb_dm_physts_parsing_init(struct rtwb_softc *sc)
+{
+	uint32_t addr, val;
+	int i;
+
+	/* rtw89_physts_enable_fail_report(false) */
+	rtwb_phy_write32_set(sc, R_PLCP_HISTOGRAM, B_STS_DIS_TRIG_BY_FAIL);
+	rtwb_phy_write32_set(sc, R_PLCP_HISTOGRAM, B_STS_DIS_TRIG_BY_BRK);
+
+	/* rtw89_physts_enable_hdr_2 does nothing on AX chips. */
+
+	for (i = 0; i < RTW89_PHYSTS_BITMAP_NUM; i++) {
+		if (i == RTW89_RSVD_9 || i == RTW89_EHT_PKT)
+			continue;
+		if (!rtwb_dm_physts_ie_bitmap_addr(i, &addr))
+			continue;
+
+		val = rtwb_phy_read32(sc, addr);
+		if (i == RTW89_HE_MU || i == RTW89_VHT_MU) {
+			val |= BIT(RTW89_PHYSTS_IE13_DL_MU_DEF);
+		} else if (i == RTW89_TRIG_BASE_PPDU) {
+			val |= BIT(RTW89_PHYSTS_IE13_DL_MU_DEF) |
+			    BIT(RTW89_PHYSTS_IE01_CMN_OFDM);
+		} else if (i >= RTW89_CCK_PKT) {
+			val &= ~(GENMASK(RTW89_PHYSTS_IE07_CMN_EXT_PATH_D,
+			    RTW89_PHYSTS_IE04_CMN_EXT_PATH_A));
+
+			if (i == RTW89_CCK_PKT)
+				val |= BIT(RTW89_PHYSTS_IE01_CMN_OFDM);
+			else if (i >= RTW89_HT_PKT)
+				val |= BIT(
+				    RTW89_PHYSTS_IE20_DBG_OFDM_FD_USER_SEG_0);
+		}
+
+		/* rtw89_physts_set_ie_bitmap */
+		rtwb_phy_write32_mask(sc, addr, MASKDWORD, val);
+	}
+}
+
+/* rtw89_phy_dig_para_reset */
+static void
+rtwb_dm_dig_para_reset(struct rtwb_softc *sc)
+{
+	struct rtwb_dig_info *dig = &sc->sc_dig;
+
+	dig->cur_gaincode.lna_idx = LNA_IDX_MAX;
+	dig->cur_gaincode.tia_idx = TIA_IDX_MAX;
+	dig->cur_gaincode.rxb_idx = RXB_IDX_MAX;
+	dig->force_gaincode.lna_idx = LNA_IDX_MAX;
+	dig->force_gaincode.tia_idx = TIA_IDX_MAX;
+	dig->force_gaincode.rxb_idx = RXB_IDX_MAX;
+
+	dig->dyn_igi_max = 0x5a;	/* igi_max_performance_mode */
+	dig->dyn_igi_min = 0x20;	/* dynamic_igi_min */
+	dig->dyn_pd_th_max = 0;		/* dynamic_pd_threshold_max */
+	dig->dyn_pd_max_cnt = 0;
+	dig->pd_low_th_ofst = 16;	/* pd_low_th_offset */
+	dig->is_linked_pre = 0;
+}
+
+/* rtw89_phy_dig_cal_under_region (AX) */
+static uint8_t
+rtwb_dm_dig_cal_under_region(struct rtwb_softc *sc)
+{
+	uint8_t under_region = sc->sc_dig.pd_low_th_ofst;
+
+	under_region += PD_TH_SB_FLTR_CMP_VAL;
+
+	switch (sc->sc_chan.band_width) {
+	case RTW89_CHANNEL_WIDTH_40:
+		under_region += PD_TH_BW40_CMP_VAL;
+		break;
+	case RTW89_CHANNEL_WIDTH_80:
+		under_region += PD_TH_BW80_CMP_VAL;
+		break;
+	case RTW89_CHANNEL_WIDTH_160:
+		under_region += PD_TH_BW160_CMP_VAL;
+		break;
+	case RTW89_CHANNEL_WIDTH_20:
+	default:
+		under_region += PD_TH_BW20_CMP_VAL;
+		break;
+	}
+
+	return under_region;
+}
+
+/* __rtw89_phy_dig_dyn_pd_th */
+static uint32_t
+rtwb_dm_dig_dyn_pd_th_val(struct rtwb_softc *sc, uint8_t rssi, int enable)
+{
+	struct rtwb_dig_info *dig = &sc->sc_dig;
+	uint8_t ofdm_cca_th, under_region;
+	uint8_t final_rssi;
+
+	under_region = rtwb_dm_dig_cal_under_region(sc);
+	dig->dyn_pd_th_max = dig->igi_rssi;
+
+	final_rssi = MIN(rssi, dig->igi_rssi);
+	ofdm_cca_th = MIN(MAX(final_rssi, PD_TH_MIN_RSSI + under_region),
+	    PD_TH_MAX_RSSI + under_region);
+
+	if (enable)
+		return (ofdm_cca_th - under_region - PD_TH_MIN_RSSI) >> 1;
+	return 0;
+}
+
+/*
+ * rtw89_phy_dig_dyn_pd_th (rtw8852b_dig_regs). DIG can only be fixed
+ * through debugfs (hal.disabled_dm_bitmap), so the dynamic value is used.
+ */
+static void
+rtwb_dm_dig_dyn_pd_th(struct rtwb_softc *sc, uint8_t rssi, int enable)
+{
+	struct rtwb_dig_info *dig = &sc->sc_dig;
+	uint8_t final_rssi, under_region;
+	int8_t cck_cca_th;
+	uint32_t pd_val;
+
+	pd_val = rtwb_dm_dig_dyn_pd_th_val(sc, rssi, enable);
+	dig->bak_dig = pd_val;
+
+	rtwb_phy_write32_mask(sc, R_SEG0R_PD_V1, B_SEG0R_PD_LOWER_BOUND_MSK,
+	    pd_val);
+	rtwb_phy_write32_mask(sc, R_SEG0R_PD_V1,
+	    B_SEG0R_PD_SPATIAL_REUSE_EN_MSK_V1, enable);
+
+	/* rtw89_core_setup_phycap: hal.support_cckpd */
+	if (sc->sc_cv <= RTWB_CHIP_CAV)
+		return;
+
+	final_rssi = MIN(rssi, dig->igi_rssi);
+	under_region = rtwb_dm_dig_cal_under_region(sc);
+	cck_cca_th = MAX((int8_t)(final_rssi - under_region),
+	    CCKPD_TH_MIN_RSSI);
+	pd_val = (uint32_t)(cck_cca_th - IGI_RSSI_MAX);
+
+	rtwb_phy_write32_mask(sc, R_BMODE_PDTH_EN_V1,
+	    B_BMODE_PDTH_LIMIT_EN_MSK_V1, enable);
+	rtwb_phy_write32_mask(sc, R_BMODE_PDTH_V1,
+	    B_BMODE_PDTH_LOWER_BOUND_MSK_V1, pd_val);
+}
+
+/* rtw89_phy_dig_sdagc_follow_pagc_config (rtw8852b_dig_regs) */
+static void
+rtwb_dm_dig_sdagc_follow_pagc_config(struct rtwb_softc *sc, int enable)
+{
+	rtwb_phy_write32_mask(sc, R_PATH0_P20_FOLLOW_BY_PAGCUGC_V2,
+	    B_PATH0_P20_FOLLOW_BY_PAGCUGC_EN_MSK, enable);
+	rtwb_phy_write32_mask(sc, R_PATH0_S20_FOLLOW_BY_PAGCUGC_V2,
+	    B_PATH0_S20_FOLLOW_BY_PAGCUGC_EN_MSK, enable);
+	rtwb_phy_write32_mask(sc, R_PATH1_P20_FOLLOW_BY_PAGCUGC_V2,
+	    B_PATH1_P20_FOLLOW_BY_PAGCUGC_EN_MSK, enable);
+	rtwb_phy_write32_mask(sc, R_PATH1_S20_FOLLOW_BY_PAGCUGC_V2,
+	    B_PATH1_S20_FOLLOW_BY_PAGCUGC_EN_MSK, enable);
+}
+
+/*
+ * rtw89_phy_dig_update_para. The LNA/TIA gain tables it selects are only
+ * read with IGI control, which the 8852B does not have.
+ */
+static void
+rtwb_dm_dig_update_para(struct rtwb_softc *sc)
+{
+	static const uint8_t igi_rssi_th[IGI_RSSI_TH_NUM] =
+	    { 68, 84, 90, 98, 104 };
+	static const uint16_t fa_th_2g[FA_TH_NUM] = { 22, 44, 66, 88 };
+	static const uint16_t fa_th_5g[FA_TH_NUM] = { 4, 8, 12, 16 };
+	static const uint16_t fa_th_nolink[FA_TH_NUM] = { 196, 352, 440, 528 };
+	struct rtwb_dig_info *dig = &sc->sc_dig;
+	int is_linked = 0;		/* rtwdev->total_sta_assoc > 0 */
+	const uint16_t *fa_th_src;
+
+	switch (sc->sc_chan.band_type) {
+	case RTW89_BAND_2G:
+		fa_th_src = is_linked ? fa_th_2g : fa_th_nolink;
+		dig->force_gaincode_idx_en = 0;
+		dig->dyn_pd_th_en = 1;
+		break;
+	case RTW89_BAND_5G:
+	default:
+		fa_th_src = is_linked ? fa_th_5g : fa_th_nolink;
+		dig->force_gaincode_idx_en = 1;
+		dig->dyn_pd_th_en = 1;
+		break;
+	}
+	memcpy(dig->fa_th, fa_th_src, sizeof(dig->fa_th));
+	memcpy(dig->igi_rssi_th, igi_rssi_th, sizeof(dig->igi_rssi_th));
+}
+
+/*
+ * rtw89_phy_dig_init: rtw89_phy_dig_update_gain_para and
+ * rtw89_phy_dig_set_igi_cr return at once without IGI control, leaving
+ * rtw89_phy_dig_reset's PD threshold and SDAGC settings.
+ */
+static void
+rtwb_dm_dig_init(struct rtwb_softc *sc)
+{
+	struct rtwb_dig_info *dig = &sc->sc_dig;
+
+	/* rtw89_phy_dig_reset */
+	dig->bypass_dig = 0;
+	rtwb_dm_dig_para_reset(sc);
+	rtwb_dm_dig_dyn_pd_th(sc, 22 /* rssi_nolink */, 0);
+	rtwb_dm_dig_sdagc_follow_pagc_config(sc, 0);
+	rtwb_dm_dig_update_para(sc);
+}
+
+/* rtw89_dcfo_comp_init (AX, cfo_hw_comp) */
+static void
+rtwb_dm_dcfo_comp_init(struct rtwb_softc *sc)
+{
+	rtwb_phy_write32_mask(sc, R_DCFO_OPT, B_DCFO_OPT_EN, 1);
+	rtwb_phy_write32_mask(sc, R_DCFO_WEIGHT, B_DCFO_WEIGHT_MSK, 8);
+	rtwb_write32_mask(sc, R_AX_PWR_UL_CTRL2, B_AX_PWR_UL_CFO_MASK, 0x6);
+}
+
+/* rtw89_phy_cfo_set_crystal_cap (8852B: through the XTAL SI) */
+static void
+rtwb_dm_cfo_set_crystal_cap(struct rtwb_softc *sc, uint8_t crystal_cap,
+    int force)
+{
+	struct rtwb_cfo_tracking_info *cfo = &sc->sc_cfo;
+	uint8_t sc_xi_val = 0, sc_xo_val = 0;
+
+	if (!force && cfo->crystal_cap == crystal_cap)
+		return;
+
+	rtwb_write_xtal_si(sc, XTAL_SI_XTAL_SC_XO, crystal_cap,
+	    XTAL_SC_XO_MASK);
+	rtwb_write_xtal_si(sc, XTAL_SI_XTAL_SC_XI, crystal_cap,
+	    XTAL_SC_XI_MASK);
+	rtwb_read_xtal_si(sc, XTAL_SI_XTAL_SC_XO, &sc_xo_val);
+	rtwb_read_xtal_si(sc, XTAL_SI_XTAL_SC_XI, &sc_xi_val);
+
+	cfo->crystal_cap = sc_xi_val;
+	cfo->x_cap_ofst = (int8_t)((int)cfo->crystal_cap - cfo->def_x_cap);
+}
+
+/* rtw89_phy_cfo_init */
+static void
+rtwb_dm_cfo_init(struct rtwb_softc *sc)
+{
+	struct rtwb_cfo_tracking_info *cfo = &sc->sc_cfo;
+
+	cfo->crystal_cap_default = sc->sc_efuse.xtal_cap & B_AX_XTAL_SC_MASK;
+	cfo->crystal_cap = cfo->crystal_cap_default;
+	cfo->def_x_cap = cfo->crystal_cap;
+	cfo->x_cap_ub = MIN((int)cfo->def_x_cap + CFO_BOUND, 0x7f);
+	cfo->x_cap_lb = MAX((int)cfo->def_x_cap - CFO_BOUND, 0x1);
+	cfo->is_adjust = 0;
+	cfo->divergence_lock_en = 0;
+	cfo->x_cap_ofst = 0;
+	cfo->lock_cnt = 0;
+	cfo->rtw89_multi_cfo_mode = RTW89_TP_BASED_AVG_MODE;
+	cfo->apply_compensation = 0;
+	cfo->residual_cfo_acc = 0;
+	rtwb_dm_cfo_set_crystal_cap(sc, cfo->crystal_cap_default, 1);
+	rtwb_dm_dcfo_comp_init(sc);
+	cfo->cfo_timer_ms = 2000;
+	cfo->cfo_trig_by_timer_en = 0;
+	cfo->phy_cfo_trk_cnt = 0;
+	cfo->phy_cfo_status = RTW89_PHY_DCFO_STATE_NORMAL;
+	cfo->cfo_ul_ofdma_acc_mode = RTW89_CFO_UL_OFDMA_ACC_ENABLE;
+}
+
+/* rtw89_phy_edcca_init (rtw8852b_edcca_regs, PHY_0) */
+static void
+rtwb_dm_edcca_init(struct rtwb_softc *sc)
+{
+	rtwb_phy_write32_mask(sc, R_TX_COLLISION_T2R_ST,
+	    B_TX_COLLISION_T2R_ST_M, 0x29);
+}
+
+/* rtw89_phy_ul_tb_info_init (ul_tb_waveform_ctrl) */
+static void
+rtwb_dm_ul_tb_info_init(struct rtwb_softc *sc)
+{
+	struct rtwb_phy_ul_tb_info *ul_tb_info = &sc->sc_ul_tb;
+
+	ul_tb_info->dyn_tb_tri_en = 1;
+	ul_tb_info->def_if_bandedge =
+	    rtwb_phy_read32_mask(sc, R_BANDEDGE, B_BANDEDGE_EN);
+}
+
+/* rtw8852bx_bb_cal_txpwr_ref */
+static uint32_t
+rtwb_dm_bb_cal_txpwr_ref(int16_t ref, uint16_t pwr_ofst_decrease)
+{
+	const uint16_t tssi_16dbm_cw = 0x12c;
+	const uint8_t base_cw_0db = 0x27;
+	int16_t pwr_s10_3;
+	int16_t rf_pwr_cw;
+	uint16_t bb_pwr_cw;
+	uint32_t pwr_cw;
+	uint32_t tssi_ofst_cw;
+
+	pwr_s10_3 = (ref << 1) + (int16_t)(base_cw_0db << 3) -
+	    pwr_ofst_decrease;
+	bb_pwr_cw = FIELD_GET(GENMASK(2, 0), (uint16_t)pwr_s10_3);
+	rf_pwr_cw = FIELD_GET(GENMASK(8, 3), (uint16_t)pwr_s10_3);
+	rf_pwr_cw = MIN(MAX(rf_pwr_cw, 15), 63);
+	pwr_cw = (rf_pwr_cw << 3) | bb_pwr_cw;
+
+	tssi_ofst_cw = (uint32_t)((int16_t)tssi_16dbm_cw + (ref << 1) -
+	    (16 << 3)) - pwr_ofst_decrease;
+
+	return FIELD_PREP(B_DPD_TSSI_CW, tssi_ofst_cw) |
+	    FIELD_PREP(B_DPD_PWR_CW, pwr_cw) |
+	    FIELD_PREP(B_DPD_REF, (uint32_t)ref);
+}
+
+/*
+ * rtw8852bx_set_txpwr_ref (PHY_0). @pwr_ofst (unit: 1/8 dBm): power of
+ * path A minus power of path B.
+ */
+static void
+rtwb_dm_set_txpwr_ref(struct rtwb_softc *sc, int16_t pwr_ofst)
+{
+	static const uint32_t addr[RTWB_RF_PATH_NUM] = { 0x5800, 0x7800 };
+	const uint32_t mask = B_DPD_TSSI_CW | B_DPD_PWR_CW | B_DPD_REF;
+	uint16_t ofst_dec[RTWB_RF_PATH_NUM];
+	const uint8_t ofst_ofdm = 0x4;
+	const uint8_t ofst_cck = 0x8;
+	const int16_t ref_ofdm = 0;
+	const int16_t ref_cck = 0;
+	uint32_t val;
+	int i;
+
+	rtwb_mac_txpwr_write32_mask(sc, R_AX_PWR_RATE_CTRL, B_AX_PWR_REF, 0x0);
+
+	ofst_dec[RF_PATH_A] = pwr_ofst > 0 ? 0 : abs(pwr_ofst);
+	ofst_dec[RF_PATH_B] = pwr_ofst > 0 ? pwr_ofst : 0;
+
+	for (i = 0; i < RTWB_RF_PATH_NUM; i++) {
+		val = rtwb_dm_bb_cal_txpwr_ref(ref_ofdm, ofst_dec[i]);
+		rtwb_phy_write32_mask(sc, addr[i] + ofst_ofdm, mask, val);
+	}
+
+	for (i = 0; i < RTWB_RF_PATH_NUM; i++) {
+		val = rtwb_dm_bb_cal_txpwr_ref(ref_cck, ofst_dec[i]);
+		rtwb_phy_write32_mask(sc, addr[i] + ofst_cck, mask, val);
+	}
+}
+
+/* rtw8852bx_set_txpwr_ctrl (__rtw8852bx_set_txpwr_ctrl, PHY_0) */
+static void
+rtwb_dm_set_txpwr_ctrl(struct rtwb_softc *sc)
+{
+	rtwb_dm_set_txpwr_ref(sc, 0);
+}
+
+/* rtw8852bx_thermal_trim */
+static void
+rtwb_dm_thermal_trim(struct rtwb_softc *sc)
+{
+	struct rtwb_power_trim_info *info = &sc->sc_pwr_trim;
+	uint8_t raw, val;
+	int i;
+
+	if (!info->pg_thermal_trim)
+		return;
+
+	for (i = 0; i < RTWB_RF_PATH_NUM; i++) {
+		/* __thm_setting */
+		raw = info->thermal_trim[i];
+		val = ((raw & 0x1) << 3) | ((raw & 0x1f) >> 1);
+		rtwb_phy_write_rf_v1(sc, i, RR_TM2, RR_TM2_OFF, val);
+	}
+}
+
+/* rtw8852bx_pa_bias_trim */
+static void
+rtwb_dm_pa_bias_trim(struct rtwb_softc *sc)
+{
+	struct rtwb_power_trim_info *info = &sc->sc_pwr_trim;
+	uint8_t pabias_2g, pabias_5g;
+	int i;
+
+	if (!info->pg_pa_bias_trim)
+		return;
+
+	for (i = 0; i < RTWB_RF_PATH_NUM; i++) {
+		pabias_2g = FIELD_GET(GENMASK(3, 0), info->pa_bias_trim[i]);
+		pabias_5g = FIELD_GET(GENMASK(7, 4), info->pa_bias_trim[i]);
+
+		rtwb_phy_write_rf_v1(sc, i, RR_BIASA, RR_BIASA_TXG, pabias_2g);
+		rtwb_phy_write_rf_v1(sc, i, RR_BIASA, RR_BIASA_TXA, pabias_5g);
+	}
+}
+
+/* rtw8852bx_power_trim (__rtw8852bx_power_trim) */
+static void
+rtwb_dm_power_trim(struct rtwb_softc *sc)
+{
+	rtwb_dm_thermal_trim(sc);
+	rtwb_dm_pa_bias_trim(sc);
+}
+
+/* rtw89_subband_to_gain_offset_band_of_ofdm (the 8852B has no 6 GHz) */
+static int
+rtwb_dm_subband_to_gain_offset_band_of_ofdm(uint8_t subband)
+{
+	switch (subband) {
+	default:
+	case RTW89_CH_2G:
+		return RTW89_GAIN_OFFSET_2G_OFDM;
+	case RTW89_CH_5G_BAND_1:
+		return RTW89_GAIN_OFFSET_5G_LOW;
+	case RTW89_CH_5G_BAND_3:
+		return RTW89_GAIN_OFFSET_5G_MID;
+	case RTW89_CH_5G_BAND_4:
+		return RTW89_GAIN_OFFSET_5G_HIGH;
+	}
+}
+
+#define RTWB_CLAMP(v, lo, hi)	MIN(MAX((v), (lo)), (hi))
+#define S8_MIN			(-128)
+#define S8_MAX			127
+
+/*
+ * rtw8852bx_set_gain_offset (PHY_0): apply the efuse RX gain calibration.
+ * The external loss average at the end is 8852BT only.
+ */
+void
+rtwb_phy_set_gain_offset(struct rtwb_softc *sc, uint8_t subband)
+{
+	static const uint32_t gain_err_addr[2] = {
+		R_P0_AGC_RSVD, R_P1_AGC_RSVD
+	};
+	static const uint32_t rssi_ofst_addr[2] = {
+		R_PATH0_G_TIA1_LNA6_OP1DB_V1, R_PATH1_G_TIA1_LNA6_OP1DB_V1
+	};
+	struct rtwb_phy_efuse_gain *efuse_gain = &sc->sc_efuse_gain;
+	int gain_ofdm_band;
+	int32_t offset_a, offset_b;
+	int32_t offset_ofdm, offset_cck;
+	int32_t tmp;
+	int path;
+
+	if (efuse_gain->comp_valid) {
+		for (path = RF_PATH_A; path < RTWB_RF_PATH_NUM; path++) {
+			tmp = efuse_gain->comp[path][subband];
+			tmp = RTWB_CLAMP(tmp << 2, S8_MIN, S8_MAX);
+			rtwb_phy_write32_mask(sc, gain_err_addr[path],
+			    MASKBYTE0, tmp);
+		}
+	}
+
+	if (!efuse_gain->offset_valid)
+		return;
+
+	gain_ofdm_band = rtwb_dm_subband_to_gain_offset_band_of_ofdm(subband);
+
+	offset_a = -efuse_gain->offset[RF_PATH_A][gain_ofdm_band];
+	offset_b = -efuse_gain->offset[RF_PATH_B][gain_ofdm_band];
+
+	tmp = -((offset_a << 2) + (efuse_gain->offset_base >> 2));
+	tmp = RTWB_CLAMP(tmp, S8_MIN, S8_MAX);
+	rtwb_phy_write32_mask(sc, rssi_ofst_addr[RF_PATH_A],
+	    B_PATH0_R_G_OFST_MASK, tmp);
+
+	tmp = -((offset_b << 2) + (efuse_gain->offset_base >> 2));
+	tmp = RTWB_CLAMP(tmp, S8_MIN, S8_MAX);
+	rtwb_phy_write32_mask(sc, rssi_ofst_addr[RF_PATH_B],
+	    B_PATH0_R_G_OFST_MASK, tmp);
+
+	if (sc->sc_antenna_rx == RF_B) {
+		offset_ofdm = -efuse_gain->offset[RF_PATH_B][gain_ofdm_band];
+		offset_cck = -efuse_gain->offset[RF_PATH_B][0];
+	} else {
+		offset_ofdm = -efuse_gain->offset[RF_PATH_A][gain_ofdm_band];
+		offset_cck = -efuse_gain->offset[RF_PATH_A][0];
+	}
+
+	tmp = (offset_ofdm << 4) + efuse_gain->offset_base;
+	tmp = RTWB_CLAMP(tmp, S8_MIN, S8_MAX);
+	rtwb_phy_write32_mask(sc, R_P0_RPL1, B_P0_RPL1_BIAS_MASK, tmp);
+
+	tmp = (offset_ofdm << 4) + efuse_gain->rssi_base;
+	tmp = RTWB_CLAMP(tmp, S8_MIN, S8_MAX);
+	rtwb_phy_write32_mask(sc, R_P1_RPL1, B_P0_RPL1_BIAS_MASK, tmp);
+
+	if (subband == RTW89_CH_2G) {
+		tmp = (offset_cck << 3) + (efuse_gain->offset_base >> 1);
+		tmp = RTWB_CLAMP(tmp, S8_MIN >> 1, S8_MAX >> 1);
+		rtwb_phy_write32_mask(sc, R_RX_RPL_OFST,
+		    B_RX_RPL_OFST_CCK_MASK, tmp);
+	}
+}
+
+/* rtw8852bx_ctrl_btg_bt_rx (__rtw8852bx_ctrl_btg_bt_rx, PHY_0) */
+void
+rtwb_phy_ctrl_btg_bt_rx(struct rtwb_softc *sc, int en)
+{
+	if (en) {
+		rtwb_phy_write32_mask(sc, R_PATH0_BT_SHARE_V1,
+		    B_PATH0_BT_SHARE_V1, 0x1);
+		rtwb_phy_write32_mask(sc, R_PATH0_BTG_PATH_V1,
+		    B_PATH0_BTG_PATH_V1, 0x0);
+		rtwb_phy_write32_mask(sc, R_PATH1_G_LNA6_OP1DB_V1,
+		    B_PATH1_G_LNA6_OP1DB_V1, 0x20);
+		rtwb_phy_write32_mask(sc, R_PATH1_G_TIA0_LNA6_OP1DB_V1,
+		    B_PATH1_G_TIA0_LNA6_OP1DB_V1, 0x30);
+		rtwb_phy_write32_mask(sc, R_PATH1_BT_SHARE_V1,
+		    B_PATH1_BT_SHARE_V1, 0x1);
+		rtwb_phy_write32_mask(sc, R_PATH1_BTG_PATH_V1,
+		    B_PATH1_BTG_PATH_V1, 0x1);
+		rtwb_phy_write32_mask(sc, R_PMAC_GNT, B_PMAC_GNT_P1, 0x0);
+		rtwb_phy_write32_mask(sc, R_CHBW_MOD_V1, B_BT_SHARE, 0x1);
+		rtwb_phy_write32_mask(sc, R_FC0_BW_V1, B_ANT_RX_BT_SEG0, 0x2);
+		rtwb_phy_write32_mask(sc, R_BT_DYN_DC_EST_EN_V1,
+		    B_BT_DYN_DC_EST_EN_MSK, 0x1);
+		rtwb_phy_write32_mask(sc, R_GNT_BT_WGT_EN, B_GNT_BT_WGT_EN,
+		    0x1);
+	} else {
+		rtwb_phy_write32_mask(sc, R_PATH0_BT_SHARE_V1,
+		    B_PATH0_BT_SHARE_V1, 0x0);
+		rtwb_phy_write32_mask(sc, R_PATH0_BTG_PATH_V1,
+		    B_PATH0_BTG_PATH_V1, 0x0);
+		rtwb_phy_write32_mask(sc, R_PATH1_G_LNA6_OP1DB_V1,
+		    B_PATH1_G_LNA6_OP1DB_V1, 0x1a);
+		rtwb_phy_write32_mask(sc, R_PATH1_G_TIA0_LNA6_OP1DB_V1,
+		    B_PATH1_G_TIA0_LNA6_OP1DB_V1, 0x2a);
+		rtwb_phy_write32_mask(sc, R_PATH1_BT_SHARE_V1,
+		    B_PATH1_BT_SHARE_V1, 0x0);
+		rtwb_phy_write32_mask(sc, R_PATH1_BTG_PATH_V1,
+		    B_PATH1_BTG_PATH_V1, 0x0);
+		rtwb_phy_write32_mask(sc, R_PMAC_GNT, B_PMAC_GNT_P1, 0xc);
+		rtwb_phy_write32_mask(sc, R_CHBW_MOD_V1, B_BT_SHARE, 0x0);
+		rtwb_phy_write32_mask(sc, R_FC0_BW_V1, B_ANT_RX_BT_SEG0, 0x0);
+		rtwb_phy_write32_mask(sc, R_BT_DYN_DC_EST_EN_V1,
+		    B_BT_DYN_DC_EST_EN_MSK, 0x1);
+		rtwb_phy_write32_mask(sc, R_GNT_BT_WGT_EN, B_GNT_BT_WGT_EN,
+		    0x0);
+	}
+}
+
+/* rtw8852bx_bb_ctrl_rx_path (__rtw8852bx_bb_ctrl_rx_path) */
+static void
+rtwb_dm_bb_ctrl_rx_path(struct rtwb_softc *sc, uint8_t rx_path)
+{
+	const struct rtwb_chan *chan = &sc->sc_chan;
+	uint32_t rst_mask0;
+	uint32_t rst_mask1;
+
+	if (rx_path == RF_A) {
+		rtwb_phy_write32_mask(sc, R_CHBW_MOD_V1, B_ANT_RX_SEG0, 1);
+		rtwb_phy_write32_mask(sc, R_FC0_BW_V1, B_ANT_RX_1RCCA_SEG0, 1);
+		rtwb_phy_write32_mask(sc, R_FC0_BW_V1, B_ANT_RX_1RCCA_SEG1, 1);
+		rtwb_phy_write32_mask(sc, R_RXHT_MCS_LIMIT, B_RXHT_MCS_LIMIT, 0);
+		rtwb_phy_write32_mask(sc, R_RXVHT_MCS_LIMIT, B_RXVHT_MCS_LIMIT,
+		    0);
+		rtwb_phy_write32_mask(sc, R_RXHE, B_RXHE_USER_MAX, 4);
+		rtwb_phy_write32_mask(sc, R_RXHE, B_RXHE_MAX_NSS, 0);
+		rtwb_phy_write32_mask(sc, R_RXHE, B_RXHETB_MAX_NSS, 0);
+	} else if (rx_path == RF_B) {
+		rtwb_phy_write32_mask(sc, R_CHBW_MOD_V1, B_ANT_RX_SEG0, 2);
+		rtwb_phy_write32_mask(sc, R_FC0_BW_V1, B_ANT_RX_1RCCA_SEG0, 2);
+		rtwb_phy_write32_mask(sc, R_FC0_BW_V1, B_ANT_RX_1RCCA_SEG1, 2);
+		rtwb_phy_write32_mask(sc, R_RXHT_MCS_LIMIT, B_RXHT_MCS_LIMIT, 0);
+		rtwb_phy_write32_mask(sc, R_RXVHT_MCS_LIMIT, B_RXVHT_MCS_LIMIT,
+		    0);
+		rtwb_phy_write32_mask(sc, R_RXHE, B_RXHE_USER_MAX, 4);
+		rtwb_phy_write32_mask(sc, R_RXHE, B_RXHE_MAX_NSS, 0);
+		rtwb_phy_write32_mask(sc, R_RXHE, B_RXHETB_MAX_NSS, 0);
+	} else if (rx_path == RF_AB) {
+		rtwb_phy_write32_mask(sc, R_CHBW_MOD_V1, B_ANT_RX_SEG0, 3);
+		rtwb_phy_write32_mask(sc, R_FC0_BW_V1, B_ANT_RX_1RCCA_SEG0, 3);
+		rtwb_phy_write32_mask(sc, R_FC0_BW_V1, B_ANT_RX_1RCCA_SEG1, 3);
+		rtwb_phy_write32_mask(sc, R_RXHT_MCS_LIMIT, B_RXHT_MCS_LIMIT, 1);
+		rtwb_phy_write32_mask(sc, R_RXVHT_MCS_LIMIT, B_RXVHT_MCS_LIMIT,
+		    1);
+		rtwb_phy_write32_mask(sc, R_RXHE, B_RXHE_USER_MAX, 4);
+		rtwb_phy_write32_mask(sc, R_RXHE, B_RXHE_MAX_NSS, 1);
+		rtwb_phy_write32_mask(sc, R_RXHE, B_RXHETB_MAX_NSS, 1);
+	}
+
+	rtwb_phy_set_gain_offset(sc, chan->subband_type);
+
+	if (chan->band_type == RTW89_BAND_2G &&
+	    (rx_path == RF_B || rx_path == RF_AB))
+		rtwb_phy_ctrl_btg_bt_rx(sc, 1);
+	else
+		rtwb_phy_ctrl_btg_bt_rx(sc, 0);
+
+	rst_mask0 = B_P0_TXPW_RSTB_MANON | B_P0_TXPW_RSTB_TSSI;
+	rst_mask1 = B_P1_TXPW_RSTB_MANON | B_P1_TXPW_RSTB_TSSI;
+	if (rx_path == RF_A) {
+		rtwb_phy_write32_mask(sc, R_P0_TXPW_RSTB, rst_mask0, 1);
+		rtwb_phy_write32_mask(sc, R_P0_TXPW_RSTB, rst_mask0, 3);
+	} else {
+		rtwb_phy_write32_mask(sc, R_P1_TXPW_RSTB, rst_mask1, 1);
+		rtwb_phy_write32_mask(sc, R_P1_TXPW_RSTB, rst_mask1, 3);
+	}
+}
+
+/* rtw8852bx_bb_ctrl_rf_mode_rx_path */
+static void
+rtwb_dm_bb_ctrl_rf_mode_rx_path(struct rtwb_softc *sc, uint8_t rx_path)
+{
+	if (rx_path == RF_A) {
+		rtwb_phy_write32_mask(sc, R_P0_RFMODE,
+		    B_P0_RFMODE_ORI_TXRX_FTM_TX, 0x1233312);
+		rtwb_phy_write32_mask(sc, R_P0_RFMODE_FTM_RX,
+		    B_P0_RFMODE_FTM_RX, 0x333);
+		rtwb_phy_write32_mask(sc, R_P1_RFMODE,
+		    B_P1_RFMODE_ORI_TXRX_FTM_TX, 0x1111111);
+		rtwb_phy_write32_mask(sc, R_P1_RFMODE_FTM_RX,
+		    B_P1_RFMODE_FTM_RX, 0x111);
+	} else if (rx_path == RF_B) {
+		rtwb_phy_write32_mask(sc, R_P0_RFMODE,
+		    B_P0_RFMODE_ORI_TXRX_FTM_TX, 0x1111111);
+		rtwb_phy_write32_mask(sc, R_P0_RFMODE_FTM_RX,
+		    B_P0_RFMODE_FTM_RX, 0x111);
+		rtwb_phy_write32_mask(sc, R_P1_RFMODE,
+		    B_P1_RFMODE_ORI_TXRX_FTM_TX, 0x1233312);
+		rtwb_phy_write32_mask(sc, R_P1_RFMODE_FTM_RX,
+		    B_P1_RFMODE_FTM_RX, 0x333);
+	} else if (rx_path == RF_AB) {
+		rtwb_phy_write32_mask(sc, R_P0_RFMODE,
+		    B_P0_RFMODE_ORI_TXRX_FTM_TX, 0x1233312);
+		rtwb_phy_write32_mask(sc, R_P0_RFMODE_FTM_RX,
+		    B_P0_RFMODE_FTM_RX, 0x333);
+		rtwb_phy_write32_mask(sc, R_P1_RFMODE,
+		    B_P1_RFMODE_ORI_TXRX_FTM_TX, 0x1233312);
+		rtwb_phy_write32_mask(sc, R_P1_RFMODE_FTM_RX,
+		    B_P1_RFMODE_FTM_RX, 0x333);
+	}
+}
+
+/* rtw8852bx_bb_cfg_txrx_path (__rtw8852bx_bb_cfg_txrx_path) */
+static void
+rtwb_dm_bb_cfg_txrx_path(struct rtwb_softc *sc)
+{
+	uint8_t rx_path = sc->sc_antenna_rx ? sc->sc_antenna_rx : RF_AB;
+	uint8_t rx_nss = sc->sc_rx_nss;
+
+	if (rx_path != RF_AB)
+		rx_nss = 1;
+
+	rtwb_dm_bb_ctrl_rx_path(sc, rx_path);
+	rtwb_dm_bb_ctrl_rf_mode_rx_path(sc, rx_path);
+
+	if (rx_nss == 1) {
+		rtwb_phy_write32_mask(sc, R_RXHT_MCS_LIMIT, B_RXHT_MCS_LIMIT, 0);
+		rtwb_phy_write32_mask(sc, R_RXVHT_MCS_LIMIT, B_RXVHT_MCS_LIMIT,
+		    0);
+		rtwb_phy_write32_mask(sc, R_RXHE, B_RXHE_MAX_NSS, 0);
+		rtwb_phy_write32_mask(sc, R_RXHE, B_RXHETB_MAX_NSS, 0);
+	} else {
+		rtwb_phy_write32_mask(sc, R_RXHT_MCS_LIMIT, B_RXHT_MCS_LIMIT, 1);
+		rtwb_phy_write32_mask(sc, R_RXVHT_MCS_LIMIT, B_RXVHT_MCS_LIMIT,
+		    1);
+		rtwb_phy_write32_mask(sc, R_RXHE, B_RXHE_MAX_NSS, 1);
+		rtwb_phy_write32_mask(sc, R_RXHE, B_RXHETB_MAX_NSS, 1);
+	}
+
+	rtwb_phy_write32_mask(sc, R_MAC_SEL, B_MAC_SEL_MOD, 0x0);
+}
+
+/*
+ * rtw89_phy_dm_init. Steps that do nothing on the 8852B are noted in
+ * place; rfk_hw_init is NULL for this chip.
+ */
+void
+rtwb_phy_dm_init(struct rtwb_softc *sc)
+{
+	rtwb_dm_stat_init(sc);
+	rtwb_dm_bb_sethw(sc);
+	/* rtw89_phy_diag_init: clears software diagnostics only. */
+	rtwb_dm_env_monitor_init(sc);
+	/* rtw89_phy_nhm_setting_init: no support_noise. */
+	rtwb_dm_physts_parsing_init(sc);
+	rtwb_dm_dig_init(sc);
+	rtwb_dm_cfo_init(sc);
+	/* rtw89_phy_bb_wrap_init: no AX hook. */
+	rtwb_dm_edcca_init(sc);
+	/* rtw89_phy_ch_info_init: no AX hook. */
+	rtwb_dm_ul_tb_info_init(sc);
+	/*
+	 * rtw89_phy_antdiv_init, rtw89_phy_antdiv_set_ant: no antenna
+	 * diversity on two-path chips. rtw89_chip_rfe_gpio: NULL.
+	 */
+
+	rtwb_phy_init_rf_nctl(sc);
+	rtwb_rfk_init(sc);
+	rtwb_dm_set_txpwr_ctrl(sc);
+	rtwb_dm_power_trim(sc);
+	rtwb_dm_bb_cfg_txrx_path(sc);
+}

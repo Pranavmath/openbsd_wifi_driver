@@ -88,6 +88,14 @@ rtwb_attach(struct device *parent, struct device *self, void *aux)
 
 	printf("\n");
 
+	/* rtw89_entity_init: rtw89_config_default_chandef */
+	sc->sc_chan.channel = 1;
+	sc->sc_chan.primary_channel = 1;
+	sc->sc_chan.band_type = RTW89_BAND_2G;
+	sc->sc_chan.band_width = RTW89_CHANNEL_WIDTH_20;
+	sc->sc_chan.freq = 2412;
+	sc->sc_chan.subband_type = RTW89_CH_2G;
+
 	/* rtw89_pci_setup_resource: DMA rings are allocated once, here. */
 	if (rtwb_pci_alloc(sc) != 0)
 		return;
@@ -127,6 +135,8 @@ out:
 		return;
 
 	sc->sc_flags |= RTWB_F_PROBE_DONE;
+	/* rtw89_core_register_hw: rtw89_btc_init */
+	rtwb_coex_init(sc);
 	printf("%s: CV %u, ACV %u, RFE %u, %uT%uR, firmware %u.%u.%u.%u, "
 	    "address %s\n", DEVNAME(sc), sc->sc_cv, sc->sc_acv,
 	    sc->sc_efuse.rfe_type, sc->sc_tx_nss, sc->sc_rx_nss,

@@ -685,6 +685,54 @@ rtwb_phy_init_bb_reg(struct rtwb_softc *sc)
 	return 0;
 }
 
+/* rtw89_phy_nctl_poll */
+static uint32_t
+rtwb_phy_nctl_poll(struct rtwb_softc *sc)
+{
+	rtwb_phy_write32(sc, 0x8080, 0x4);
+	delay(1);
+	return rtwb_phy_read32(sc, 0x8080);
+}
+
+/* rtw89_phy_preinit_rf_nctl_ax (8852B) */
+static void
+rtwb_phy_preinit_rf_nctl(struct rtwb_softc *sc)
+{
+	int elapsed;
+
+	/* IQK/DPK clock & reset */
+	rtwb_phy_write32_set(sc, R_IOQ_IQK_DPK, 0x3);
+	rtwb_phy_write32_set(sc, R_GNT_BT_WGT_EN, 0x1);
+	rtwb_phy_write32_set(sc, R_P0_PATH_RST, 0x8000000);
+	rtwb_phy_write32_set(sc, R_P1_PATH_RST, 0x8000000);
+	rtwb_phy_write32_set(sc, R_IOQ_IQK_DPK, 0x2);
+
+	/* check 0x8080 */
+	rtwb_phy_write32(sc, R_NCTL_CFG, 0x8);
+
+	/* read_poll_timeout(rtw89_phy_nctl_poll, ..., 10, 1000, ...) */
+	for (elapsed = 0; rtwb_phy_nctl_poll(sc) != 0x4; elapsed += 10) {
+		if (elapsed >= 1000) {
+			printf("%s: failed to poll nctl block\n", DEVNAME(sc));
+			break;
+		}
+		delay(10);
+	}
+}
+
+/*
+ * rtw89_phy_init_rf_nctl: NCTL (calibration engine) parameters from the
+ * firmware file; the 8852B has no post table.
+ */
+int
+rtwb_phy_init_rf_nctl(struct rtwb_softc *sc)
+{
+	rtwb_phy_preinit_rf_nctl(sc);
+
+	return rtwb_phy_init_reg(sc, &sc->sc_fw.elm.rf_nctl,
+	    rtwb_phy_config_bb_reg, NULL);
+}
+
 /* rtw89_phy_cofig_rf_reg_store */
 static void
 rtwb_phy_config_rf_reg_store(struct rtwb_softc *sc,

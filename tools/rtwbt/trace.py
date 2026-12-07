@@ -53,8 +53,24 @@ def check_allowlist(ref_path, our_path):
 
 # Always-on (SYSON) registers holding analog trim: switching regulator and
 # HCI LDO. They survive FLR and VM reboots, so a stray write persists until
-# the laptop is powered off. Their power-up value must match Linux's.
+# the laptop is powered off. Bits Linux never changes must power up as Linux
+# saw them (bits the normal power sequence toggles are excluded).
 SYSON_TRIM_REGS = (0x200, 0x78)
+
+
+def changed_bits(path, offsets):
+    """Map aligned offset -> bits some write changed relative to the last
+    4-byte read of that register."""
+    last, out = {}, {}
+    for op, r, off, size, val in parse(path):
+        if off not in offsets or size != 4:
+            continue
+        if op == "R":
+            last[off] = val
+        elif off in last:
+            out[off] = out.get(off, 0) | (val ^ last[off])
+            last[off] = val
+    return out
 
 
 def first_reads(path, offsets):

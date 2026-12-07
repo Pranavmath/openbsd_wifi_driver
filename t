@@ -48,7 +48,8 @@ def cmd_tracecheck(args):
     from rtwbt import regnames, trace
     ours = args.trace or os.path.join(config.RUN, "test", "qemu.log")
     refs = [os.path.join(config.VM, "ref", "traces", f)
-            for f in ("linux-probe.log", "linux-connect.log")]
+            for f in ("linux-probe.log", "linux-connect.log",
+                      "linux-connect-2.log")]
     allowed = set()
     for r in refs:
         allowed |= trace.written_regs(r)
@@ -74,12 +75,19 @@ def cmd_tracecheck(args):
     # Persistent analog trim must be at the state Linux found it in.
     ref = trace.first_reads(refs[0], trace.SYSON_TRIM_REGS)
     our = trace.first_reads(ours, trace.SYSON_TRIM_REGS)
+    volatile = {}
+    for r in refs:
+        for off, bits in trace.changed_bits(r, trace.SYSON_TRIM_REGS).items():
+            volatile[off] = volatile.get(off, 0) | bits
     for off in trace.SYSON_TRIM_REGS:
-        if off in ref and off in our and ref[off] != our[off]:
+        if off not in ref or off not in our:
+            continue
+        mask = ~volatile.get(off, 0) & 0xffffffff
+        if (ref[off] ^ our[off]) & mask:
             ok = False
             print(f"FAIL: {off:#07x} {regnames.name(names, off)} powered up "
                   f"as {our[off]:#010x}, Linux saw {ref[off]:#010x} "
-                  "(persistent trim drifted; needs a full power-off)")
+                  f"(trim bits {mask:#010x} drifted; needs a full power-off)")
     return 0 if ok else 1
 
 

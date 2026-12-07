@@ -406,8 +406,10 @@ rtwb_fw_check_rdy(struct rtwb_softc *sc)
 
 	if (rtwb_poll32(sc, R_AX_WCPU_FW_CTRL, B_AX_WCPU_FWDL_STS_MASK,
 	    FIELD_PREP(B_AX_WCPU_FWDL_STS_MASK, RTW89_FWDL_WCPU_FW_INIT_RDY),
-	    1, FWDL_WAIT_CNT, &v) == 0)
+	    1, FWDL_WAIT_CNT, &v) == 0) {
+		sc->sc_flags |= RTWB_F_FW_RDY;
 		return 0;
+	}
 
 	sts = FIELD_GET(B_AX_WCPU_FWDL_STS_MASK, v);
 	switch (sts) {
@@ -624,6 +626,22 @@ rtwb_fw_read_c2h_reg(struct rtwb_softc *sc, uint8_t *func, uint32_t *w)
 	    FIELD_PREP(B_AX_UDM1_HALMAC_C2H_ENQ_CNT_MASK >> 8,
 	    sc->sc_c2h_counter));
 	return 0;
+}
+
+/*
+ * rtw89_fw_msg_reg with both an H2C and a C2H message: send `h2c' and
+ * return the firmware's reply in `c2h' and its function id in *c2h_func.
+ */
+int
+rtwb_fw_msg_reg(struct rtwb_softc *sc, uint8_t h2c_func, int content_len,
+    uint32_t *h2c, uint8_t *c2h_func, uint32_t *c2h)
+{
+	int error;
+
+	error = rtwb_fw_write_h2c_reg(sc, h2c_func, content_len, h2c);
+	if (error)
+		return error;
+	return rtwb_fw_read_c2h_reg(sc, c2h_func, c2h);
 }
 
 /*

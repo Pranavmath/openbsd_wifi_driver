@@ -16,7 +16,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, "vm", "ref", "linux", "drivers", "net", "wireless",
                    "realtek", "rtw89")
 HEADERS = ["reg.h", "pci.h", "mac.h", "txrx.h", "fw.h", "core.h", "phy.h",
-           "efuse.h", "rtw8852b_common.h", "rtw8852b.h"]
+           "efuse.h", "rtw8852b_common.h", "rtw8852b.h", "coex.h", "coex.c"]
 DRV = os.path.join(ROOT, "sys", "dev", "pci")
 OUT = os.path.join(DRV, "if_rtwbreg.h")
 
@@ -74,6 +74,20 @@ HEADER = """\
 """
 
 
+def enum_value(line):
+    """Text after '=' up to the top-level ',' or a comment."""
+    text = line.split("=", 1)[1]
+    depth = 0
+    for i, c in enumerate(text):
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+        elif depth == 0 and (c == "," or text.startswith(("/*", "//"), i)):
+            return text[:i].strip()
+    return text.strip()
+
+
 def load_defines():
     defs = {}
     for h in HEADERS:
@@ -96,10 +110,16 @@ def load_defines():
             if not m and in_enum:
                 m = ENUMVAL.match(line)
                 if m:
+                    name, val = m[1], enum_value(line)
                     try:
-                        counter = int(m[2], 0)
+                        counter = int(val, 0)
                     except ValueError:
                         counter = None
+                        # An enumerator is one value; keep it one as a macro.
+                        val = f"({val})"
+                    if name not in defs:
+                        defs[name] = val
+                    continue
                 else:
                     # Implicitly numbered enumerator: previous + 1.
                     m2 = ENUMIMPL.match(line)

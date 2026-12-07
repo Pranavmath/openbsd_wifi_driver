@@ -9,3 +9,6 @@ file	dev/pci/rtwb_efuse.c		rtwb
 file	dev/pci/rtwb_fw.c		rtwb
 file	dev/pci/rtwb_pci.c		rtwb
 file	dev/pci/rtwb_phy.c		rtwb
+file	dev/pci/rtwb_dm.c		rtwb
+file	dev/pci/rtwb_rfk.c		rtwb
+file	dev/pci/rtwb_coex.c		rtwb

@@ -255,7 +255,46 @@ rtwb_efuse_read_fw_secure(struct rtwb_softc *sc)
 	return 0;
 }
 
-/* __rtw8852bx_read_efuse */
+/* _decode_efuse_gain: two signed 4-bit gains; 0xff means unprogrammed. */
+static int
+rtwb_efuse_decode_gain(uint8_t data, int8_t *high, int8_t *low)
+{
+	if (high)
+		*high = (int8_t)(data & 0xf0) >> 4;
+	if (low)
+		*low = (int8_t)(data << 4) >> 4;
+
+	return data != 0xff;
+}
+
+/* rtw8852bx_efuse_parsing_gain_offset */
+static void
+rtwb_efuse_parse_gain_offset(struct rtwb_softc *sc,
+    const struct rtwb_efuse_map *map)
+{
+	struct rtwb_phy_efuse_gain *gain = &sc->sc_efuse_gain;
+	int valid = 0;
+
+	valid |= rtwb_efuse_decode_gain(map->rx_gain_2g_cck,
+	    &gain->offset[RF_PATH_A][RTW89_GAIN_OFFSET_2G_CCK],
+	    &gain->offset[RF_PATH_B][RTW89_GAIN_OFFSET_2G_CCK]);
+	valid |= rtwb_efuse_decode_gain(map->rx_gain_2g_ofdm,
+	    &gain->offset[RF_PATH_A][RTW89_GAIN_OFFSET_2G_OFDM],
+	    &gain->offset[RF_PATH_B][RTW89_GAIN_OFFSET_2G_OFDM]);
+	valid |= rtwb_efuse_decode_gain(map->rx_gain_5g_low,
+	    &gain->offset[RF_PATH_A][RTW89_GAIN_OFFSET_5G_LOW],
+	    &gain->offset[RF_PATH_B][RTW89_GAIN_OFFSET_5G_LOW]);
+	valid |= rtwb_efuse_decode_gain(map->rx_gain_5g_mid,
+	    &gain->offset[RF_PATH_A][RTW89_GAIN_OFFSET_5G_MID],
+	    &gain->offset[RF_PATH_B][RTW89_GAIN_OFFSET_5G_MID]);
+	valid |= rtwb_efuse_decode_gain(map->rx_gain_5g_high,
+	    &gain->offset[RF_PATH_A][RTW89_GAIN_OFFSET_5G_HIGH],
+	    &gain->offset[RF_PATH_B][RTW89_GAIN_OFFSET_5G_HIGH]);
+
+	gain->offset_valid = valid;
+}
+
+/* __rtw8852bx_read_efuse (TSSI offsets are not parsed yet) */
 static void
 rtwb_efuse_parse_log_map(struct rtwb_softc *sc)
 {
@@ -264,9 +303,76 @@ rtwb_efuse_parse_log_map(struct rtwb_softc *sc)
 
 	ef->country_code[0] = map->country_code[0];
 	ef->country_code[1] = map->country_code[1];
+	rtwb_efuse_parse_gain_offset(sc, map);
 	memcpy(ef->addr, map->mac_addr, ETHER_ADDR_LEN);
 	ef->rfe_type = map->rfe_type;
 	ef->xtal_cap = map->xtal_k;
+}
+
+/* rtw8852bx_phycap_parsing_thermal_trim */
+static void
+rtwb_efuse_parse_thermal_trim(struct rtwb_softc *sc)
+{
+	static const uint32_t thm_trim_addr[RTWB_RF_PATH_NUM] = {
+		0x5DF, 0x5DC
+	};
+	struct rtwb_power_trim_info *info = &sc->sc_pwr_trim;
+	const uint8_t *phycap_map = sc->sc_efuse.phycap_map;
+	int i;
+
+	for (i = 0; i < RTWB_RF_PATH_NUM; i++) {
+		info->thermal_trim[i] =
+		    phycap_map[thm_trim_addr[i] - RTWB_PHYCAP_ADDR];
+		if (info->thermal_trim[i] != 0xff)
+			info->pg_thermal_trim = 1;
+	}
+}
+
+/* rtw8852bx_phycap_parsing_pa_bias_trim */
+static void
+rtwb_efuse_parse_pa_bias_trim(struct rtwb_softc *sc)
+{
+	static const uint32_t pabias_trim_addr[RTWB_RF_PATH_NUM] = {
+		0x5DE, 0x5DB
+	};
+	struct rtwb_power_trim_info *info = &sc->sc_pwr_trim;
+	const uint8_t *phycap_map = sc->sc_efuse.phycap_map;
+	int i;
+
+	for (i = 0; i < RTWB_RF_PATH_NUM; i++) {
+		info->pa_bias_trim[i] =
+		    phycap_map[pabias_trim_addr[i] - RTWB_PHYCAP_ADDR];
+		if (info->pa_bias_trim[i] != 0xff)
+			info->pg_pa_bias_trim = 1;
+	}
+}
+
+/* rtw8852bx_phycap_parsing_gain_comp */
+static void
+rtwb_efuse_parse_gain_comp(struct rtwb_softc *sc)
+{
+	static const uint32_t comp_addrs[][RTW89_SUBBAND_2GHZ_5GHZ_NR] = {
+		{ 0x5BB, 0x5BA, 0, 0x5B9, 0x5B8 },
+		{ 0x590, 0x58F, 0, 0x58E, 0x58D },
+	};
+	struct rtwb_phy_efuse_gain *gain = &sc->sc_efuse_gain;
+	const uint8_t *phycap_map = sc->sc_efuse.phycap_map;
+	int valid = 0;
+	int path, i;
+	uint8_t data;
+
+	for (path = 0; path < 2; path++)
+		for (i = 0; i < RTW89_SUBBAND_2GHZ_5GHZ_NR; i++) {
+			if (comp_addrs[path][i] == 0)
+				continue;
+
+			data = phycap_map[comp_addrs[path][i] -
+			    RTWB_PHYCAP_ADDR];
+			valid |= rtwb_efuse_decode_gain(data, NULL,
+			    &gain->comp[path][i]);
+		}
+
+	gain->comp_valid = valid;
 }
 
 /*
@@ -325,6 +431,10 @@ rtwb_efuse_parse(struct rtwb_softc *sc)
 	if (ef->phycap_map[RTWB_PWR_K_CHK_OFFSET - RTWB_PHYCAP_ADDR] ==
 	    RTWB_PWR_K_CHK_VALUE)
 		ef->power_k_valid = 1;
+	/* rtw8852bx_phycap_parsing_tssi is not ported yet. */
+	rtwb_efuse_parse_thermal_trim(sc);
+	rtwb_efuse_parse_pa_bias_trim(sc);
+	rtwb_efuse_parse_gain_comp(sc);
 out:
 	free(dav, M_DEVBUF, RTWB_EFUSE_DAV_PHY_SIZE);
 	free(phy, M_DEVBUF, RTWB_EFUSE_PHY_SIZE);

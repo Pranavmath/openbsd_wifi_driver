@@ -202,6 +202,28 @@ rtwb_pci_free(struct rtwb_softc *sc)
 }
 
 /*
+ * rtw89_pci_ops_read32_cmac: a CMAC register reads as RTW89_R32_DEAD while
+ * the CMAC clocks are gated; enable them and retry.
+ */
+uint32_t
+rtwb_pci_read32_cmac(struct rtwb_softc *sc, uint32_t reg)
+{
+	uint32_t val = bus_space_read_4(sc->sc_st, sc->sc_sh, reg);
+	int count;
+
+	for (count = 0; ; count++) {
+		if (val != RTW89_R32_DEAD)
+			return val;
+		if (count >= MAC_REG_POOL_COUNT) {
+			printf("%s: addr %#x = %#x\n", DEVNAME(sc), reg, val);
+			return RTW89_R32_DEAD;
+		}
+		rtwb_write32(sc, R_AX_CK_EN, B_AX_CMAC_ALLCKEN);
+		val = bus_space_read_4(sc->sc_st, sc->sc_sh, reg);
+	}
+}
+
+/*
  * rtw89_pci_alloc_trx_rings: one BD pool per direction, carved into
  * 256-entry rings; every RX BD gets a buffer up front.
  */
