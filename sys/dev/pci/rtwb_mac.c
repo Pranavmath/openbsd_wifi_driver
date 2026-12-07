@@ -12,12 +12,18 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/device.h>
+#include <sys/mbuf.h>
+#include <sys/rwlock.h>
+#include <sys/task.h>
 
 #include <machine/bus.h>
 
 #include <net/if.h>
+#include <net/if_media.h>
 #include <netinet/in.h>
 #include <netinet/if_ether.h>
+
+#include <net80211/ieee80211_var.h>
 
 #include <dev/pci/pcivar.h>
 
@@ -1727,4 +1733,29 @@ rtwb_mac_update_rts_threshold(struct rtwb_softc *sc)
 #undef MAC_AX_LEN_TH_MAX
 #undef MAC_AX_TIME_TH_DEF
 #undef MAC_AX_LEN_TH_DEF
+}
+
+/*
+ * rtw89_mac_flush_txq(drop = true): wait for the TX queues of the data
+ * link engine to drain (dle_is_txq_empty). With drop set, rtw89 only
+ * reports a timeout while associated or scanning.
+ */
+void
+rtwb_mac_flush_txq(struct rtwb_softc *sc)
+{
+	const uint32_t msk = B_AX_WDE_EMPTY_QUE_CMAC0_ALL_AC |
+	    B_AX_WDE_EMPTY_QUE_CMAC0_MBH | B_AX_WDE_EMPTY_QUE_CMAC1_MBH |
+	    B_AX_WDE_EMPTY_QUE_CMAC0_WMM0 | B_AX_WDE_EMPTY_QUE_CMAC0_WMM1 |
+	    B_AX_WDE_EMPTY_QUE_OTHERS | B_AX_PLE_EMPTY_QUE_DMAC_MPDU_TX |
+	    B_AX_PLE_EMPTY_QTA_DMAC_H2C | B_AX_PLE_EMPTY_QUE_DMAC_SEC_TX |
+	    B_AX_WDE_EMPTY_QUE_DMAC_PKTIN | B_AX_WDE_EMPTY_QTA_DMAC_HIF |
+	    B_AX_WDE_EMPTY_QTA_DMAC_WLAN_CPU | B_AX_WDE_EMPTY_QTA_DMAC_PKTIN |
+	    B_AX_WDE_EMPTY_QTA_DMAC_CPUIO | B_AX_PLE_EMPTY_QTA_DMAC_B0_TXPL |
+	    B_AX_PLE_EMPTY_QTA_DMAC_B1_TXPL | B_AX_PLE_EMPTY_QTA_DMAC_MPDU_TX |
+	    B_AX_PLE_EMPTY_QTA_DMAC_CPUIO | B_AX_WDE_EMPTY_QTA_DMAC_DATA_CPU |
+	    B_AX_PLE_EMPTY_QTA_DMAC_WLAN_CPU;
+
+	if (!(sc->sc_flags & RTWB_F_POWERON))
+		return;
+	rtwb_poll32(sc, R_AX_DLE_EMPTY0, msk, msk, 10000, 200000, NULL);
 }

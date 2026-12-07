@@ -26,12 +26,21 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/device.h>
+#include <sys/mbuf.h>
+#include <sys/rwlock.h>
+#include <sys/socket.h>
+#include <sys/sockio.h>
+#include <sys/task.h>
 
 #include <machine/bus.h>
+#include <machine/intr.h>
 
 #include <net/if.h>
+#include <net/if_media.h>
 #include <netinet/in.h>
 #include <netinet/if_ether.h>
+
+#include <net80211/ieee80211_var.h>
 
 #include <dev/pci/pcireg.h>
 #include <dev/pci/pcivar.h>
@@ -43,6 +52,15 @@
 int	rtwb_match(struct device *, void *, void *);
 void	rtwb_attach(struct device *, struct device *, void *);
 void	rtwb_attachhook(struct device *);
+void	rtwb_ifattach(struct rtwb_softc *);
+int	rtwb_ioctl(struct ifnet *, u_long, caddr_t);
+int	rtwb_media_change(struct ifnet *);
+void	rtwb_start(struct ifnet *);
+int	rtwb_init(struct ifnet *);
+void	rtwb_stop(struct ifnet *);
+int	rtwb_newstate(struct ieee80211com *, enum ieee80211_state, int);
+int	rtwb_core_start(struct rtwb_softc *);
+void	rtwb_core_stop(struct rtwb_softc *);
 
 const struct cfattach rtwb_ca = {
 	sizeof(struct rtwb_softc), rtwb_match, rtwb_attach
@@ -67,11 +85,16 @@ rtwb_attach(struct device *parent, struct device *self, void *aux)
 {
 	struct rtwb_softc *sc = (struct rtwb_softc *)self;
 	struct pci_attach_args *pa = aux;
+	pci_intr_handle_t ih;
+	const char *intrstr;
 	pcireg_t memtype, reg;
 
 	sc->sc_pc = pa->pa_pc;
 	sc->sc_tag = pa->pa_tag;
 	sc->sc_dmat = pa->pa_dmat;	/* 32-bit DMA, as rtw89 in our setup */
+	rw_init(&sc->sc_ioctl_rwl, "rtwbioc");
+	mq_init(&sc->sc_c2h_queue, RTWB_RXBD_NUM, IPL_NET);
+	task_set(&sc->sc_c2h_task, rtwb_fw_c2h_work, sc);
 
 	/* Registers live in BAR 2 (rtw89_pci_setup_mapping). */
 	memtype = pci_mapreg_type(pa->pa_pc, pa->pa_tag, PCI_MAPREG_START + 0x08);
@@ -86,7 +109,26 @@ rtwb_attach(struct device *parent, struct device *self, void *aux)
 	reg |= PCI_COMMAND_MASTER_ENABLE;
 	pci_conf_write(sc->sc_pc, sc->sc_tag, PCI_COMMAND_STATUS_REG, reg);
 
-	printf("\n");
+	/*
+	 * rtw89_pci_request_irq: MSI, else INTx. The chip keeps its
+	 * interrupts masked until the interface is brought up.
+	 */
+	if (pci_intr_map_msi(pa, &ih) != 0 && pci_intr_map(pa, &ih) != 0) {
+		printf(": can't map interrupt\n");
+		return;
+	}
+	intrstr = pci_intr_string(sc->sc_pc, ih);
+	sc->sc_ih = pci_intr_establish(sc->sc_pc, ih, IPL_NET, rtwb_pci_intr,
+	    sc, DEVNAME(sc));
+	if (sc->sc_ih == NULL) {
+		printf(": can't establish interrupt");
+		if (intrstr != NULL)
+			printf(" at %s", intrstr);
+		printf("\n");
+		return;
+	}
+	printf(": %s\n", intrstr);
+	rtwb_pci_config_intr_mask(sc);
 
 	/* rtw89_entity_init: rtw89_config_default_chandef */
 	sc->sc_chan.channel = 1;
@@ -104,7 +146,10 @@ rtwb_attach(struct device *parent, struct device *self, void *aux)
 	config_mountroot(self, rtwb_attachhook);
 }
 
-/* rtw89_chip_info_setup */
+/*
+ * rtw89_chip_info_setup: power up once to read the efuse and the PHY
+ * capabilities, then power down until the interface is brought up.
+ */
 void
 rtwb_attachhook(struct device *self)
 {
@@ -137,9 +182,375 @@ out:
 	sc->sc_flags |= RTWB_F_PROBE_DONE;
 	/* rtw89_core_register_hw: rtw89_btc_init */
 	rtwb_coex_init(sc);
+
 	printf("%s: CV %u, ACV %u, RFE %u, %uT%uR, firmware %u.%u.%u.%u, "
 	    "address %s\n", DEVNAME(sc), sc->sc_cv, sc->sc_acv,
 	    sc->sc_efuse.rfe_type, sc->sc_tx_nss, sc->sc_rx_nss,
 	    sc->sc_fw.ver[0], sc->sc_fw.ver[1], sc->sc_fw.ver[2],
 	    sc->sc_fw.ver[3], ether_sprintf(sc->sc_efuse.addr));
+
+	rtwb_ifattach(sc);
+}
+
+/*
+ * Network interface. Capabilities are kept minimal until scanning and
+ * channel switching exist: no HT/VHT, no crypto, and a few channels.
+ */
+void
+rtwb_ifattach(struct rtwb_softc *sc)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct ifnet *ifp = &ic->ic_if;
+	static const uint8_t chans_5g[] = { 36, 40, 44, 48 };
+	int i, chan;
+
+	ic->ic_phytype = IEEE80211_T_OFDM;
+	ic->ic_opmode = IEEE80211_M_STA;
+	ic->ic_state = IEEE80211_S_INIT;
+	ic->ic_caps = IEEE80211_C_SHPREAMBLE | IEEE80211_C_SHSLOT;
+	IEEE80211_ADDR_COPY(ic->ic_myaddr, sc->sc_efuse.addr);
+
+	ic->ic_sup_rates[IEEE80211_MODE_11A] = ieee80211_std_rateset_11a;
+	ic->ic_sup_rates[IEEE80211_MODE_11B] = ieee80211_std_rateset_11b;
+	ic->ic_sup_rates[IEEE80211_MODE_11G] = ieee80211_std_rateset_11g;
+
+	for (chan = 1; chan <= 11; chan++) {
+		ic->ic_channels[chan].ic_freq =
+		    ieee80211_ieee2mhz(chan, IEEE80211_CHAN_2GHZ);
+		ic->ic_channels[chan].ic_flags = IEEE80211_CHAN_B |
+		    IEEE80211_CHAN_G;
+	}
+	for (i = 0; i < nitems(chans_5g); i++) {
+		chan = chans_5g[i];
+		ic->ic_channels[chan].ic_freq =
+		    ieee80211_ieee2mhz(chan, IEEE80211_CHAN_5GHZ);
+		ic->ic_channels[chan].ic_flags = IEEE80211_CHAN_A;
+	}
+
+	ifp->if_softc = sc;
+	ifp->if_flags = IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST;
+	ifp->if_ioctl = rtwb_ioctl;
+	ifp->if_start = rtwb_start;
+	memcpy(ifp->if_xname, DEVNAME(sc), IFNAMSIZ);
+
+	if_attach(ifp);
+	ieee80211_ifattach(ifp);
+	sc->sc_newstate = ic->ic_newstate;
+	ic->ic_newstate = rtwb_newstate;
+	ieee80211_media_init(ifp, rtwb_media_change, ieee80211_media_status);
+	sc->sc_flags |= RTWB_F_ATTACHED;
+}
+
+int
+rtwb_ioctl(struct ifnet *ifp, u_long cmd, caddr_t data)
+{
+	struct rtwb_softc *sc = ifp->if_softc;
+	int s, error;
+
+	error = rw_enter(&sc->sc_ioctl_rwl, RW_WRITE | RW_INTR);
+	if (error)
+		return error;
+	s = splnet();
+
+	switch (cmd) {
+	case SIOCSIFADDR:
+		ifp->if_flags |= IFF_UP;
+		/* FALLTHROUGH */
+	case SIOCSIFFLAGS:
+		if (ifp->if_flags & IFF_UP) {
+			if (!(ifp->if_flags & IFF_RUNNING))
+				error = rtwb_init(ifp);
+		} else {
+			if (ifp->if_flags & IFF_RUNNING)
+				rtwb_stop(ifp);
+		}
+		break;
+	default:
+		error = ieee80211_ioctl(ifp, cmd, data);
+	}
+
+	if (error == ENETRESET) {
+		error = 0;
+		if ((ifp->if_flags & (IFF_UP | IFF_RUNNING)) ==
+		    (IFF_UP | IFF_RUNNING)) {
+			rtwb_stop(ifp);
+			error = rtwb_init(ifp);
+		}
+	}
+
+	splx(s);
+	rw_exit(&sc->sc_ioctl_rwl);
+	return error;
+}
+
+int
+rtwb_media_change(struct ifnet *ifp)
+{
+	int error;
+
+	error = ieee80211_media_change(ifp);
+	if (error != ENETRESET)
+		return error;
+
+	/* Called from rtwb_ioctl(), with sc_ioctl_rwl held. */
+	error = 0;
+	if ((ifp->if_flags & (IFF_UP | IFF_RUNNING)) ==
+	    (IFF_UP | IFF_RUNNING)) {
+		rtwb_stop(ifp);
+		error = rtwb_init(ifp);
+	}
+	return error;
+}
+
+/*
+ * Transmission is not implemented yet: anything queued is dropped, so
+ * nothing reaches the air. (net80211 queues nothing while in INIT.)
+ */
+void
+rtwb_start(struct ifnet *ifp)
+{
+	struct ieee80211com *ic = (struct ieee80211com *)ifp;
+	struct mbuf *m;
+
+	while ((m = mq_dequeue(&ic->ic_mgtq)) != NULL) {
+		ieee80211_release_node(ic, m->m_pkthdr.ph_cookie);
+		m_freem(m);
+		ifp->if_oerrors++;
+	}
+	while ((m = ifq_dequeue(&ifp->if_snd)) != NULL) {
+		m_freem(m);
+		ifp->if_oerrors++;
+	}
+}
+
+/*
+ * Bring the interface up: start the chip (rtw89_ops_start). net80211
+ * stays in INIT; scanning comes with channel switching.
+ */
+int
+rtwb_init(struct ifnet *ifp)
+{
+	struct rtwb_softc *sc = ifp->if_softc;
+	int error;
+
+	rw_assert_wrlock(&sc->sc_ioctl_rwl);
+
+	if ((error = rtwb_core_start(sc)) != 0) {
+		printf("%s: could not start (%d)\n", DEVNAME(sc), error);
+		return error;
+	}
+	ifq_clr_oactive(&ifp->if_snd);
+	ifp->if_flags |= IFF_RUNNING;
+	return 0;
+}
+
+/* Bring the interface down: stop the chip (rtw89_ops_stop). */
+void
+rtwb_stop(struct ifnet *ifp)
+{
+	struct rtwb_softc *sc = ifp->if_softc;
+	struct ieee80211com *ic = &sc->sc_ic;
+	int s = splnet();
+
+	rw_assert_wrlock(&sc->sc_ioctl_rwl);
+
+	ifp->if_flags &= ~IFF_RUNNING;
+	ifq_clr_oactive(&ifp->if_snd);
+	sc->sc_newstate(ic, IEEE80211_S_INIT, -1);
+	rtwb_core_stop(sc);
+	splx(s);
+}
+
+/*
+ * net80211 state changes. Only INIT is supported for now: SCAN and the
+ * states after it need channel switching and transmission.
+ */
+int
+rtwb_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg)
+{
+	struct rtwb_softc *sc = ic->ic_if.if_softc;
+
+	if (nstate != IEEE80211_S_INIT) {
+		DPRINTF(("%s: state %s not supported yet\n", DEVNAME(sc),
+		    ieee80211_state_name[nstate]));
+		return EOPNOTSUPP;
+	}
+	return sc->sc_newstate(ic, nstate, arg);
+}
+
+/*
+ * rtw89_core_start. rtw89_chip_bb_preinit/postinit are NULL for the
+ * 8852B and the firmware file has no AFE element for
+ * rtw89_phy_init_bb_afe; rtw89_btc_ntfy_poweron only counts the event.
+ * Unlike rtw89, the chip is powered off again if a step fails.
+ */
+int
+rtwb_core_start(struct rtwb_softc *sc)
+{
+	int error;
+
+	/* rtw89_mac_preinit + rtw89_mac_init */
+	if ((error = rtwb_mac_init(sc)) != 0)
+		return error;
+
+	/* pre-config BB/RF, BB reset/RFC reset */
+	if ((error = rtwb_mac_reset_bb_rf(sc)) != 0 ||
+	    (error = rtwb_phy_init_bb_reg(sc)) != 0 ||
+	    (error = rtwb_phy_init_rf_reg(sc)) != 0) {
+		rtwb_mac_pwr_off(sc);
+		return error;
+	}
+
+	rtwb_coex_ntfy_init(sc, BTC_MODE_NORMAL);
+	rtwb_phy_dm_init(sc);
+
+	/* rtw89 ignores the result of the _bands variant. */
+	rtwb_mac_cfg_ppdu_status(sc, 1);
+	rtwb_mac_update_rts_threshold(sc);
+
+	/* rtw89_hci_start */
+	rtwb_pci_start(sc);
+
+	/*
+	 * rtw89 now arms its periodic track works (dynamic mechanisms,
+	 * coex, power save); they are not ported yet.
+	 */
+	sc->sc_flags |= RTWB_F_RUNNING;
+
+	/* rtw89_chip_rfk_init_late is NULL for the 8852B. */
+	rtwb_coex_ntfy_radio_state(sc, BTC_RFCTRL_WL_ON);
+	rtwb_fw_h2c_fw_log(sc);
+	/*
+	 * rtw89_fw_h2c_init_ba_cam does nothing with the 8852B's BA CAM
+	 * (RTW89_BACAM_V0), nor rtw89_tas_fw_timer_enable on AX chips.
+	 */
+	return 0;
+}
+
+/*
+ * rtw89_core_stop. rtw89_tas_fw_timer_enable does nothing on AX chips.
+ */
+void
+rtwb_core_stop(struct rtwb_softc *sc)
+{
+	if (!(sc->sc_flags & RTWB_F_RUNNING))
+		return;
+
+	rtwb_coex_ntfy_radio_state(sc, BTC_RFCTRL_WL_OFF);
+
+	sc->sc_flags &= ~RTWB_F_RUNNING;
+	taskq_del_barrier(systq, &sc->sc_c2h_task);
+	mq_purge(&sc->sc_c2h_queue);
+
+	rtwb_coex_ntfy_poweroff(sc);
+	rtwb_pci_flush_queues(sc);
+	rtwb_mac_flush_txq(sc);
+	rtwb_pci_stop(sc);
+	rtwb_pci_deinit(sc);
+	rtwb_mac_pwr_off(sc);
+	rtwb_pci_reset(sc);
+
+	DPRINTF(("%s: stopped: %u intr, rx: %u c2h (%u rec ack, %u done ack, "
+	    "%u log, %u coex, %u other, %u dropped), %u ppdu sts, %u wifi, %u other, "
+	    "%u err; %u tx release reports\n", DEVNAME(sc),
+	    sc->sc_stats.intr, sc->sc_stats.rx_c2h, sc->sc_stats.c2h_rec_ack,
+	    sc->sc_stats.c2h_done_ack, sc->sc_stats.c2h_log,
+	    sc->sc_stats.c2h_btc, sc->sc_stats.c2h_other, sc->sc_stats.c2h_drop,
+	    sc->sc_stats.rx_ppdu_sts, sc->sc_stats.rx_wifi,
+	    sc->sc_stats.rx_other, sc->sc_stats.rx_err, sc->sc_stats.rpp));
+}
+
+/*
+ * rtw89_core_query_rxdesc (AX): parse the RX descriptor at
+ * data + data_offset. rtw89 never sets `shift' on AX chips, so the
+ * payload follows the driver info directly.
+ */
+void
+rtwb_query_rxdesc(struct rtwb_rx_desc_info *desc, const uint8_t *data,
+    uint32_t data_offset)
+{
+	const uint32_t *rxd = (const uint32_t *)(data + data_offset);
+	uint32_t dw0, dw1, dw3, dw4, dw5, dw7;
+
+	dw0 = lemtoh32(&rxd[0]);
+	dw1 = lemtoh32(&rxd[1]);
+	dw3 = lemtoh32(&rxd[3]);
+	desc->pkt_size = FIELD_GET(AX_RXD_RPKT_LEN_MASK, dw0);
+	desc->drv_info_size = FIELD_GET(AX_RXD_DRV_INFO_SIZE_MASK, dw0);
+	desc->long_rxdesc = (dw0 & AX_RXD_LONG_RXD) != 0;
+	desc->pkt_type = FIELD_GET(AX_RXD_RPKT_TYPE_MASK, dw0);
+	desc->mac_info_valid = (dw0 & AX_RXD_MAC_INFO_VLD) != 0;
+	desc->bw = FIELD_GET(AX_RXD_BW_MASK, dw1);
+	desc->data_rate = FIELD_GET(AX_RXD_RX_DATARATE_MASK, dw1);
+	desc->gi_ltf = FIELD_GET(AX_RXD_RX_GI_LTF_MASK, dw1);
+	desc->user_id = FIELD_GET(AX_RXD_USER_ID_MASK, dw1);
+	desc->sr_en = (dw1 & AX_RXD_SR_EN) != 0;
+	desc->ppdu_cnt = FIELD_GET(AX_RXD_PPDU_CNT_MASK, dw1);
+	desc->ppdu_type = FIELD_GET(AX_RXD_PPDU_TYPE_MASK, dw1);
+	desc->free_run_cnt = lemtoh32(&rxd[2]);
+	desc->icv_err = (dw3 & AX_RXD_ICV_ERR) != 0;
+	desc->crc32_err = (dw3 & AX_RXD_CRC32_ERR) != 0;
+	desc->hw_dec = (dw3 & AX_RXD_HW_DEC) != 0;
+	desc->sw_dec = (dw3 & AX_RXD_SW_DEC) != 0;
+	desc->addr1_match = (dw3 & AX_RXD_A1_MATCH) != 0;
+	desc->ampdu = (dw3 & AX_RXD_AMPDU) != 0;
+
+	/* drv_info_size is in 8-byte units */
+	desc->offset = data_offset + (desc->drv_info_size << 3);
+	if (desc->long_rxdesc)
+		desc->rxd_len = RTWB_RXD_LONG_SIZE;
+	else
+		desc->rxd_len = RTWB_RXD_SHORT_SIZE;
+	desc->ready = 1;
+
+	if (!desc->long_rxdesc)
+		return;
+
+	dw4 = lemtoh32(&rxd[4]);
+	dw5 = lemtoh32(&rxd[5]);
+	dw7 = lemtoh32(&rxd[7]);
+	desc->frame_type = FIELD_GET(AX_RXD_TYPE_MASK, dw4);
+	desc->addr_cam_valid = (dw5 & AX_RXD_ADDR_CAM_VLD) != 0;
+	desc->addr_cam_id = FIELD_GET(AX_RXD_ADDR_CAM_MASK, dw5);
+	desc->sec_cam_id = FIELD_GET(AX_RXD_SEC_CAM_IDX_MASK, dw5);
+	desc->mac_id = FIELD_GET(AX_RXD_MAC_ID_MASK, dw5);
+	desc->rx_pl_id = FIELD_GET(AX_RXD_RX_PL_ID_MASK, dw5);
+	desc->sec_type = FIELD_GET(AX_RXD_SEC_TYPE_MASK, dw7);
+}
+
+/*
+ * rtw89_core_rx: a received packet, by type. Consumes the mbuf.
+ */
+void
+rtwb_rx(struct rtwb_softc *sc, struct rtwb_rx_desc_info *desc,
+    struct mbuf *m)
+{
+	switch (desc->pkt_type) {
+	case RTW89_CORE_RX_TYPE_WIFI:
+		/*
+		 * An 802.11 frame. It goes to net80211 (ieee80211_input)
+		 * once channels can be set; until then it is counted.
+		 */
+		sc->sc_stats.rx_wifi++;
+		m_freem(m);
+		break;
+	case RTW89_CORE_RX_TYPE_C2H:
+		sc->sc_stats.rx_c2h++;
+		rtwb_fw_c2h_irqsafe(sc, m);
+		break;
+	case RTW89_CORE_RX_TYPE_PPDU_STAT:
+		/*
+		 * PHY status of a received PPDU (RSSI etc.), matched to its
+		 * frames by ppdu_cnt (rtw89_core_rx_process_ppdu_sts).
+		 */
+		sc->sc_stats.rx_ppdu_sts++;
+		m_freem(m);
+		break;
+	default:
+		sc->sc_stats.rx_other++;
+		DPRINTF(("%s: unhandled pkt_type=%d\n", DEVNAME(sc),
+		    desc->pkt_type));
+		m_freem(m);
+		break;
+	}
 }

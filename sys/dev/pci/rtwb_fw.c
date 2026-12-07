@@ -28,12 +28,18 @@
 #include <sys/systm.h>
 #include <sys/device.h>
 #include <sys/malloc.h>
+#include <sys/mbuf.h>
+#include <sys/rwlock.h>
+#include <sys/task.h>
 
 #include <machine/bus.h>
 
 #include <net/if.h>
+#include <net/if_media.h>
 #include <netinet/in.h>
 #include <netinet/if_ether.h>
+
+#include <net80211/ieee80211_var.h>
 
 #include <dev/pci/pcivar.h>
 
@@ -689,4 +695,302 @@ rtwb_fw_setup_phycap(struct rtwb_softc *sc)
 	    DEVNAME(sc), sc->sc_tx_nss, tx_nss, sc->sc_rx_nss, rx_nss,
 	    tx_ant, rx_ant));
 	return 0;
+}
+
+/*
+ * rtw89_fw_h2c_fw_log(rtwdev, false): firmware log at level LOUD over
+ * C2H, with no components selected. rtw89 selects components only when
+ * the log is enabled through debugfs.
+ */
+int
+rtwb_fw_h2c_fw_log(struct rtwb_softc *sc)
+{
+	uint32_t cfg[3];		/* H2C_LOG_CFG_LEN */
+
+	/* SET_LOG_CFG_LEVEL, SET_LOG_CFG_PATH */
+	cfg[0] = htole32(FIELD_PREP(GENMASK(7, 0), RTW89_FW_LOG_LEVEL_LOUD) |
+	    FIELD_PREP(GENMASK(15, 8), BIT(RTW89_FW_LOG_LEVEL_C2H)));
+	cfg[1] = 0;			/* SET_LOG_CFG_COMP */
+	cfg[2] = 0;			/* SET_LOG_CFG_COMP_EXT */
+
+	return rtwb_fw_h2c_send(sc, H2C_CAT_MAC, H2C_CL_FW_INFO,
+	    H2C_FUNC_LOG_CFG, 0, 0, cfg, sizeof(cfg));
+}
+
+/*
+ * Firmware events (C2H) received on the RX queue: rtw89_fw_c2h_irqsafe
+ * handles the few that must be handled at once in interrupt context and
+ * queues the rest for rtw89_fw_c2h_work.
+ */
+
+struct rtwb_c2h_attr {			/* struct rtw89_fw_c2h_attr */
+	uint8_t		category;
+	uint8_t		class;
+	uint8_t		func;
+	uint16_t	len;
+};
+
+/*
+ * rtw89_fw_c2h_parse_attr. Unlike rtw89, checks that the header and the
+ * length it claims fit in the received data.
+ */
+static int
+rtwb_fw_c2h_parse_attr(struct mbuf *m, struct rtwb_c2h_attr *attr)
+{
+	const uint32_t *hdr = mtod(m, const uint32_t *);
+	uint32_t w0, w1;
+
+	if (m->m_len < RTW89_C2H_HEADER_LEN)
+		return EINVAL;
+	w0 = lemtoh32(&hdr[0]);
+	w1 = lemtoh32(&hdr[1]);
+	attr->category = FIELD_GET(RTW89_C2H_HDR_W0_CATEGORY, w0);
+	attr->class = FIELD_GET(RTW89_C2H_HDR_W0_CLASS, w0);
+	attr->func = FIELD_GET(RTW89_C2H_HDR_W0_FUNC, w0);
+	attr->len = FIELD_GET(RTW89_C2H_HDR_W1_LEN, w1);
+	if (attr->len > m->m_len)
+		return EINVAL;
+	return 0;
+}
+
+/* rtw89_mac_c2h_chk_atomic */
+static int
+rtwb_mac_c2h_chk_atomic(uint8_t class, uint8_t func)
+{
+	switch (class) {
+	default:
+		return 0;
+	case RTW89_MAC_C2H_CLASS_INFO:
+		return func == RTW89_MAC_C2H_FUNC_REC_ACK ||
+		    func == RTW89_MAC_C2H_FUNC_DONE_ACK;
+	case RTW89_MAC_C2H_CLASS_OFLD:
+		/*
+		 * rtw89 also records scan offload responses here
+		 * (rtw89_mac_c2h_scanofld_rsp_atomic); scanning is not
+		 * offloaded yet.
+		 */
+		return func == RTW89_MAC_C2H_FUNC_PKT_OFLD_RSP;
+	case RTW89_MAC_C2H_CLASS_MCC:
+	case RTW89_MAC_C2H_CLASS_MISC:
+	case RTW89_MAC_C2H_CLASS_MLO:
+	case RTW89_MAC_C2H_CLASS_MRC:
+	case RTW89_MAC_C2H_CLASS_WOW:
+		return 1;
+	case RTW89_MAC_C2H_CLASS_AP:
+		return func == RTW89_MAC_C2H_FUNC_PWR_INT_NOTIFY;
+	}
+}
+
+/* rtw89_phy_c2h_chk_atomic */
+static int
+rtwb_phy_c2h_chk_atomic(uint8_t class, uint8_t func)
+{
+	switch (class) {
+	case RTW89_PHY_C2H_RFK_LOG:
+		switch (func) {
+		case RTW89_PHY_C2H_RFK_LOG_FUNC_IQK:
+		case RTW89_PHY_C2H_RFK_LOG_FUNC_DPK:
+		case RTW89_PHY_C2H_RFK_LOG_FUNC_DACK:
+		case RTW89_PHY_C2H_RFK_LOG_FUNC_RXDCK:
+		case RTW89_PHY_C2H_RFK_LOG_FUNC_TSSI:
+		case RTW89_PHY_C2H_RFK_LOG_FUNC_TXGAPK:
+		case RTW89_PHY_C2H_RFK_LOG_FUNC_TXIQK:
+			return 1;
+		default:
+			return 0;
+		}
+	case RTW89_PHY_C2H_RFK_REPORT:
+		return func == RTW89_PHY_C2H_RFK_REPORT_FUNC_STATE;
+	default:
+		return 0;
+	}
+}
+
+/* rtw89_fw_c2h_chk_atomic */
+static int
+rtwb_fw_c2h_chk_atomic(const struct rtwb_c2h_attr *attr)
+{
+	switch (attr->category) {
+	case RTW89_C2H_CAT_MAC:
+		return rtwb_mac_c2h_chk_atomic(attr->class, attr->func);
+	case RTW89_C2H_CAT_OUTSRC:
+		return rtwb_phy_c2h_chk_atomic(attr->class, attr->func);
+	default:
+		return 0;
+	}
+}
+
+/* Word 2 of an ack, after the C2H header (struct rtw89_c2h_*_ack). */
+#define RTWB_C2H_ACK_W2(buf)	\
+	lemtoh32((const uint32_t *)((buf) + RTW89_C2H_HEADER_LEN))
+
+/*
+ * rtw89_mac_c2h_rec_ack: the firmware has received an H2C sent with
+ * H2C_HDR_REC_ACK. rtw89 uses it to count scan offload commands only.
+ */
+static void
+rtwb_mac_c2h_rec_ack(struct rtwb_softc *sc, const uint8_t *buf, uint32_t len)
+{
+	if (len < RTW89_C2H_HEADER_LEN + 4)
+		return;
+	sc->sc_stats.c2h_rec_ack++;
+	DPRINTF(("%s: C2H rev ack recv, cat: %u, class: %u, func: %u, "
+	    "seq: %u\n", DEVNAME(sc),
+	    FIELD_GET(RTW89_C2H_REV_ACK_W2_CAT, RTWB_C2H_ACK_W2(buf)),
+	    FIELD_GET(RTW89_C2H_REV_ACK_W2_CLASS, RTWB_C2H_ACK_W2(buf)),
+	    FIELD_GET(RTW89_C2H_REV_ACK_W2_FUNC, RTWB_C2H_ACK_W2(buf)),
+	    FIELD_GET(RTW89_C2H_REV_ACK_W2_H2C_SEQ, RTWB_C2H_ACK_W2(buf))));
+}
+
+/*
+ * rtw89_mac_c2h_done_ack: the firmware has executed an H2C sent with
+ * H2C_HDR_DONE_ACK. rtw89 wakes waiters for IPS and scan offload
+ * commands here; rtwb sends none of those yet.
+ */
+static void
+rtwb_mac_c2h_done_ack(struct rtwb_softc *sc, const uint8_t *buf,
+    uint32_t len)
+{
+	if (len < RTW89_C2H_HEADER_LEN + 4)
+		return;
+	sc->sc_stats.c2h_done_ack++;
+	DPRINTF(("%s: C2H done ack recv, cat: %u, class: %u, func: %u, "
+	    "ret: %u, seq: %u\n", DEVNAME(sc),
+	    FIELD_GET(RTW89_C2H_DONE_ACK_W2_CAT, RTWB_C2H_ACK_W2(buf)),
+	    FIELD_GET(RTW89_C2H_DONE_ACK_W2_CLASS, RTWB_C2H_ACK_W2(buf)),
+	    FIELD_GET(RTW89_C2H_DONE_ACK_W2_FUNC, RTWB_C2H_ACK_W2(buf)),
+	    FIELD_GET(RTW89_C2H_DONE_ACK_W2_H2C_RETURN, RTWB_C2H_ACK_W2(buf)),
+	    FIELD_GET(RTW89_C2H_DONE_ACK_W2_H2C_SEQ, RTWB_C2H_ACK_W2(buf))));
+}
+
+/*
+ * rtw89_fw_log_dump. Formatted logs need the format dictionary, which
+ * rtw89 only loads when the log is enabled through debugfs; like rtw89
+ * without it, they are dropped. Plain logs are printed.
+ */
+static void
+rtwb_fw_log_dump(struct rtwb_softc *sc, const uint8_t *buf, uint32_t len)
+{
+	sc->sc_stats.c2h_log++;
+	if (len < RTW89_C2H_HEADER_LEN) {
+		printf("%s: c2h log length is wrong!\n", DEVNAME(sc));
+		return;
+	}
+	buf += RTW89_C2H_HEADER_LEN;
+	len -= RTW89_C2H_HEADER_LEN;
+
+	if (len >= RTW89_C2H_FW_FORMATTED_LOG_MIN_LEN &&
+	    (buf[0] | (buf[1] << 8)) == RTW89_C2H_FW_LOG_SIGNATURE)
+		return;
+	printf("%s: C2H log: %.*s\n", DEVNAME(sc), (int)len, buf);
+}
+
+/* rtw89_mac_c2h_handle, for the handlers ported so far. */
+static void
+rtwb_mac_c2h_handle(struct rtwb_softc *sc, const uint8_t *buf, uint32_t len,
+    uint8_t class, uint8_t func)
+{
+	switch (class) {
+	case RTW89_MAC_C2H_CLASS_INFO:
+		switch (func) {
+		case RTW89_MAC_C2H_FUNC_REC_ACK:
+			rtwb_mac_c2h_rec_ack(sc, buf, len);
+			return;
+		case RTW89_MAC_C2H_FUNC_DONE_ACK:
+			rtwb_mac_c2h_done_ack(sc, buf, len);
+			return;
+		case RTW89_MAC_C2H_FUNC_C2H_LOG:
+			rtwb_fw_log_dump(sc, buf, len);
+			return;
+		case RTW89_MAC_C2H_FUNC_BCN_CNT:
+			return;		/* rtw89_mac_c2h_bcn_cnt is empty */
+		}
+		break;
+	case RTW89_MAC_C2H_CLASS_FWDBG:
+	case RTW89_MAC_C2H_CLASS_ROLE:
+		sc->sc_stats.c2h_other++;
+		return;
+	}
+	sc->sc_stats.c2h_other++;
+	DPRINTF(("%s: MAC c2h class %u func %u not supported\n", DEVNAME(sc),
+	    class, func));
+}
+
+/*
+ * rtw89_fw_c2h_cmd_handle. PHY events (rate adaptation and calibration
+ * reports, rtw89_phy_c2h_handle) are not handled yet.
+ */
+static void
+rtwb_fw_c2h_cmd_handle(struct rtwb_softc *sc, struct mbuf *m,
+    const struct rtwb_c2h_attr *attr)
+{
+	const uint8_t *buf = mtod(m, const uint8_t *);
+
+	if (!(sc->sc_flags & RTWB_F_RUNNING)) {
+		sc->sc_stats.c2h_drop++;
+		return;
+	}
+
+	switch (attr->category) {
+	case RTW89_C2H_CAT_TEST:
+		break;
+	case RTW89_C2H_CAT_MAC:
+		rtwb_mac_c2h_handle(sc, buf, attr->len, attr->class,
+		    attr->func);
+		break;
+	case RTW89_C2H_CAT_OUTSRC:
+		if (attr->class >= RTW89_PHY_C2H_CLASS_BTC_MIN &&
+		    attr->class <= RTW89_PHY_C2H_CLASS_BTC_MAX) {
+			sc->sc_stats.c2h_btc++;
+			rtwb_coex_c2h_handle(sc, buf, attr->len, attr->class,
+			    attr->func);
+		} else {
+			sc->sc_stats.c2h_other++;
+			DPRINTF(("%s: PHY c2h class %u func %u not "
+			    "supported\n", DEVNAME(sc), attr->class,
+			    attr->func));
+		}
+		break;
+	}
+}
+
+/* rtw89_fw_c2h_irqsafe; consumes the mbuf. */
+void
+rtwb_fw_c2h_irqsafe(struct rtwb_softc *sc, struct mbuf *m)
+{
+	struct rtwb_c2h_attr attr;
+
+	if (rtwb_fw_c2h_parse_attr(m, &attr) != 0) {
+		sc->sc_stats.rx_err++;
+		m_freem(m);
+		return;
+	}
+	if (!rtwb_fw_c2h_chk_atomic(&attr)) {
+		if (mq_enqueue(&sc->sc_c2h_queue, m) == 0)
+			task_add(systq, &sc->sc_c2h_task);
+		return;
+	}
+	rtwb_fw_c2h_cmd_handle(sc, m, &attr);
+	m_freem(m);
+}
+
+/* rtw89_fw_c2h_work */
+void
+rtwb_fw_c2h_work(void *arg)
+{
+	struct rtwb_softc *sc = arg;
+	struct rtwb_c2h_attr attr;
+	struct mbuf_list ml;
+	struct mbuf *m;
+	int s;
+
+	mq_delist(&sc->sc_c2h_queue, &ml);
+	s = splnet();
+	while ((m = ml_dequeue(&ml)) != NULL) {
+		/* rtwb_fw_c2h_irqsafe validated the header. */
+		rtwb_fw_c2h_parse_attr(m, &attr);
+		rtwb_fw_c2h_cmd_handle(sc, m, &attr);
+		m_freem(m);
+	}
+	splx(s);
 }

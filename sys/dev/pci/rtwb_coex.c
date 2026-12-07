@@ -41,12 +41,18 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/device.h>
+#include <sys/mbuf.h>
+#include <sys/rwlock.h>
+#include <sys/task.h>
 
 #include <machine/bus.h>
 
 #include <net/if.h>
+#include <net/if_media.h>
 #include <netinet/in.h>
 #include <netinet/if_ether.h>
+
+#include <net80211/ieee80211_var.h>
 
 #include <dev/pci/pcivar.h>
 
@@ -1644,6 +1650,27 @@ rtwb_coex_action_bt_off(struct rtwb_softc *sc)
 	rtwb_coex_set_policy(sc, BTC_CXP_OFF_BT, BTC_ACT_BT_OFF);
 }
 
+/* _action_wl_off (no second BT: bt1.whql_test is never set) */
+static void
+rtwb_coex_action_wl_off(struct rtwb_softc *sc)
+{
+	struct rtwb_btc *btc = &sc->sc_btc;
+	struct rtwb_btc_wl_info *wl = &btc->wl;
+	struct rtwb_btc_dm *dm = &btc->dm;
+
+	if (wl->rf_off || dm->bt_only)
+		rtwb_coex_set_ant(sc, NM_EXEC, BTC_PHY_ALL, BTC_ANT_WOFF);
+	else if (wl->lps == BTC_LPS_RF_ON || btc->bt0.whql_test)
+		rtwb_coex_set_ant(sc, FC_EXEC, BTC_PHY_ALL, BTC_ANT_PTA);
+
+	if (dm->out_of_band)
+		rtwb_coex_set_policy(sc, BTC_CXP_OFF_EQ0, BTC_ACT_WL_OFF);
+	else if (btc->bt0.whql_test)
+		rtwb_coex_set_policy(sc, BTC_CXP_OFFB_BWB4, BTC_ACT_WL_OFF);
+	else
+		rtwb_coex_set_policy(sc, BTC_CXP_OFF_BT, BTC_ACT_WL_OFF);
+}
+
 /* _action_wl_rfk */
 static void
 rtwb_coex_action_wl_rfk(struct rtwb_softc *sc)
@@ -1666,8 +1693,8 @@ rtwb_coex_action_wl_rfk(struct rtwb_softc *sc)
 }
 
 /*
- * _run_coex. The freerun, Wi-Fi-only/off, WHQL, scan and link actions are
- * not ported yet: they need Wi-Fi role state or BT reports.
+ * _run_coex. The freerun, Wi-Fi-only, WHQL, scan and link actions are not
+ * ported yet: they need Wi-Fi role state or BT reports.
  */
 static void
 rtwb_coex_run(struct rtwb_softc *sc, uint8_t reason)
@@ -1702,14 +1729,15 @@ rtwb_coex_run(struct rtwb_softc *sc, uint8_t reason)
 	rtwb_coex_set_coex_binding(sc);
 	dm->freerun_chk = rtwb_coex_check_freerun(sc);
 
-	if (btc->ctrl.always_freerun || dm->wl_only || wl->rf_off ||
-	    dm->bt_only || wl->lps) {
-		printf("%s: coex action (freerun/wl only/wl off) not ported\n",
+	if (btc->ctrl.always_freerun || dm->wl_only) {
+		printf("%s: coex action (freerun/wl only) not ported\n",
 		    DEVNAME(sc));
 		return;
 	}
 
-	if (reason == BTC_RSN_NTFY_INIT)
+	if (wl->rf_off || dm->bt_only || wl->lps)
+		rtwb_coex_action_wl_off(sc);
+	else if (reason == BTC_RSN_NTFY_INIT)
 		rtwb_coex_action_wl_init(sc);
 	else if (!btc->bt0.enable_now)	/* no external SoC: func_type 0 */
 		rtwb_coex_action_bt_off(sc);
@@ -1845,6 +1873,90 @@ rtwb_coex_ntfy_init(struct rtwb_softc *sc, uint8_t mode)
 	rtwb_coex_fw_set_drv_info(sc, CXDRVINFO_CTRL);
 
 	rtwb_coex_run(sc, BTC_RSN_NTFY_INIT);
+}
+
+/* rtw89_btc_ntfy_radio_state */
+void
+rtwb_coex_ntfy_radio_state(struct rtwb_softc *sc, int rf_state)
+{
+	struct rtwb_btc *btc = &sc->sc_btc;
+	struct rtwb_btc_wl_info *wl = &btc->wl;
+
+	switch (rf_state) {
+	case BTC_RFCTRL_WL_OFF:
+		wl->rf_off = 1;
+		wl->lps = BTC_LPS_OFF;
+		break;
+	case BTC_RFCTRL_FW_CTRL:
+		wl->rf_off = 0;
+		wl->lps = BTC_LPS_RF_OFF;
+		break;
+	case BTC_RFCTRL_LPS_WL_ON:	/* LPS-Protocol (RFon) */
+		wl->rf_off = 0;
+		wl->lps = BTC_LPS_RF_ON;
+		break;
+	case BTC_RFCTRL_WL_ON:
+	default:
+		wl->rf_off = 0;
+		wl->lps = BTC_LPS_OFF;
+		break;
+	}
+
+	if (rf_state == BTC_RFCTRL_WL_ON) {
+		rtwb_coex_write_scbd(sc,
+		    BTC_WSCB_ACTIVE | BTC_WSCB_ON | BTC_WSCB_BTLOG, 1);
+		rtwb_coex_init_cfg(sc);
+	} else if (rf_state == BTC_RFCTRL_WL_OFF)
+		rtwb_coex_write_scbd(sc, BTC_WSCB_ALL, 0);
+	else
+		rtwb_coex_write_scbd(sc, BTC_WSCB_ACTIVE, 0);
+
+	btc->dm.tdma_instant_excute = 1;
+
+	rtwb_coex_run(sc, BTC_RSN_NTFY_RADIO_STATE);
+	wl->rf_off_pre = wl->rf_off;
+	wl->lps_pre = wl->lps;
+}
+
+/* rtw89_btc_ntfy_poweroff */
+void
+rtwb_coex_ntfy_poweroff(struct rtwb_softc *sc)
+{
+	struct rtwb_btc_wl_info *wl = &sc->sc_btc.wl;
+
+	wl->rf_off = 1;
+	wl->lps = BTC_LPS_OFF;
+
+	rtwb_coex_write_scbd(sc, BTC_WSCB_ALL, 0);
+	rtwb_coex_run(sc, BTC_RSN_NTFY_POWEROFF);
+
+	wl->rf_off_pre = wl->rf_off;
+}
+
+/*
+ * rtw89_btc_c2h_handle: coex reports from the firmware (BT state, BT
+ * scoreboard, coex run info). rtw89 updates its BT view from them and
+ * reruns _run_coex(); for now they are only counted and logged, so the
+ * BT side keeps looking off (see the comment at the top of this file).
+ */
+void
+rtwb_coex_c2h_handle(struct rtwb_softc *sc, const uint8_t *buf,
+    uint32_t len, uint8_t class, uint8_t func)
+{
+	if (len < RTW89_C2H_HEADER_LEN || class != BTFC_FW_EVENT)
+		return;
+	buf += RTW89_C2H_HEADER_LEN;
+	len -= RTW89_C2H_HEADER_LEN;
+
+	if ((func & ~BT_C2H_FUNC_BT2ND) == BTF_EVNT_BT_SCBD && len >= 4)
+		DPRINTF(("%s: coex C2H: BT%d scoreboard 0x%08x\n",
+		    DEVNAME(sc), (func & BT_C2H_FUNC_BT2ND) ? 2 : 1,
+		    buf[0] | (buf[1] << 8) | (buf[2] << 16) |
+		    ((uint32_t)buf[3] << 24)));
+	else
+		DPRINTF(("%s: coex C2H: BT%d func %u len %u\n", DEVNAME(sc),
+		    (func & BT_C2H_FUNC_BT2ND) ? 2 : 1,
+		    func & ~BT_C2H_FUNC_BT2ND, len));
 }
 
 /*

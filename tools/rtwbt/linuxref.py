@@ -58,6 +58,18 @@ iw dev wlan0 link
 iw dev wlan0 station dump
 """
 
+# Interface lifecycle only: up/down cycles, nothing transmitted.
+UPDOWN_SCRIPT = r"""
+for i in 1 2 3; do
+	echo RTWB-STAGE up $i
+	ip link set wlan0 up
+	sleep 3
+	echo RTWB-STAGE down $i
+	ip link set wlan0 down
+	sleep 1
+done
+"""
+
 
 MODULES = ["af_packet", "rtw89_8852be"]
 

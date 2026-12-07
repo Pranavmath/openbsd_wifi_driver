@@ -28,12 +28,17 @@
 #include <sys/systm.h>
 #include <sys/device.h>
 #include <sys/mbuf.h>
+#include <sys/rwlock.h>
+#include <sys/task.h>
 
 #include <machine/bus.h>
 
 #include <net/if.h>
+#include <net/if_media.h>
 #include <netinet/in.h>
 #include <netinet/if_ether.h>
+
+#include <net80211/ieee80211_var.h>
 
 #include <dev/pci/pcireg.h>
 #include <dev/pci/pcivar.h>
@@ -513,10 +518,12 @@ rtwb_pci_mode_op(struct rtwb_softc *sc)
 
 /*
  * rtw89_pci_ops_reset / rtw89_pci_reset_trx_rings: program ring sizes,
- * BD cache allocation and base addresses; restart all indexes at 0.
+ * BD cache allocation and base addresses; restart all indexes at 0. The
+ * RX buffers stay attached to their BDs. H2C slots need no release
+ * (rtw89_pci_release_fwcmd): they are fixed per BD.
  */
-static void
-rtwb_pci_reset_rings(struct rtwb_softc *sc)
+void
+rtwb_pci_reset(struct rtwb_softc *sc)
 {
 	struct rtwb_tx_ring *txr;
 	struct rtwb_rx_ring *rxr;
@@ -533,6 +540,9 @@ rtwb_pci_reset_rings(struct rtwb_softc *sc)
 	for (i = 0; i < RTWB_RXCH_NUM; i++) {
 		rxr = &sc->sc_rx[i];
 		rxr->wp = rxr->rp = 0;
+		m_freem(rxr->deliver_m);
+		rxr->deliver_m = NULL;
+		rxr->deliver_desc.ready = 0;
 		rtwb_write16(sc, rxr->regs->num, RTWB_RXBD_NUM);
 		rtwb_write32(sc, rxr->regs->desa_l, (uint32_t)rxr->bd_pa);
 		rtwb_write32(sc, rxr->regs->desa_l + 4, 0);
@@ -596,7 +606,7 @@ rtwb_pci_mac_pre_init(struct rtwb_softc *sc)
 		return error;
 	rtwb_pci_clr_idx_all(sc);
 	rtwb_pci_mode_op(sc);
-	rtwb_pci_reset_rings(sc);
+	rtwb_pci_reset(sc);
 	if ((error = rtwb_pci_rst_bdram(sc)) != 0) {
 		printf("%s: BD RAM reset timeout\n", DEVNAME(sc));
 		return error;
@@ -748,4 +758,487 @@ rtwb_pci_h2c_tx(struct rtwb_softc *sc, const void *buf, size_t len, int fwdl)
 	ring->wp = (ring->wp + 1) % RTWB_TXBD_NUM;
 	rtwb_write16(sc, ring->regs->idx, ring->wp);
 	return 0;
+}
+
+/*
+ * rtw89_pci_ops_flush_queues(drop = true): wait briefly for the hardware
+ * to fetch every data BD queued so far (__pci_flush_txch). The firmware
+ * command queue is skipped, as in rtw89.
+ */
+void
+rtwb_pci_flush_queues(struct rtwb_softc *sc)
+{
+	struct rtwb_tx_ring *ring;
+	uint32_t cur_rp;
+	int i, n;
+
+	for (i = 0; i < RTWB_TXCH_USED; i++) {
+		if (rtwb_txch[i].ch == RTWB_TXCH_CH12)
+			continue;
+		ring = &sc->sc_tx[rtwb_txch[i].ch];
+		for (n = 0; n < 60; n++) {
+			cur_rp = FIELD_GET(TXBD_HW_IDX_MASK,
+			    rtwb_read32(sc, ring->regs->idx));
+			if (cur_rp == ring->wp)
+				break;
+			delay(1);
+		}
+	}
+}
+
+/*
+ * rtw89_pci_ops_deinit: let the chip sleep, stop the DMA engines and
+ * clear all ring indexes. rtw89_pci_ltr_set(false) does nothing.
+ */
+void
+rtwb_pci_deinit(struct rtwb_softc *sc)
+{
+	/* rtw89_pci_power_wake_ax(rtwdev, false) */
+	rtwb_write32_clr(sc, R_AX_HCI_OPT_CTRL, BIT_WAKE_CTRL);
+	rtwb_pci_ctrl_dma_all(sc, 0);
+	rtwb_pci_clr_idx_all(sc);
+}
+
+/*
+ * Interrupts (rtw89_pci_config_intr_mask, rtw89_pci_enable_intr,
+ * rtw89_pci_disable_intr, rtw89_pci_recognize_intrs).
+ */
+
+/* rtw89_pci_config_intr_mask, outside of error recovery */
+void
+rtwb_pci_config_intr_mask(struct rtwb_softc *sc)
+{
+	sc->sc_halt_c2h_intrs = B_AX_HALT_C2H_INT_EN;
+	sc->sc_intrs[0] = B_AX_TXDMA_STUCK_INT_EN | B_AX_RXDMA_INT_EN |
+	    B_AX_RXP1DMA_INT_EN | B_AX_RPQDMA_INT_EN |
+	    B_AX_RXDMA_STUCK_INT_EN | B_AX_RDU_INT_EN |
+	    B_AX_RPQBD_FULL_INT_EN | B_AX_HS0ISR_IND_INT_EN;
+	sc->sc_intrs[1] = B_AX_HC10ISR_IND_INT_EN;
+}
+
+static void
+rtwb_pci_enable_intr(struct rtwb_softc *sc)
+{
+	rtwb_write32(sc, R_AX_HIMR0, sc->sc_halt_c2h_intrs);
+	rtwb_write32(sc, R_AX_PCIE_HIMR00, sc->sc_intrs[0]);
+	rtwb_write32(sc, R_AX_PCIE_HIMR10, sc->sc_intrs[1]);
+}
+
+static void
+rtwb_pci_disable_intr(struct rtwb_softc *sc)
+{
+	rtwb_write32(sc, R_AX_HIMR0, 0);
+	rtwb_write32(sc, R_AX_PCIE_HIMR00, 0);
+	rtwb_write32(sc, R_AX_PCIE_HIMR10, 0);
+}
+
+/* rtw89_pci_ops_start: rtw89_pci_enable_intr_lock */
+void
+rtwb_pci_start(struct rtwb_softc *sc)
+{
+	int s = splnet();
+
+	sc->sc_intr_running = 1;
+	rtwb_pci_enable_intr(sc);
+	splx(s);
+}
+
+/*
+ * rtw89_pci_ops_stop: rtw89_pci_disable_intr_lock, then wait for a
+ * handler that may still be running (synchronize_irq).
+ */
+void
+rtwb_pci_stop(struct rtwb_softc *sc)
+{
+	int s = splnet();
+
+	sc->sc_intr_running = 0;
+	rtwb_pci_disable_intr(sc);
+	splx(s);
+	intr_barrier(sc->sc_ih);
+}
+
+/* rtw89_pci_isr_rxd_unavail */
+static void
+rtwb_pci_isr_rxd_unavail(struct rtwb_softc *sc)
+{
+	struct rtwb_rx_ring *ring;
+	uint32_t reg_idx, hw_idx, host_idx;
+	int i;
+
+	for (i = 0; i < RTWB_RXCH_NUM; i++) {
+		ring = &sc->sc_rx[i];
+		reg_idx = rtwb_read32(sc, ring->regs->idx);
+		hw_idx = FIELD_GET(TXBD_HW_IDX_MASK, reg_idx);
+		host_idx = FIELD_GET(TXBD_HOST_IDX_MASK, reg_idx);
+		if ((hw_idx + 1) % RTWB_RXBD_NUM == host_idx)
+			DPRINTF(("%s: %d RXD unavailable\n", DEVNAME(sc), i));
+		DPRINTF(("%s: %d RXD unavailable, idx=0x%08x, len=%d\n",
+		    DEVNAME(sc), i, reg_idx, RTWB_RXBD_NUM));
+	}
+}
+
+/*
+ * Receive rings (rtw89_pci_poll_rxq_dma, rtw89_pci_poll_rpq_dma). On the
+ * 8852BE the RX BDs are in packet mode: the hardware writes a 4-byte
+ * struct rtw89_pci_rxbd_info at the start of each buffer, followed by the
+ * RX descriptor and the payload. check_rx_tag, no_rxbd_fs and
+ * rx_ring_eq_is_full are all false (rtw8852b_pci_info).
+ */
+#define RTWB_RXBD_INFO_SIZE	4	/* struct rtw89_pci_rxbd_info */
+#define RTWB_RPP_SIZE		4	/* struct rtw89_pci_rpp_fmt */
+
+struct rtwb_rxbd_info {			/* struct rtw89_pci_rx_info */
+	int		fs;
+	int		ls;
+	uint32_t	len;
+};
+
+/*
+ * rtw89_pci_rxbd_recalc: BDs the hardware has filled since `wp'. An
+ * index beyond the ring (a dead register reads all-ones) counts as none.
+ */
+static uint32_t
+rtwb_pci_rxbd_recalc(struct rtwb_softc *sc, struct rtwb_rx_ring *ring)
+{
+	uint32_t cur_rp;
+
+	cur_rp = FIELD_GET(TXBD_HW_IDX_MASK, rtwb_read32(sc, ring->regs->idx));
+	if (cur_rp >= RTWB_RXBD_NUM)
+		return 0;
+	ring->rp = cur_rp;
+	if (cur_rp >= ring->wp)
+		return cur_rp - ring->wp;
+	return RTWB_RXBD_NUM - (ring->wp - cur_rp);
+}
+
+/* rtw89_pci_rxbd_increase */
+static void
+rtwb_pci_rxbd_increase(struct rtwb_rx_ring *ring, uint32_t cnt)
+{
+	ring->wp = (ring->wp + cnt) % RTWB_RXBD_NUM;
+}
+
+/*
+ * rtw89_pci_sync_skb_for_cpu + rtw89_pci_rxbd_info_update: returns the
+ * buffer of BD `wp' and its RX BD info.
+ */
+static const uint8_t *
+rtwb_pci_rx_sync_for_cpu(struct rtwb_softc *sc, struct rtwb_rx_ring *ring,
+    struct rtwb_rxbd_info *ri)
+{
+	struct rtwb_rx_data *data = &ring->data[ring->wp];
+	const uint8_t *buf;
+	uint32_t info;
+
+	bus_dmamap_sync(sc->sc_dmat, data->map, 0, RTWB_RX_BUF_SIZE,
+	    BUS_DMASYNC_POSTREAD);
+	buf = mtod(data->m, const uint8_t *);
+	info = lemtoh32((const uint32_t *)buf);
+	ri->fs = (info & RTW89_PCI_RXBD_FS) != 0;
+	ri->ls = (info & RTW89_PCI_RXBD_LS) != 0;
+	ri->len = FIELD_GET(RTW89_PCI_RXBD_WRITE_SIZE, info);
+	return buf;
+}
+
+/* rtw89_pci_sync_skb_for_device */
+static void
+rtwb_pci_rx_sync_for_device(struct rtwb_softc *sc, struct rtwb_rx_ring *ring)
+{
+	bus_dmamap_sync(sc->sc_dmat, ring->data[ring->wp].map, 0,
+	    RTWB_RX_BUF_SIZE, BUS_DMASYNC_PREREAD);
+}
+
+/*
+ * rtw89_skb_put_rx_data: append the BD's data, from `offset' on, to the
+ * frame being assembled. Unlike rtw89, refuses to read past the buffer.
+ */
+static int
+rtwb_pci_put_rx_data(struct rtwb_softc *sc, const struct rtwb_rxbd_info *ri,
+    struct mbuf *m, const uint8_t *buf, uint32_t offset,
+    const struct rtwb_rx_desc_info *desc)
+{
+	uint32_t copy_len = ri->len - offset;
+
+	if ((uint32_t)m_trailingspace(m) < copy_len) {
+		DPRINTF(("%s: invalid rx data length bd_len=%u desc_len=%u "
+		    "offset=%u (fs=%d ls=%d)\n", DEVNAME(sc), ri->len,
+		    desc->pkt_size, offset, ri->fs, ri->ls));
+		/* The length of a single segment frame is pkt_size. */
+		if (!ri->fs || !ri->ls) {
+			printf("%s: drop rx data due to invalid length\n",
+			    DEVNAME(sc));
+			return EINVAL;
+		}
+		copy_len = desc->pkt_size;
+	}
+	if (offset > RTWB_RX_BUF_SIZE || copy_len > RTWB_RX_BUF_SIZE - offset ||
+	    (uint32_t)m_trailingspace(m) < copy_len)
+		return EINVAL;
+
+	memcpy(mtod(m, uint8_t *) + m->m_len, buf + offset, copy_len);
+	m->m_len += copy_len;
+	m->m_pkthdr.len += copy_len;
+	return 0;
+}
+
+/*
+ * rtw89_pci_rxbd_deliver_skbs: consume one BD. The first segment of a
+ * frame carries the RX descriptor; the last hands the frame to rtwb_rx().
+ */
+static void
+rtwb_pci_rxbd_deliver_one(struct rtwb_softc *sc, struct rtwb_rx_ring *ring)
+{
+	struct rtwb_rx_desc_info *desc = &ring->deliver_desc;
+	struct mbuf *new = ring->deliver_m;
+	struct rtwb_rxbd_info ri;
+	const uint8_t *buf;
+	uint32_t offset;
+
+	buf = rtwb_pci_rx_sync_for_cpu(sc, ring, &ri);
+
+	if (!ri.fs || !ri.ls)
+		DPRINTF(("%s: unexpected fs/ls=%d/%d len=%u new->len=%d\n",
+		    DEVNAME(sc), ri.fs, ri.ls, ri.len,
+		    new != NULL ? new->m_len : 0));
+
+	if (ri.fs) {
+		if (new != NULL) {
+			DPRINTF(("%s: frame should not be ready before first "
+			    "segment start\n", DEVNAME(sc)));
+			goto err_sync;
+		}
+		if (desc->ready) {
+			printf("%s: desc info should not be ready before "
+			    "first segment start\n", DEVNAME(sc));
+			goto err_sync;
+		}
+		rtwb_query_rxdesc(desc, buf, RTWB_RXBD_INFO_SIZE);
+
+		new = MCLGETL(NULL, M_DONTWAIT, desc->pkt_size);
+		if (new == NULL)
+			goto err_sync;
+		new->m_len = 0;		/* m_gethdr leaves it unset */
+		ring->deliver_m = new;
+
+		/* first segment has RX desc */
+		offset = desc->offset + desc->rxd_len;
+	} else {
+		offset = RTWB_RXBD_INFO_SIZE;
+		if (new == NULL) {
+			DPRINTF(("%s: no last frame\n", DEVNAME(sc)));
+			goto err_sync;
+		}
+	}
+	if (rtwb_pci_put_rx_data(sc, &ri, new, buf, offset, desc) != 0)
+		goto err_sync;
+	rtwb_pci_rx_sync_for_device(sc, ring);
+	rtwb_pci_rxbd_increase(ring, 1);
+
+	if (!desc->ready) {
+		printf("%s: no rx desc information\n", DEVNAME(sc));
+		goto err_free;
+	}
+	if (ri.ls) {
+		rtwb_rx(sc, desc, new);
+		ring->deliver_m = NULL;
+		desc->ready = 0;
+	}
+	return;
+
+err_sync:
+	rtwb_pci_rx_sync_for_device(sc, ring);
+	rtwb_pci_rxbd_increase(ring, 1);
+err_free:
+	sc->sc_stats.rx_err++;
+	m_freem(new);
+	ring->deliver_m = NULL;
+	desc->ready = 0;
+}
+
+/*
+ * rtw89_pci_poll_rxq_dma / rtw89_pci_rxbd_deliver: everything the
+ * hardware has filled is processed at once (NAPI would stop at its
+ * budget and poll again), then the BDs are returned to the hardware.
+ */
+static void
+rtwb_pci_poll_rxq(struct rtwb_softc *sc)
+{
+	struct rtwb_rx_ring *ring = &sc->sc_rx[RTWB_RXCH_RXQ];
+	uint32_t cnt;
+
+	cnt = rtwb_pci_rxbd_recalc(sc, ring);
+	if (cnt == 0)
+		return;
+	while (cnt--)
+		rtwb_pci_rxbd_deliver_one(sc, ring);
+	rtwb_write16(sc, ring->regs->idx, ring->wp);
+}
+
+/* rtw89_core_get_ch_dma: TX channel of a queue selector. */
+static int
+rtwb_get_ch_dma(struct rtwb_softc *sc, uint8_t qsel)
+{
+	switch (qsel) {
+	default:
+		printf("%s: cannot map qsel to dma: %d\n", DEVNAME(sc), qsel);
+		/* FALLTHROUGH */
+	case RTW89_TX_QSEL_BE_0:
+	case RTW89_TX_QSEL_BE_1:
+	case RTW89_TX_QSEL_BE_2:
+	case RTW89_TX_QSEL_BE_3:
+		return RTWB_TXCH_ACH0;
+	case RTW89_TX_QSEL_BK_0:
+	case RTW89_TX_QSEL_BK_1:
+	case RTW89_TX_QSEL_BK_2:
+	case RTW89_TX_QSEL_BK_3:
+		return RTWB_TXCH_ACH1;
+	case RTW89_TX_QSEL_VI_0:
+	case RTW89_TX_QSEL_VI_1:
+	case RTW89_TX_QSEL_VI_2:
+	case RTW89_TX_QSEL_VI_3:
+		return RTWB_TXCH_ACH2;
+	case RTW89_TX_QSEL_VO_0:
+	case RTW89_TX_QSEL_VO_1:
+	case RTW89_TX_QSEL_VO_2:
+	case RTW89_TX_QSEL_VO_3:
+		return RTWB_TXCH_ACH3;
+	case RTW89_TX_QSEL_B0_MGMT:
+		return RTWB_TXCH_CH8;
+	case RTW89_TX_QSEL_B0_HI:
+		return RTWB_TXCH_CH9;
+	case RTW89_TX_QSEL_B1_MGMT:
+		return RTW89_TXCH_CH10;
+	case RTW89_TX_QSEL_B1_HI:
+		return RTW89_TXCH_CH11;
+	}
+}
+
+/*
+ * rtw89_pci_release_rpp: a TX release report (struct rtw89_pci_rpp_fmt)
+ * for one WD page. Data frames are not sent yet, so there are no pages
+ * to release; the report is checked and counted.
+ */
+static void
+rtwb_pci_release_rpp(struct rtwb_softc *sc, const uint8_t *rpp)
+{
+	uint32_t w = lemtoh32((const uint32_t *)rpp);
+	uint16_t seq = FIELD_GET(RTW89_PCI_RPP_SEQ, w);
+	int txch = rtwb_get_ch_dma(sc, FIELD_GET(RTW89_PCI_RPP_QSEL, w));
+
+	if (txch >= RTWB_TXCH_NUM || sc->sc_tx[txch].regs == NULL) {
+		printf("%s: should no release report on txch %d\n",
+		    DEVNAME(sc), txch);
+		return;
+	}
+	if (seq >= RTW89_PCI_TXWD_NUM_MAX) {
+		printf("%s: invalid seq %d\n", DEVNAME(sc), seq);
+		return;
+	}
+	sc->sc_stats.rpp++;
+	DPRINTF(("%s: TX release report: txch %d seq %u status %u\n",
+	    DEVNAME(sc), txch, seq, FIELD_GET(RTW89_PCI_RPP_TX_STATUS, w)));
+}
+
+/*
+ * rtw89_pci_release_tx_skbs: one RPQ BD holds an RX descriptor and a
+ * series of release reports. Returns the number of BDs consumed.
+ */
+static int
+rtwb_pci_release_tx_one(struct rtwb_softc *sc, struct rtwb_rx_ring *ring)
+{
+	struct rtwb_rx_desc_info desc;
+	struct rtwb_rxbd_info ri;
+	const uint8_t *buf;
+	uint32_t offset;
+
+	buf = rtwb_pci_rx_sync_for_cpu(sc, ring, &ri);
+	if (!ri.fs || !ri.ls || ri.len > RTWB_RX_BUF_SIZE) {
+		printf("%s: cannot process RP frame not set FS/LS\n",
+		    DEVNAME(sc));
+		rtwb_pci_rx_sync_for_device(sc, ring);
+		return 0;
+	}
+
+	memset(&desc, 0, sizeof(desc));
+	rtwb_query_rxdesc(&desc, buf, RTWB_RXBD_INFO_SIZE);
+
+	/* first segment has RX desc */
+	for (offset = desc.offset + desc.rxd_len;
+	    offset + RTWB_RPP_SIZE <= ri.len; offset += RTWB_RPP_SIZE)
+		rtwb_pci_release_rpp(sc, buf + offset);
+
+	rtwb_pci_rx_sync_for_device(sc, ring);
+	rtwb_pci_rxbd_increase(ring, 1);
+	return 1;
+}
+
+/* rtw89_pci_poll_rpq_dma / rtw89_pci_release_tx */
+static void
+rtwb_pci_poll_rpq(struct rtwb_softc *sc)
+{
+	struct rtwb_rx_ring *ring = &sc->sc_rx[RTWB_RXCH_RPQ];
+	uint32_t cnt;
+
+	cnt = rtwb_pci_rxbd_recalc(sc, ring);
+	if (cnt == 0)
+		return;
+	while (cnt) {
+		if (rtwb_pci_release_tx_one(sc, ring) == 0) {
+			printf("%s: failed to release TX skbs\n", DEVNAME(sc));
+			/* skip the rest RXBD bufs */
+			rtwb_pci_rxbd_increase(ring, cnt);
+			break;
+		}
+		cnt--;
+	}
+	rtwb_write16(sc, ring->regs->idx, ring->wp);
+}
+
+/*
+ * Interrupt handler: rtw89_pci_interrupt_handler masks the interrupts,
+ * rtw89_pci_interrupt_threadfn acknowledges them and rtw89_pci_napi_poll
+ * drains both RX rings and unmasks them again. Here the three run in one
+ * go at IPL_NET.
+ */
+int
+rtwb_pci_intr(void *arg)
+{
+	struct rtwb_softc *sc = arg;
+	uint32_t halt_c2h, isrs0, isrs1;
+
+	if (!sc->sc_intr_running)
+		return 0;
+	rtwb_pci_disable_intr(sc);
+	sc->sc_stats.intr++;
+
+	/* rtw89_pci_recognize_intrs */
+	halt_c2h = rtwb_read32(sc, R_AX_HISR0) & sc->sc_halt_c2h_intrs;
+	isrs0 = rtwb_read32(sc, R_AX_PCIE_HISR00) & sc->sc_intrs[0];
+	isrs1 = rtwb_read32(sc, R_AX_PCIE_HISR10) & sc->sc_intrs[1];
+	rtwb_write32(sc, R_AX_HISR0, halt_c2h);
+	rtwb_write32(sc, R_AX_PCIE_HISR00, isrs0);
+	rtwb_write32(sc, R_AX_PCIE_HISR10, isrs1);
+
+	if (isrs0 & B_AX_RDU_INT)
+		rtwb_pci_isr_rxd_unavail(sc);
+	/*
+	 * Error recovery (rtw89_ser_notify) is not ported. The watchdog
+	 * timeout rtw89 also tests for is not in the mask on AX chips.
+	 */
+	if (halt_c2h & B_AX_HALT_C2H_INT_EN)
+		printf("%s: firmware halted, error 0x%08x\n", DEVNAME(sc),
+		    rtwb_read32(sc, R_AX_HALT_C2H));
+
+	/* rtw89_pci_napi_poll */
+	rtwb_write32(sc, R_AX_PCIE_HISR00,
+	    B_AX_RPQDMA_INT | B_AX_RPQBD_FULL_INT);
+	rtwb_pci_poll_rpq(sc);
+	rtwb_write32(sc, R_AX_PCIE_HISR00,
+	    B_AX_RXP1DMA_INT | B_AX_RXDMA_INT | B_AX_RDU_INT);
+	rtwb_pci_poll_rxq(sc);
+
+	if (sc->sc_intr_running)
+		rtwb_pci_enable_intr(sc);
+	return 1;
 }

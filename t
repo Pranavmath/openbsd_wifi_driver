@@ -21,6 +21,14 @@ def cmd_boot(args):
         print(f"booted in {t.boot_secs:.0f}s")
         t.sh("dmesg | sed -n '/^OpenBSD/h; /^OpenBSD/,$p' | grep -iE 'rtwb|realtek|8852' || true")
         t.sh("pcidump -v | grep -B1 -A3 -i realtek || true")
+        if args.updown:
+            # Same timing as linuxref.UPDOWN_SCRIPT, so traces line up.
+            t.sh("dmesg > /tmp/dmesg.boot")
+            for i in range(args.updown):
+                print(f"== up/down cycle {i + 1}")
+                t.sh("ifconfig rtwb0 up && sleep 3 && ifconfig rtwb0 && "
+                     "ifconfig rtwb0 down && sleep 1", timeout=60)
+            t.sh("dmesg | diff /tmp/dmesg.boot - | sed -n 's/^> //p'")
         if args.shell:
             os.system(f"ssh -i {config.SSH_KEY} -p {config.TEST_SSH_PORT} "
                       "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "
@@ -30,7 +38,13 @@ def cmd_boot(args):
 
 def cmd_trace_linux(args):
     """Run stock Linux rtw89 against the card, recording all MMIO."""
-    img = linuxref.build_initramfs(script="" if args.probe_only else linuxref.SCRIPT)
+    if args.probe_only:
+        script = ""
+    elif args.updown:
+        script = linuxref.UPDOWN_SCRIPT
+    else:
+        script = linuxref.SCRIPT
+    img = linuxref.build_initramfs(script=script)
     card.to_vfio()
     with Qemu("linuxref", kernel="/boot/vmlinuz-lts", initrd=img,
               append="console=ttyS0 loglevel=7", mem=1024, smp=2,
@@ -49,7 +63,7 @@ def cmd_tracecheck(args):
     ours = args.trace or os.path.join(config.RUN, "test", "qemu.log")
     refs = [os.path.join(config.VM, "ref", "traces", f)
             for f in ("linux-probe.log", "linux-connect.log",
-                      "linux-connect-2.log")]
+                      "linux-connect-2.log", "linux-updown.log")]
     allowed = set()
     for r in refs:
         allowed |= trace.written_regs(r)
@@ -91,6 +105,16 @@ def cmd_tracecheck(args):
     return 0 if ok else 1
 
 
+def cmd_updowncmp(args):
+    """Compare our last up/down trace with Linux's, write by write."""
+    from rtwbt import updown
+    ours = args.trace or os.path.join(config.RUN, "test", "qemu.log")
+    linux = os.path.join(config.VM, "ref", "traces", "linux-updown.log")
+    cycles = [args.cycle] if args.cycle else [1, 2, 3]
+    updown.compare(linux, ours, cycles, verbose=bool(args.cycle))
+    return 0
+
+
 def main():
     p = argparse.ArgumentParser(prog="t")
     p.add_argument("-v", "--verbose", action="store_true",
@@ -104,14 +128,22 @@ def main():
     b.add_argument("--no-card", action="store_true", help="don't pass the card through")
     b.add_argument("--trace", action="store_true", help="record MMIO trace in qemu.log")
     b.add_argument("--shell", action="store_true", help="interactive ssh before shutdown")
+    b.add_argument("--updown", type=int, metavar="N", default=0,
+                   help="run N scripted `ifconfig rtwb0 up/down` cycles")
     tl = sub.add_parser("trace-linux", help="record Linux rtw89 reference trace")
     tl.add_argument("--no-trace", action="store_true")
     tl.add_argument("--probe-only", action="store_true",
                     help="only load the driver (attach path), no interface bring-up")
+    tl.add_argument("--updown", action="store_true",
+                    help="interface up/down cycles only (no scan, no connect)")
     tl.add_argument("--timeout", type=int, default=240)
     sub.add_parser("host-restore", help="give the card back to Linux rtw89")
     tc = sub.add_parser("tracecheck", help="check last test trace against Linux allowlist")
     tc.add_argument("trace", nargs="?")
+    uc = sub.add_parser("updowncmp",
+                        help="compare last `boot --updown 3` trace with Linux's")
+    uc.add_argument("--cycle", type=int, help="list the differences of one cycle")
+    uc.add_argument("trace", nargs="?")
     args = p.parse_args()
 
     if args.cmd == "make-base":
@@ -126,6 +158,8 @@ def main():
         return cmd_trace_linux(args)
     elif args.cmd == "tracecheck":
         return cmd_tracecheck(args)
+    elif args.cmd == "updowncmp":
+        return cmd_updowncmp(args)
     elif args.cmd == "host-restore":
         card.to_host()
         print(f"card bound to {card.driver()}")

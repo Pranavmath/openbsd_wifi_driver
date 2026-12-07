@@ -178,6 +178,51 @@ struct rtwb_rx_data {
 	bus_dmamap_t	map;
 };
 
+/*
+ * Receive descriptor, the fields rtw89_core_query_rxdesc fills on AX
+ * chips (struct rtw89_rx_desc_info).
+ */
+struct rtwb_rx_desc_info {
+	uint16_t	pkt_size;
+	uint8_t		pkt_type;	/* RTW89_CORE_RX_TYPE_* */
+	uint8_t		drv_info_size;
+	int		long_rxdesc;
+	int		mac_info_valid;
+	uint16_t	data_rate;
+	uint8_t		gi_ltf;
+	uint8_t		bw;
+	uint32_t	free_run_cnt;
+	uint8_t		user_id;
+	int		sr_en;
+	uint8_t		ppdu_cnt;
+	uint8_t		ppdu_type;
+	int		icv_err;
+	int		crc32_err;
+	int		hw_dec;
+	int		sw_dec;
+	int		addr1_match;
+	int		ampdu;
+	uint8_t		frame_type;
+	uint8_t		rx_pl_id;
+	int		addr_cam_valid;
+	uint8_t		addr_cam_id;
+	uint8_t		sec_cam_id;
+	uint8_t		sec_type;
+	uint8_t		mac_id;
+	uint16_t	offset;		/* of the payload, from the buffer start */
+	uint16_t	rxd_len;
+	int		ready;
+};
+
+#define RTWB_RXD_SHORT_SIZE	16	/* struct rtw89_rxdesc_short */
+#define RTWB_RXD_LONG_SIZE	32	/* struct rtw89_rxdesc_long */
+
+/*
+ * RX ring (struct rtw89_pci_rx_ring). `wp' is the next BD the host
+ * processes; the hardware owns the BDs from its read index up to there.
+ * A frame spanning several BDs is assembled in deliver_m (rtw89's
+ * "diliver_skb").
+ */
 struct rtwb_rx_ring {
 	const struct rtwb_ch_regs *regs;
 	struct rtwb_rx_bd *bd;
@@ -185,6 +230,8 @@ struct rtwb_rx_ring {
 	bus_size_t	bd_off;		/* offset in the RX BD pool */
 	int		wp;
 	int		rp;
+	struct mbuf	*deliver_m;
+	struct rtwb_rx_desc_info deliver_desc;
 	struct rtwb_rx_data data[RTWB_RXBD_NUM];
 };
 
@@ -536,8 +583,29 @@ struct rtwb_btc {
 	uint8_t		policy[RTW89_BTC_POLICY_MAXLEN];
 };
 
+/* What the driver has received, for debugging (no rtw89 counterpart). */
+struct rtwb_stats {
+	uint32_t	intr;
+	uint32_t	rx_wifi;	/* 802.11 frames */
+	uint32_t	rx_ppdu_sts;	/* PPDU status reports */
+	uint32_t	rx_c2h;		/* firmware events */
+	uint32_t	rx_other;
+	uint32_t	rx_err;		/* dropped by the RX path */
+	uint32_t	rpp;		/* TX release reports */
+	uint32_t	c2h_rec_ack;
+	uint32_t	c2h_done_ack;
+	uint32_t	c2h_log;
+	uint32_t	c2h_btc;
+	uint32_t	c2h_other;	/* events not acted on */
+	uint32_t	c2h_drop;	/* received while not running */
+};
+
 struct rtwb_softc {
 	struct device		sc_dev;
+	struct ieee80211com	sc_ic;
+	int			(*sc_newstate)(struct ieee80211com *,
+				    enum ieee80211_state, int);
+	struct rwlock		sc_ioctl_rwl;
 
 	pci_chipset_tag_t	sc_pc;
 	pcitag_t		sc_tag;
@@ -545,11 +613,25 @@ struct rtwb_softc {
 	bus_space_tag_t		sc_st;
 	bus_space_handle_t	sc_sh;
 	bus_size_t		sc_sz;
+	void			*sc_ih;
 
 	int			sc_flags;
 #define RTWB_F_POWERON		0x0001
 #define RTWB_F_PROBE_DONE	0x0002
 #define RTWB_F_FW_RDY		0x0004	/* firmware running */
+#define RTWB_F_RUNNING		0x0008	/* core started (RTW89_FLAG_RUNNING) */
+#define RTWB_F_ATTACHED		0x0010	/* network interface attached */
+
+	/* Interrupt masks and state (struct rtw89_pci). */
+	uint32_t		sc_halt_c2h_intrs;
+	uint32_t		sc_intrs[2];
+	int			sc_intr_running;	/* rtwpci->running */
+
+	/* C2H events handled in process context (rtwdev->c2h_work). */
+	struct mbuf_queue	sc_c2h_queue;
+	struct task		sc_c2h_task;
+
+	struct rtwb_stats	sc_stats;
 
 	uint8_t			sc_cv;		/* chip cut version */
 	uint8_t			sc_acv;		/* analog cut version */
@@ -803,6 +885,7 @@ int	rtwb_mac_txpwr_write32_mask(struct rtwb_softc *, uint32_t, uint32_t,
 	    uint32_t);
 int	rtwb_mac_cfg_ppdu_status(struct rtwb_softc *, int);
 void	rtwb_mac_update_rts_threshold(struct rtwb_softc *);
+void	rtwb_mac_flush_txq(struct rtwb_softc *);
 
 /* rtwb_pci.c */
 int	rtwb_pci_alloc(struct rtwb_softc *);
@@ -810,6 +893,19 @@ int	rtwb_pci_mac_pre_init(struct rtwb_softc *);
 void	rtwb_pci_mac_pre_deinit(struct rtwb_softc *);
 int	rtwb_pci_mac_post_init(struct rtwb_softc *);
 int	rtwb_pci_h2c_tx(struct rtwb_softc *, const void *, size_t, int);
+void	rtwb_pci_config_intr_mask(struct rtwb_softc *);
+int	rtwb_pci_intr(void *);
+void	rtwb_pci_start(struct rtwb_softc *);
+void	rtwb_pci_stop(struct rtwb_softc *);
+void	rtwb_pci_flush_queues(struct rtwb_softc *);
+void	rtwb_pci_deinit(struct rtwb_softc *);
+void	rtwb_pci_reset(struct rtwb_softc *);
+
+/* if_rtwb.c */
+void	rtwb_query_rxdesc(struct rtwb_rx_desc_info *, const uint8_t *,
+	    uint32_t);
+void	rtwb_rx(struct rtwb_softc *, struct rtwb_rx_desc_info *,
+	    struct mbuf *);
 
 /* rtwb_fw.c */
 int	rtwb_fw_load(struct rtwb_softc *);
@@ -822,6 +918,9 @@ int	rtwb_fw_msg_reg(struct rtwb_softc *, uint8_t, int, uint32_t *,
 	    uint8_t *, uint32_t *);
 int	rtwb_fw_h2c_rf_reg(struct rtwb_softc *, const struct rtwb_rf_reg_info *,
 	    uint16_t, uint8_t);
+int	rtwb_fw_h2c_fw_log(struct rtwb_softc *);
+void	rtwb_fw_c2h_irqsafe(struct rtwb_softc *, struct mbuf *);
+void	rtwb_fw_c2h_work(void *);
 
 /* rtwb_phy.c */
 uint32_t rtwb_phy_read_rf_v1(struct rtwb_softc *, int, uint32_t, uint32_t);
@@ -840,6 +939,10 @@ void	rtwb_phy_set_gain_offset(struct rtwb_softc *, uint8_t);
 void	rtwb_coex_init(struct rtwb_softc *);
 void	rtwb_coex_ntfy_init(struct rtwb_softc *, uint8_t);
 void	rtwb_coex_ntfy_wl_rfk(struct rtwb_softc *, uint8_t, uint8_t, uint8_t);
+void	rtwb_coex_ntfy_radio_state(struct rtwb_softc *, int);
+void	rtwb_coex_ntfy_poweroff(struct rtwb_softc *);
+void	rtwb_coex_c2h_handle(struct rtwb_softc *, const uint8_t *, uint32_t,
+	    uint8_t, uint8_t);
 uint8_t	rtwb_coex_phymap(struct rtwb_softc *, int, uint8_t);
 
 /* rtwb_rfk.c */
