@@ -1,0 +1,219 @@
+# RTL8852BE OpenBSD Driver — Plan
+
+Status: agreed 2026-12-07. Living document; update as facts change.
+
+## 1. Goal
+
+A native OpenBSD driver for the laptop's Realtek RTL8852BE
+(PCI `10ec:b852`, Lenovo subsystem `17aa:4853`, host slot `0000:2b:00.0`).
+
+Priorities, in order:
+
+0. **Never damage the hardware** (see §2). This overrides everything below.
+1. **It works**: reliable scan, connect, roam/reconnect, suspend not required initially.
+2. **It is fast**: target is Linux `rtw89` throughput on the same network
+   (~100 Mbps measured by the user; FreeBSD gets ~20 Mbps).
+3. **Code quality**: clean, idiomatic OpenBSD kernel code. Pragmatic, not slop.
+
+Scope: personal laptop use only; no upstreaming. Networks that must work:
+
+| Network | Security | Milestone |
+|---|---|---|
+| "Stanford" (campus) | Open, MAC registration | First target |
+| Home / phone hotspot | WPA2-PSK (CCMP) | Required, after speed work |
+
+Out of scope for now: 802.11ax (OpenBSD net80211 has no HE support), WPA3,
+802.1X/eduroam, Bluetooth (separate USB function), suspend/resume, AP mode.
+Any of these can be revisited later.
+
+## 2. Hardware safety rules
+
+The laptop has exactly one WiFi chip. Bricking it ≈ bricking the laptop.
+
+Hard rules:
+
+- **Never write efuse.** It is one-time-programmable and holds the MAC,
+  calibration and board data. Efuse is read-only for us; no code path that
+  issues an efuse write command may exist in the driver.
+- **Never touch flash** of any kind (none is expected on this chip; firmware
+  is loaded into RAM on every power-up).
+- **Only Realtek's stock firmware blob**, unmodified, from linux-firmware
+  (`rtw89/rtw8852b_fw*.bin`), version matched to the code we port.
+- **TX power and regulatory limits ≤ what Linux rtw89 uses** for the same
+  channel/country. Power tables are ported verbatim, never hand-tuned upward.
+- **No improvised register writes.** PHY/RF/MAC init sequences are ported
+  faithfully from rtw89. The Linux MMIO trace (§5.3) is used as an allowlist:
+  writes our driver makes that Linux never makes are flagged and reviewed.
+- **When unsure whether something is persistent or risky, don't do it — ask.**
+
+Why the test setup is itself safe:
+
+- The card runs inside a VM behind the IOMMU (VFIO), so a buggy driver
+  cannot DMA into host memory.
+- The card supports PCIe Function Level Reset; QEMU resets it on VM start
+  and stop, returning it to power-on state.
+- Realistic worst case: the card wedges and needs a host reboot (full power
+  cycle). Nothing in our process writes persistent state on the chip.
+
+## 3. Facts established
+
+- Host: Alpine Linux, i5-1235U (12 threads), 23 GiB RAM, VT-d active,
+  `/dev/kvm` and `qemu-system-x86_64` present.
+- The WiFi card is **alone in its IOMMU group** and supports `flr` and
+  `bus` reset → clean VFIO passthrough.
+- Host has wired ethernet (`eth0`), so passing the card to a VM does not cut
+  connectivity.
+- Campus network as seen by Linux rtw89: 5 GHz, channel 36, **20 MHz**,
+  open (no RSN IE), link rate **VHT MCS8, 2 spatial streams, short GI =
+  173.3 Mbps**, signal ~-57 dBm.
+- Consequence: speed comes from **2x2 MIMO + A-MPDU aggregation + short GI**,
+  not from 11ax or wide channels. 2x2 HT at 20 MHz tops out at 144 Mbps PHY;
+  VHT gives 173 Mbps. Both are within reach of OpenBSD net80211.
+- OpenBSD has **no loadable kernel modules**: every driver change means a
+  kernel rebuild and reboot. The test loop is designed around that.
+
+To verify early (assumptions, not yet facts):
+
+- Current OpenBSD release and the exact state of net80211 VHT and Tx
+  A-MPDU support (believed present via iwm/iwx work).
+- The campus network allows routed traffic from the WiFi subnet to the
+  host's ethernet address (would enable iperf3, see §5.4).
+
+## 4. Driver architecture
+
+A native OpenBSD driver on net80211, structured like `iwx(4)`. No LinuxKPI
+shim — that shim is the likely reason FreeBSD is slow, and it fights
+OpenBSD's model. Chip logic is ported from Linux `rtw89` (dual BSD/GPL).
+
+Working name: `rtwb(4)` (device `rtwb0`).
+
+Layers, bottom to top:
+
+1. **PCI / DMA** — BAR mapping, TX rings (per AC + management + firmware
+   command ring), RX ring(s), buffer descriptors, interrupt handling and
+   mitigation, power-state handling (ASPM/LPS disabled initially, as a
+   simplification, enabled later only as rtw89 does).
+2. **Firmware / MAC** — firmware download, H2C (host→chip) command and
+   C2H (chip→host) event channel, MAC init, efuse **read**, MAC address,
+   port/role configuration, hardware crypto keys (CCMP).
+3. **PHY / RF / BB** — init tables, channel switching, TX power tables,
+   calibration triggers. Mostly data tables plus sequencing; ported as
+   verbatim as possible. This is the highest-risk layer and gets the most
+   scrutiny against the Linux trace.
+4. **net80211 glue** — attach, scan, state machine (auth/assoc/run), HT/VHT
+   capability advertisement, Block Ack sessions (RX reordering, TX
+   aggregation), rate reporting, ifmedia, WPA2 key install.
+
+Design decisions:
+
+- **Let the firmware do the work it already does**: rate adaptation and
+  calibration run in firmware on this chip. We report rates from C2H events
+  rather than running net80211's software rate control. Less code, better
+  speed.
+- **Hardware crypto** for CCMP, matching rtw89, so WPA2 costs no CPU and
+  doesn't limit throughput.
+- **One chip, one variant**: only the 8852B code paths are ported. The rtw89
+  multi-chip abstraction (chip_info ops tables) is flattened where it adds
+  nothing, but data tables keep rtw89's layout so they can be diffed and
+  refreshed against upstream.
+- Source tree: driver lives in this repo (e.g. `sys/dev/pci/if_rtwb*.c`,
+  `if_rtwbreg.h`, tables in separate files) and is overlaid onto an OpenBSD
+  `sys/` tree at build time.
+
+## 5. Test platform
+
+Requirement: the agent can iterate autonomously, quickly, with no reboots of
+the laptop and no human in the loop.
+
+### 5.1 Components
+
+- **Build VM** (OpenBSD, no card): holds the OpenBSD source tree, builds
+  kernels. Always runs a known-good kernel, so a broken driver never breaks
+  the build environment.
+- **Test VM** (OpenBSD, card passed through via `vfio-pci`): boots the
+  freshly built kernel. Disk is a disposable overlay (`-snapshot`), so every
+  run starts from the same clean state. Kernel delivered by PXE from QEMU's
+  built-in TFTP server, or by copying into the overlay (whichever proves more
+  reliable).
+- **Linux reference VM** (Alpine, card passed through, stock rtw89): used to
+  record the reference register/command trace (§5.3).
+- **Host scripts** (`./t`, in this repo): orchestrate everything. Serial
+  consoles of all VMs are captured to log files; management traffic uses a
+  separate virtio-net NIC so ssh never depends on the driver under test.
+
+### 5.2 The loop: `./t run`
+
+1. Sync driver sources to the build VM, incremental kernel build.
+2. Rebind the card to `vfio-pci` if needed; boot the test VM with the new
+   kernel.
+3. A test script runs in the guest: attach → firmware load → scan → join
+   Stanford → DHCP → ping → throughput.
+4. Collect serial console, `dmesg`, driver debug output, results.
+   Kernel panics drop into ddb, which auto-dumps a backtrace over serial,
+   then the VM is killed.
+5. Summarize pass/fail per stage plus throughput numbers.
+
+Target: about a minute per cycle. Sub-commands for partial steps (`./t build`,
+`./t boot`, `./t console`, `./t trace-linux`, `./t bench`, `./t host-restore`
+to give the card back to Linux rtw89).
+
+### 5.3 Linux reference trace (differential testing)
+
+Boot the Linux reference VM with QEMU's VFIO BAR mmap disabled
+(`x-no-mmap=on`) and VFIO region trace events enabled, so **every MMIO read
+and write rtw89 performs is logged** with offset, size and value. Uses:
+
+- Debugging: diff our driver's register sequence against Linux's at each
+  stage (power-on, firmware download, MAC init, channel switch, connect).
+- Safety: Linux's set of written registers is an allowlist. Any write
+  outside it is flagged before it reaches hardware again.
+- Ground truth when rtw89 source is ambiguous (which code path runs for this
+  exact chip/board/efuse).
+
+Same trick can trace our own driver in the test VM for the diff.
+
+### 5.4 Throughput measurement (no LAN iperf server)
+
+- **A/B against Linux, interleaved**: run the identical benchmark from the
+  Linux host over `wlan0` and from the OpenBSD test VM, alternating runs, so
+  time-of-day load on the campus network cancels out. The target is a
+  ratio (OpenBSD / Linux), not an absolute number.
+- **Benchmark**: multi-stream HTTP download and upload against a public CDN
+  speed endpoint, repeated N times, median reported.
+- **Better if available**: iperf3 from the test VM over WiFi to an iperf3
+  server on the host's ethernet address, routed through the campus network.
+  Needs verification (§3).
+- Also record link-level metrics from the driver (PHY rate, NSS, retries,
+  A-MPDU sizes) — these explain *why* throughput differs.
+
+WPA2 testing: requires a WPA2 network nearby (e.g. user's phone hotspot)
+when we get there; will ask the user at that point.
+
+## 6. Milestones
+
+| # | Milestone | Done when |
+|---|---|---|
+| M0 | Test platform | `./t run` boots a stock OpenBSD kernel in the test VM with the card visible in `pcidump`; Linux reference trace recorded; `./t host-restore` gives the card back to Linux cleanly |
+| M1 | Attach + firmware | Driver attaches, powers on the chip, loads stock firmware, firmware responds to H2C, efuse MAC read correctly (matches Linux) |
+| M2 | Scan | `ifconfig rtwb0 scan` lists nearby APs on 2.4 and 5 GHz |
+| M3 | Connect | Joins "Stanford", DHCP lease, ping and HTTP work; survives reconnect |
+| M4 | Speed | 2x2 HT/VHT, short GI, RX reordering + TX A-MPDU, hardware rate control; throughput within reach of Linux in interleaved A/B |
+| M5 | WPA2-PSK | Hardware CCMP; connects to home/hotspot WPA2 networks with full speed |
+| M6 | Install on host | Instructions/build for running the driver on the laptop's real OpenBSD install |
+
+Each milestone ends with a short note in this file: what works, numbers,
+known issues.
+
+## 7. Risks and open questions
+
+- **VFIO quirks**: some Realtek PCIe devices misbehave after reset in
+  passthrough. Mitigation: FLR is supported; fallback is host reboot.
+- **Calibration / PHY complexity** is the bulk of rtw89 8852B code. Porting
+  verbatim and diffing against the trace is the mitigation; reinventing it
+  is not an option (both for safety and correctness).
+- **net80211 limits**: no 11ax; VHT/Tx-aggregation maturity to be verified.
+  Not a blocker for the 173 Mbps campus link.
+- **Firmware/version coupling**: firmware H2C formats change across
+  versions. Pin one firmware version and port the matching rtw89 revision.
+- **Campus MAC registration**: driver must use the efuse MAC (no
+  randomization) so the network recognizes the device.

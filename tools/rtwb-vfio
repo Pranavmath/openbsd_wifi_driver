@@ -1,0 +1,87 @@
+#!/bin/sh
+# rtwb-vfio: the only part of the test platform that runs as root.
+#
+# Installed root-owned at /usr/local/sbin/rtwb-vfio and allowed via doas
+# without a password. It can do exactly three things, all restricted to the
+# laptop's RTL8852BE:
+#
+#   to-vfio            detach the card from Linux rtw89, hand it to vfio-pci,
+#                      give the invoking user access to its /dev/vfio group
+#   to-host            give the card back to Linux rtw89
+#   memlock <pid>      raise RLIMIT_MEMLOCK of a process owned by the invoking
+#                      user (the ./t launcher; QEMU inherits it). VFIO pins
+#                      all guest RAM.
+#
+# Nothing here writes to the device itself; it only changes which kernel
+# driver is bound to it. Binding/unbinding triggers the normal PCI function
+# reset, the same thing that happens on suspend/resume or module reload.
+
+set -eu
+
+DEV=0000:2b:00.0
+VENDOR=0x10ec
+DEVICE=0xb852
+SYS=/sys/bus/pci/devices/$DEV
+
+die() { echo "rtwb-vfio: $*" >&2; exit 1; }
+
+[ "$(id -u)" = 0 ] || die "must run as root (via doas)"
+USER_NAME=${DOAS_USER:-}
+[ -n "$USER_NAME" ] || die "must be invoked through doas"
+
+[ -d "$SYS" ] || die "$DEV not present"
+[ "$(cat $SYS/vendor)" = $VENDOR ] && [ "$(cat $SYS/device)" = $DEVICE ] ||
+    die "$DEV is not the expected RTL8852BE"
+
+GROUP=$(basename "$(readlink $SYS/iommu_group)")
+# Refuse if anything else shares the IOMMU group: we would be handing it out.
+[ "$(ls $SYS/iommu_group/devices)" = "$DEV" ] ||
+    die "IOMMU group $GROUP contains other devices"
+
+current_driver() {
+	if [ -e $SYS/driver ]; then basename "$(readlink $SYS/driver)"; fi
+}
+
+case "${1:-}" in
+to-vfio)
+	modprobe vfio-pci
+	drv=$(current_driver)
+	if [ "$drv" != vfio-pci ]; then
+		[ -z "$drv" ] || echo $DEV > $SYS/driver/unbind
+		echo vfio-pci > $SYS/driver_override
+		echo $DEV > /sys/bus/pci/drivers_probe
+	fi
+	[ "$(current_driver)" = vfio-pci ] || die "bind to vfio-pci failed"
+	# udev/mdev may not have created the node yet
+	i=0
+	while [ ! -e /dev/vfio/$GROUP ] && [ $i -lt 50 ]; do
+		sleep 0.1; i=$((i + 1))
+	done
+	chown "$USER_NAME" /dev/vfio/$GROUP
+	echo "$DEV -> vfio-pci (group $GROUP)"
+	;;
+to-host)
+	drv=$(current_driver)
+	[ -z "$drv" ] || [ "$drv" = vfio-pci ] || [ "$drv" = rtw89_8852be ] ||
+	    die "unexpected driver $drv"
+	if [ "$drv" = vfio-pci ]; then
+		echo $DEV > $SYS/driver/unbind
+	fi
+	echo > $SYS/driver_override
+	echo $DEV > /sys/bus/pci/drivers_probe
+	echo "$DEV -> $(current_driver)"
+	;;
+memlock)
+	pid=${2:-}
+	case "$pid" in ''|*[!0-9]*) die "bad pid" ;; esac
+	[ -d /proc/$pid ] || die "no such process"
+	owner=$(stat -c %U /proc/$pid)
+	[ "$owner" = "$USER_NAME" ] || die "process not owned by $USER_NAME"
+	python3 -c 'import resource,sys
+resource.prlimit(int(sys.argv[1]), resource.RLIMIT_MEMLOCK,
+    (resource.RLIM_INFINITY, resource.RLIM_INFINITY))' "$pid"
+	;;
+*)
+	die "usage: rtwb-vfio to-vfio | to-host | memlock <pid>"
+	;;
+esac

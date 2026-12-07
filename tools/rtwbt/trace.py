@@ -1,0 +1,51 @@
+"""MMIO trace parsing and comparison.
+
+Traces come from QEMU's vfio_region_read/vfio_region_write trace events
+(BAR mmap disabled, so every access is seen). Lines look like:
+
+    vfio_region_write  (0000:2b:00.0:region2+0x270, 0x81000041, 4)
+    vfio_region_read  (0000:2b:00.0:region2+0x270, 4) = 0xa1000041
+"""
+
+import re
+from collections import Counter
+
+_W = re.compile(r"vfio_region_write\s+\(\S+:region(\d+)\+0x([0-9a-f]+), 0x([0-9a-f]+), (\d)\)")
+_R = re.compile(r"vfio_region_read\s+\(\S+:region(\d+)\+0x([0-9a-f]+), (\d)\) = 0x([0-9a-f]+)")
+
+
+def parse(path):
+    """Yield (op, region, offset, size, value) tuples in order."""
+    with open(path, errors="replace") as f:
+        for line in f:
+            m = _W.search(line)
+            if m:
+                yield ("W", int(m[1]), int(m[2], 16), int(m[4]), int(m[3], 16))
+                continue
+            m = _R.search(line)
+            if m:
+                yield ("R", int(m[1]), int(m[2], 16), int(m[3]), int(m[4], 16))
+
+
+def written_regs(path):
+    """Set of (region, 4-byte-aligned offset) the trace ever writes."""
+    return {(r, off & ~3) for op, r, off, _, _ in parse(path) if op == "W"}
+
+
+def summary(path):
+    ops = list(parse(path))
+    reads = sum(1 for o in ops if o[0] == "R")
+    writes = len(ops) - reads
+    regs = Counter((o[1], o[2] & ~3) for o in ops if o[0] == "W")
+    return {"reads": reads, "writes": writes, "distinct_written": len(regs),
+            "top_written": regs.most_common(15)}
+
+
+def check_allowlist(ref_path, our_path):
+    """Writes in `our_path` to registers `ref_path` (Linux) never writes."""
+    allowed = written_regs(ref_path)
+    bad = Counter()
+    for op, r, off, size, val in parse(our_path):
+        if op == "W" and (r, off & ~3) not in allowed:
+            bad[(r, off & ~3)] += 1
+    return bad

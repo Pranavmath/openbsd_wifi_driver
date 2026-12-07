@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""rtwb test platform. Run `./t -h` for commands."""
+
+import argparse
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools"))
+
+from rtwbt import build, card, config, install, linuxref, testvm  # noqa: E402
+from rtwbt.vm import Qemu  # noqa: E402
+
+
+def cmd_boot(args):
+    """Boot the test VM, run `pcidump`/dmesg checks, then shut it down."""
+    with testvm.TestVM(stock=args.stock, with_card=not args.no_card,
+                       echo=args.verbose, trace=args.trace) as t:
+        if t.panicked:
+            print(f"KERNEL PANIC; see {t.vm.path('serial.log')}")
+            return 1
+        print(f"booted in {t.boot_secs:.0f}s")
+        t.sh("dmesg | sed -n '/^OpenBSD/h; /^OpenBSD/,$p' | grep -iE 'rtwb|realtek|8852' || true")
+        t.sh("pcidump -v | grep -B1 -A3 -i realtek || true")
+        if args.shell:
+            os.system(f"ssh -i {config.SSH_KEY} -p {config.TEST_SSH_PORT} "
+                      "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "
+                      "-o LogLevel=ERROR root@127.0.0.1")
+    return 0
+
+
+def cmd_trace_linux(args):
+    """Run stock Linux rtw89 against the card, recording all MMIO."""
+    img = linuxref.build_initramfs()
+    card.to_vfio()
+    with Qemu("linuxref", kernel="/boot/vmlinuz-lts", initrd=img,
+              append="console=ttyS0 loglevel=7", mem=1024, smp=2,
+              vfio=config.WIFI_PCI, vfio_trace=not args.no_trace,
+              echo=args.verbose) as vm:
+        con = vm.start()
+        i, _ = con.expect(["RTWB-LINUX-DONE", "Kernel panic"], timeout=args.timeout)
+        vm.wait(30)
+    print(f"console: {vm.path('serial.log')}\nmmio trace: {vm.path('qemu.log')}")
+    return 0
+
+
+def main():
+    p = argparse.ArgumentParser(prog="t")
+    p.add_argument("-v", "--verbose", action="store_true",
+                   help="echo VM serial consoles to stdout")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("make-base", help="install OpenBSD into vm/base.qcow2 (once)")
+    sub.add_parser("build", help="build the RTWB kernel in the build VM")
+    sub.add_parser("build-down", help="shut down the build VM")
+    b = sub.add_parser("boot", help="boot the test VM with the card and inspect it")
+    b.add_argument("--stock", action="store_true", help="stock GENERIC.MP kernel from disk")
+    b.add_argument("--no-card", action="store_true", help="don't pass the card through")
+    b.add_argument("--trace", action="store_true", help="record MMIO trace in qemu.log")
+    b.add_argument("--shell", action="store_true", help="interactive ssh before shutdown")
+    tl = sub.add_parser("trace-linux", help="record Linux rtw89 reference trace")
+    tl.add_argument("--no-trace", action="store_true")
+    tl.add_argument("--timeout", type=int, default=240)
+    sub.add_parser("host-restore", help="give the card back to Linux rtw89")
+    args = p.parse_args()
+
+    if args.cmd == "make-base":
+        install.make_base(echo=args.verbose)
+    elif args.cmd == "build":
+        build.kernel()
+    elif args.cmd == "build-down":
+        build.down()
+    elif args.cmd == "boot":
+        return cmd_boot(args)
+    elif args.cmd == "trace-linux":
+        return cmd_trace_linux(args)
+    elif args.cmd == "host-restore":
+        card.to_host()
+        print(f"card bound to {card.driver()}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
