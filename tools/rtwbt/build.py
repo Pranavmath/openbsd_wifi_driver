@@ -49,6 +49,6 @@ def kernel():
     if r.returncode != 0:
         raise SystemExit("kernel build failed")
     os.makedirs(os.path.dirname(KERNEL_OUT), exist_ok=True)
-    ssh.fetch(port, "/usr/obj/rtwb/bsd", KERNEL_OUT + ".new")
+    ssh.fetch(port, "/usr/obj/rtwb/bsd.boot", KERNEL_OUT + ".new")
     os.replace(KERNEL_OUT + ".new", KERNEL_OUT)
     print(f"kernel built in {time.monotonic() - t0:.0f}s -> {KERNEL_OUT}")

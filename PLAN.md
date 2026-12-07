@@ -204,6 +204,36 @@ when we get there; will ask the user at that point.
 Each milestone ends with a short note in this file: what works, numbers,
 known issues.
 
+### M0 status (2026-12-07): done
+
+Commands:
+
+| Command | What it does |
+|---|---|
+| `./t make-base` | One-time unattended OpenBSD 8.0 install → `vm/base.qcow2` (~4 min) |
+| `./t build` | Sync `sys/` into the build VM, incremental kernel build (~13 s; first build ~4 min) |
+| `./t boot [--stock] [--no-card] [--trace] [--shell]` | Boot snapshot test VM with the card, show attach/pcidump (~21 s) |
+| `./t trace-linux` | Stock Linux rtw89 in a RAM-only VM: scan, connect, DHCP, ping; records every MMIO + config access |
+| `./t host-restore` | Give the card back to Linux rtw89 (host WiFi reconnects by itself) |
+| `./t build-down` | Shut down the build VM |
+
+Verified:
+
+- OpenBSD test VM sees the card behind a PCIe root port; the stub `rtwb0`
+  attaches (no hardware access).
+- Linux reference VM fully works through passthrough: 5 GHz ch36,
+  VHT-MCS7 2SS, DHCP, 0% ping loss. Reference trace saved under
+  `vm/ref/traces/` (~38k reads, ~31k writes, 2951 distinct registers).
+- Card moves host ↔ VM repeatedly without issues; host WiFi recovers.
+- Firmware in use by Linux: `rtw8852b_fw-2.bin`, version 0.29.29.19.
+  Chip: CV 1, RFE 1.
+- Host Linux upload baseline: 85–108 Mbps (Cloudflare `__up`). Download
+  method still open (Cloudflare `__down` refuses curl's user agent).
+
+Notes: test kernel is GENERIC.MP minus GPU drivers (half the size, faster
+TFTP boot). The card stays bound to vfio-pci between runs; use
+`./t host-restore` to return it to Linux.
+
 ## 7. Risks and open questions
 
 - **VFIO quirks**: some Realtek PCIe devices misbehave after reset in
