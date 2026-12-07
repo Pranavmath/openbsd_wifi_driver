@@ -8,3 +8,4 @@ file	dev/pci/rtwb_mac.c		rtwb
 file	dev/pci/rtwb_efuse.c		rtwb
 file	dev/pci/rtwb_fw.c		rtwb
 file	dev/pci/rtwb_pci.c		rtwb
+file	dev/pci/rtwb_phy.c		rtwb

@@ -29,6 +29,7 @@
 #define RTWB_EFUSE_DAV_LOG_SIZE	16
 #define RTWB_PHYCAP_ADDR	0x580
 #define RTWB_PHYCAP_SIZE	128
+#define RTWB_RF_PATH_NUM	2
 /* Phycap byte marking a factory power calibration (PWR_K_CHK_*). */
 #define RTWB_PWR_K_CHK_OFFSET	0x5e9
 #define RTWB_PWR_K_CHK_VALUE	0xaa
@@ -67,6 +68,29 @@ struct rtwb_fw_section {
 	const uint8_t	*addr;
 };
 
+/*
+ * PHY register table (struct rtw89_phy_table). The register pairs live in
+ * a firmware file element and stay little-endian; the file is kept for
+ * the lifetime of the device, so tables point into it.
+ */
+struct rtwb_reg2_def {			/* struct rtw89_reg2_def */
+	uint32_t	addr;
+	uint32_t	data;
+};
+
+struct rtwb_phy_table {
+	const struct rtwb_reg2_def *regs;	/* NULL: element absent */
+	uint32_t	n_regs;
+	int		rf_path;		/* radio tables only */
+};
+
+struct rtwb_fw_elm_info {		/* struct rtw89_fw_elm_info */
+	struct rtwb_phy_table bb_tbl;
+	struct rtwb_phy_table bb_gain;
+	struct rtwb_phy_table rf_radio[RTWB_RF_PATH_NUM];
+	struct rtwb_phy_table rf_nctl;
+};
+
 struct rtwb_fw {
 	u_char		*file;		/* whole firmware file */
 	size_t		filesize;
@@ -78,6 +102,7 @@ struct rtwb_fw {
 	uint32_t	part_size;	/* download chunk size */
 	int		nsections;
 	struct rtwb_fw_section sections[10];	/* FWDL_SECTION_MAX_NUM */
+	struct rtwb_fw_elm_info elm;	/* PHY tables from file elements */
 };
 
 /*
@@ -163,6 +188,41 @@ struct rtwb_rx_ring {
 	struct rtwb_rx_data data[RTWB_RXBD_NUM];
 };
 
+/*
+ * PHY (rtw89 phy.c). DBCC is never enabled on AX chips (rtw89_core_init),
+ * so there is only PHY_0 / MAC_0 and the *_idx variants of rtw89's
+ * accessors reduce to the plain ones.
+ */
+#define RTWB_PHY_CR_BASE	0x10000	/* rtw89_phy_gen_ax.cr_base */
+
+/* struct rtw89_phy_bb_gain_info, filled from the BB gain table. */
+struct rtwb_bb_gain_info {
+	int8_t	lna_gain[RTW89_BB_GAIN_BAND_NR][RF_PATH_MAX][LNA_GAIN_NUM];
+	int8_t	tia_gain[RTW89_BB_GAIN_BAND_NR][RF_PATH_MAX][TIA_GAIN_NUM];
+	int8_t	lna_gain_bypass[RTW89_BB_GAIN_BAND_NR][RF_PATH_MAX]
+		    [LNA_GAIN_NUM];
+	int8_t	lna_op1db[RTW89_BB_GAIN_BAND_NR][RF_PATH_MAX][LNA_GAIN_NUM];
+	int8_t	tia_lna_op1db[RTW89_BB_GAIN_BAND_NR][RF_PATH_MAX]
+		    [LNA_GAIN_NUM + 1];		/* TIA0_LNA0~6 + TIA1_LNA6 */
+	int8_t	rpl_ofst_20[RTW89_BB_GAIN_BAND_NR][RF_PATH_MAX];
+	int8_t	rpl_ofst_40[RTW89_BB_GAIN_BAND_NR][RF_PATH_MAX]
+		    [RTW89_BB_RXSC_NUM_40];
+	int8_t	rpl_ofst_80[RTW89_BB_GAIN_BAND_NR][RF_PATH_MAX]
+		    [RTW89_BB_RXSC_NUM_80];
+	int8_t	rpl_ofst_160[RTW89_BB_GAIN_BAND_NR][RF_PATH_MAX]
+		    [RTW89_BB_RXSC_NUM_160];
+};
+
+/*
+ * RF registers written through the table are also handed to the firmware
+ * (struct rtw89_fw_h2c_rf_reg_info), in pages of one H2C each.
+ */
+struct rtwb_rf_reg_info {
+	int		rf_path;
+	uint32_t	h2c[RTW89_H2C_RF_PAGE_NUM][RTW89_H2C_RF_PAGE_SIZE];
+	uint16_t	curr_idx;
+};
+
 struct rtwb_softc {
 	struct device		sc_dev;
 
@@ -199,6 +259,9 @@ struct rtwb_softc {
 	struct rtwb_dmamem	sc_h2c_buf;	/* one slot per CH12 BD */
 	struct rtwb_tx_ring	sc_tx[RTWB_TXCH_NUM];
 	struct rtwb_rx_ring	sc_rx[RTWB_RXCH_NUM];
+
+	/* PHY (rtwb_phy.c) */
+	struct rtwb_bb_gain_info sc_bb_gain;
 };
 
 #define DEVNAME(sc)	((sc)->sc_dev.dv_xname)
@@ -325,6 +388,47 @@ rtwb_write8_clr(struct rtwb_softc *sc, uint32_t reg, uint8_t bits)
 	rtwb_write8(sc, reg, rtwb_read8(sc, reg) & ~bits);
 }
 
+/*
+ * PHY register accessors (rtw89_phy_{read,write}32*): baseband registers
+ * are addressed relative to the PHY CR base.
+ */
+static inline uint32_t
+rtwb_phy_read32(struct rtwb_softc *sc, uint32_t addr)
+{
+	return rtwb_read32(sc, addr + RTWB_PHY_CR_BASE);
+}
+
+static inline uint32_t
+rtwb_phy_read32_mask(struct rtwb_softc *sc, uint32_t addr, uint32_t mask)
+{
+	return rtwb_read32_mask(sc, addr + RTWB_PHY_CR_BASE, mask);
+}
+
+static inline void
+rtwb_phy_write32(struct rtwb_softc *sc, uint32_t addr, uint32_t data)
+{
+	rtwb_write32(sc, addr + RTWB_PHY_CR_BASE, data);
+}
+
+static inline void
+rtwb_phy_write32_set(struct rtwb_softc *sc, uint32_t addr, uint32_t bits)
+{
+	rtwb_write32_set(sc, addr + RTWB_PHY_CR_BASE, bits);
+}
+
+static inline void
+rtwb_phy_write32_clr(struct rtwb_softc *sc, uint32_t addr, uint32_t bits)
+{
+	rtwb_write32_clr(sc, addr + RTWB_PHY_CR_BASE, bits);
+}
+
+static inline void
+rtwb_phy_write32_mask(struct rtwb_softc *sc, uint32_t addr, uint32_t mask,
+    uint32_t data)
+{
+	rtwb_write32_mask(sc, addr + RTWB_PHY_CR_BASE, mask, data);
+}
+
 /* rtwb_mac.c */
 int	rtwb_poll32(struct rtwb_softc *, uint32_t, uint32_t, uint32_t, int,
 	    int, uint32_t *);
@@ -339,6 +443,8 @@ int	rtwb_mac_init(struct rtwb_softc *);
 void	rtwb_mac_disable_cpu(struct rtwb_softc *);
 int	rtwb_mac_enable_cpu(struct rtwb_softc *, uint8_t, int);
 int	rtwb_mac_fwdl_check_path_ready(struct rtwb_softc *, int);
+int	rtwb_mac_reset_bb_rf(struct rtwb_softc *);
+int	rtwb_mac_txpwr_write32(struct rtwb_softc *, uint32_t, uint32_t);
 
 /* rtwb_pci.c */
 int	rtwb_pci_alloc(struct rtwb_softc *);
@@ -354,6 +460,15 @@ int	rtwb_fw_setup_phycap(struct rtwb_softc *);
 int	rtwb_fw_h2c_send(struct rtwb_softc *, uint8_t, uint8_t, uint8_t, int,
 	    int, const void *, size_t);
 int	rtwb_fw_h2c_set_ofld_cfg(struct rtwb_softc *);
+int	rtwb_fw_h2c_rf_reg(struct rtwb_softc *, const struct rtwb_rf_reg_info *,
+	    uint16_t, uint8_t);
+
+/* rtwb_phy.c */
+uint32_t rtwb_phy_read_rf_v1(struct rtwb_softc *, int, uint32_t, uint32_t);
+int	rtwb_phy_write_rf_v1(struct rtwb_softc *, int, uint32_t, uint32_t,
+	    uint32_t);
+int	rtwb_phy_init_bb_reg(struct rtwb_softc *);
+int	rtwb_phy_init_rf_reg(struct rtwb_softc *);
 
 /* rtwb_efuse.c */
 int	rtwb_efuse_read_fw_secure(struct rtwb_softc *);

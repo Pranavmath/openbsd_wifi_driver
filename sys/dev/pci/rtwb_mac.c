@@ -939,6 +939,43 @@ rtwb_mac_enable_bb_rf(struct rtwb_softc *sc)
 	return 0;
 }
 
+/* rtw8852bx_mac_disable_bb_rf (__rtw8852bx_mac_disable_bb_rf) */
+static int
+rtwb_mac_disable_bb_rf(struct rtwb_softc *sc)
+{
+	uint8_t wl_rfc_s0, wl_rfc_s1;
+	int error;
+
+	rtwb_write32_clr(sc, R_AX_WLRF_CTRL, B_AX_AFC_AFEDIG);
+	rtwb_write8_clr(sc, R_AX_SYS_FUNC_EN,
+	    B_AX_FEN_BBRSTB | B_AX_FEN_BB_GLB_RSTN);
+
+	if ((error = rtwb_read_xtal_si(sc, XTAL_SI_WL_RFC_S0, &wl_rfc_s0)) != 0)
+		return error;
+	wl_rfc_s0 &= ~XTAL_SI_RF00S_EN;
+	error = rtwb_write_xtal_si(sc, XTAL_SI_WL_RFC_S0, wl_rfc_s0,
+	    FULL_BIT_MASK);
+	if (error)
+		return error;
+
+	if ((error = rtwb_read_xtal_si(sc, XTAL_SI_WL_RFC_S1, &wl_rfc_s1)) != 0)
+		return error;
+	wl_rfc_s1 &= ~XTAL_SI_RF10S_EN;
+	return rtwb_write_xtal_si(sc, XTAL_SI_WL_RFC_S1, wl_rfc_s1,
+	    FULL_BIT_MASK);
+}
+
+/* rtw89_chip_reset_bb_rf: pre-config BB/RF, BB reset/RFC reset. */
+int
+rtwb_mac_reset_bb_rf(struct rtwb_softc *sc)
+{
+	int error;
+
+	if ((error = rtwb_mac_disable_bb_rf(sc)) != 0)
+		return error;
+	return rtwb_mac_enable_bb_rf(sc);
+}
+
 /* sys_init_ax: dmac_func_en_ax, cmac_func_en_ax(MAC_0), chip_func_en_ax */
 static void
 rtwb_mac_sys_init(struct rtwb_softc *sc)
@@ -1523,4 +1560,37 @@ rtwb_mac_init(struct rtwb_softc *sc)
 fail:
 	rtwb_mac_pwr_off(sc);
 	return error;
+}
+
+/*
+ * rtw89_mac_get_txpwr_cr_ax for PHY_0: TX power registers must lie in the
+ * CMAC range. The queue layout is always SCC on AX (rtw89_core_init), so
+ * CMAC1 registers are unavailable.
+ */
+static int
+rtwb_mac_get_txpwr_cr(struct rtwb_softc *sc, uint32_t reg_base,
+    uint32_t *cr)
+{
+	if (reg_base < R_AX_PWR_RATE_CTRL || reg_base > CMAC1_END_ADDR_AX ||
+	    reg_base >= CMAC1_START_ADDR_AX) {
+		printf("%s: TX power register 0x%x out of range\n",
+		    DEVNAME(sc), reg_base);
+		return EINVAL;
+	}
+	*cr = reg_base;
+	return 0;
+}
+
+/* rtw89_mac_txpwr_write32(rtwdev, RTW89_PHY_0, ...) */
+int
+rtwb_mac_txpwr_write32(struct rtwb_softc *sc, uint32_t reg_base,
+    uint32_t val)
+{
+	uint32_t cr;
+	int error;
+
+	if ((error = rtwb_mac_get_txpwr_cr(sc, reg_base, &cr)) != 0)
+		return error;
+	rtwb_write32(sc, cr, val);
+	return 0;
 }

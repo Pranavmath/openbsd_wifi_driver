@@ -181,6 +181,119 @@ rtwb_fw_hdr_parse(struct rtwb_softc *sc)
 	return 0;
 }
 
+/* struct rtw89_fw_element_hdr, including its 8-byte union head. */
+#define RTWB_FW_ELM_HDR_SIZE	32
+
+/* rtw89_mfw_get_size: elements follow the last image in the container. */
+static uint32_t
+rtwb_mfw_get_size(struct rtwb_softc *sc)
+{
+	const uint8_t *info;
+
+	/* rtwb_mfw_recognize validated the header and its image table. */
+	info = sc->sc_fw.file + RTWB_MFW_HDR_SIZE +
+	    (sc->sc_fw.file[1] - 1) * RTWB_MFW_INFO_SIZE;
+	return rtwb_le32(info + 4) + rtwb_le32(info + 8);
+}
+
+/*
+ * rtw89_build_phy_tbl_from_elm: the table points at the element's register
+ * pairs in the firmware file. Returns 1 if the element is ignored.
+ */
+static int
+rtwb_fw_elm_phy_tbl(struct rtwb_softc *sc, const uint8_t *elm, uint32_t id,
+    uint32_t size)
+{
+	struct rtwb_fw_elm_info *ei = &sc->sc_fw.elm;
+	struct rtwb_phy_table *tbl;
+	uint16_t aid;
+	uint8_t idx;
+	int rf_path = -1;
+
+	switch (id) {
+	case RTW89_FW_ELEMENT_ID_BB_REG:
+		tbl = &ei->bb_tbl;
+		break;
+	case RTW89_FW_ELEMENT_ID_BB_GAIN:
+		tbl = &ei->bb_gain;
+		break;
+	case RTW89_FW_ELEMENT_ID_RADIO_A:
+	case RTW89_FW_ELEMENT_ID_RADIO_B:
+	case RTW89_FW_ELEMENT_ID_RADIO_C:
+	case RTW89_FW_ELEMENT_ID_RADIO_D:
+		rf_path = RF_PATH_A + (id - RTW89_FW_ELEMENT_ID_RADIO_A);
+		/* rf_radio[] slots beyond our paths are never used. */
+		idx = elm[24];		/* u.reg2.idx */
+		if (idx >= RTWB_RF_PATH_NUM)
+			return 1;
+		tbl = &ei->rf_radio[idx];
+		break;
+	case RTW89_FW_ELEMENT_ID_RF_NCTL:
+		tbl = &ei->rf_nctl;
+		break;
+	default:
+		return 1;
+	}
+
+	/* rtw89_hal::aid is 0 on AX chips. */
+	aid = elm[12] | (elm[13] << 8);
+	if (aid != 0 || tbl->regs != NULL)
+		return 1;
+
+	tbl->regs = (const struct rtwb_reg2_def *)(elm + RTWB_FW_ELM_HDR_SIZE);
+	tbl->n_regs = size / sizeof(struct rtwb_reg2_def);
+	tbl->rf_path = rf_path;
+	return 0;
+}
+
+/*
+ * rtw89_fw_recognize_elements, PHY table elements only: walk the 16-byte
+ * aligned elements after the firmware images. The file buffer is
+ * malloc(9)-aligned, so the register pairs are 32-bit aligned.
+ */
+static int
+rtwb_fw_recognize_elements(struct rtwb_softc *sc)
+{
+	/* Needed elements; rtw89 falls back to a built-in BB gain table. */
+	const uint32_t needed = (1U << RTW89_FW_ELEMENT_ID_BB_REG) |
+	    (1U << RTW89_FW_ELEMENT_ID_BB_GAIN) |
+	    (1U << RTW89_FW_ELEMENT_ID_RADIO_A) |
+	    (1U << RTW89_FW_ELEMENT_ID_RADIO_B) |
+	    (1U << RTW89_FW_ELEMENT_ID_RF_NCTL);
+	struct rtwb_fw *fw = &sc->sc_fw;
+	const uint8_t *elm;
+	uint32_t found = 0, id, size;
+	size_t offset;
+
+	offset = roundup(rtwb_mfw_get_size(sc), RTW89_FW_ELEMENT_ALIGN);
+	while (offset + RTWB_FW_ELM_HDR_SIZE < fw->filesize) {
+		elm = fw->file + offset;
+		id = rtwb_le32(elm);
+		size = rtwb_le32(elm + 4);
+		if (size > fw->filesize - offset - RTWB_FW_ELM_HDR_SIZE) {
+			printf("%s: firmware element size exceeds\n",
+			    DEVNAME(sc));
+			break;
+		}
+		if (rtwb_fw_elm_phy_tbl(sc, elm, id, size) == 0)
+			found |= 1U << id;
+		offset = roundup(offset + RTWB_FW_ELM_HDR_SIZE + size,
+		    RTW89_FW_ELEMENT_ALIGN);
+	}
+
+	if ((found & needed) != needed) {
+		printf("%s: firmware elements 0x%08x are missing\n",
+		    DEVNAME(sc), needed & ~found);
+		memset(&fw->elm, 0, sizeof(fw->elm));
+		return ENOENT;
+	}
+	DPRINTF(("%s: PHY tables: BB %u, gain %u, radio A %u, radio B %u, "
+	    "NCTL %u\n", DEVNAME(sc), fw->elm.bb_tbl.n_regs,
+	    fw->elm.bb_gain.n_regs, fw->elm.rf_radio[0].n_regs,
+	    fw->elm.rf_radio[1].n_regs, fw->elm.rf_nctl.n_regs));
+	return 0;
+}
+
 /* request_firmware + rtw89_fw_recognize (normal firmware only) */
 int
 rtwb_fw_load(struct rtwb_softc *sc)
@@ -204,6 +317,8 @@ rtwb_fw_load(struct rtwb_softc *sc)
 		error = rtwb_mfw_recognize(sc, RTW89_FW_NORMAL);
 	if (error == 0)
 		error = rtwb_fw_hdr_parse(sc);
+	if (error == 0)
+		error = rtwb_fw_recognize_elements(sc);
 	if (error) {
 		printf("%s: invalid firmware %s (%d)\n", DEVNAME(sc),
 		    RTWB_FW_NAME, error);
@@ -424,6 +539,18 @@ rtwb_fw_h2c_set_ofld_cfg(struct rtwb_softc *sc)
 
 	return rtwb_fw_h2c_send(sc, H2C_CAT_MAC, H2C_CL_MAC_FW_OFLD,
 	    H2C_FUNC_OFLD_CFG, 0, 1, cfg, sizeof(cfg));
+}
+
+/* rtw89_fw_h2c_rf_reg: one page of RF register values for the firmware. */
+int
+rtwb_fw_h2c_rf_reg(struct rtwb_softc *sc, const struct rtwb_rf_reg_info *info,
+    uint16_t len, uint8_t page)
+{
+	uint8_t class = info->rf_path == RF_PATH_A ?
+	    H2C_CL_OUTSRC_RF_REG_A : H2C_CL_OUTSRC_RF_REG_B;
+
+	return rtwb_fw_h2c_send(sc, H2C_CAT_OUTSRC, class, page, 0, 0,
+	    info->h2c[page], len);
 }
 
 /*
