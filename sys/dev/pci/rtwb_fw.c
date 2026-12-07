@@ -1,0 +1,491 @@
+/*	$OpenBSD$	*/
+
+/*
+ * Copyright (c) 2026 The rtwb authors
+ *
+ * Permission to use, copy, modify, and distribute this software for any
+ * purpose with or without fee is hereby granted, provided that the above
+ * copyright notice and this permission notice appear in all copies.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+ * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+ * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+ * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+ * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+ */
+
+/*
+ * Firmware loading and download (rtw89 fw.c).
+ *
+ * The firmware file is Realtek's, unmodified. It is sent to the chip over
+ * the H2C DMA channel and runs from the chip's RAM; nothing is written to
+ * any non-volatile memory.
+ */
+
+#include <sys/param.h>
+#include <sys/systm.h>
+#include <sys/device.h>
+#include <sys/malloc.h>
+
+#include <machine/bus.h>
+
+#include <net/if.h>
+#include <netinet/in.h>
+#include <netinet/if_ether.h>
+
+#include <dev/pci/pcivar.h>
+
+#include <dev/pci/if_rtwbreg.h>
+#include <dev/pci/if_rtwbvar.h>
+
+/* struct rtw89_mfw_hdr / rtw89_mfw_info */
+#define RTWB_MFW_HDR_SIZE	16
+#define RTWB_MFW_INFO_SIZE	16
+
+/* struct rtw89_fw_hdr (v0): 8 words, then 4 words per section. */
+#define RTWB_FW_HDR_SIZE	32
+#define RTWB_FW_SEC_HDR_SIZE	16
+
+static inline uint32_t
+rtwb_le32(const uint8_t *p)
+{
+	return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+/*
+ * rtw89_mfw_recognize: pick the image of `type' for the closest chip cut
+ * not newer than ours, ignoring manufacturing (mp) images.
+ */
+static int
+rtwb_mfw_recognize(struct rtwb_softc *sc, uint8_t type)
+{
+	struct rtwb_fw *fw = &sc->sc_fw;
+	const uint8_t *mfw = fw->file, *info, *best = NULL;
+	uint32_t shift, size;
+	int i, n;
+
+	if (fw->filesize < RTWB_MFW_HDR_SIZE || mfw[0] != RTW89_MFW_SIG)
+		return EINVAL;
+	n = mfw[1];
+	if (RTWB_MFW_HDR_SIZE + n * RTWB_MFW_INFO_SIZE > fw->filesize)
+		return EINVAL;
+
+	for (i = 0; i < n; i++) {
+		/* cv, type, mp, rsvd, shift, size, rsvd2 */
+		info = mfw + RTWB_MFW_HDR_SIZE + i * RTWB_MFW_INFO_SIZE;
+		if (info[1] != type || info[2] != 0 || info[0] > sc->sc_cv)
+			continue;
+		if (best == NULL || best[0] < info[0])
+			best = info;
+	}
+	if (best == NULL)
+		return ENOENT;
+
+	shift = rtwb_le32(best + 4);
+	size = rtwb_le32(best + 8);
+	if (shift > fw->filesize || size > fw->filesize - shift)
+		return EINVAL;
+	fw->img = mfw + shift;
+	fw->imgsize = size;
+	return 0;
+}
+
+/*
+ * rtw89_fw_hdr_parser_v0: section table, header lengths. Without secure
+ * boot, signature sections are downloaded like any other section.
+ */
+static int
+rtwb_fw_hdr_parse(struct rtwb_softc *sc)
+{
+	struct rtwb_fw *fw = &sc->sc_fw;
+	struct rtwb_fw_section *sec;
+	const uint8_t *hdr = fw->img, *sh, *bin, *end = fw->img + fw->imgsize;
+	uint32_t w1, w3, w6, w7, base_hdr_len, mssc, mssc_len;
+	int i;
+
+	if (fw->imgsize < RTWB_FW_HDR_SIZE)
+		return EINVAL;
+	w1 = rtwb_le32(hdr + 4);
+	w3 = rtwb_le32(hdr + 12);
+	w6 = rtwb_le32(hdr + 24);
+	w7 = rtwb_le32(hdr + 28);
+
+	if (FIELD_GET(FW_HDR_W3_HDR_VER, w3) != 0) {
+		printf("%s: unsupported firmware header version %u\n",
+		    DEVNAME(sc), FIELD_GET(FW_HDR_W3_HDR_VER, w3));
+		return ENOTSUP;
+	}
+	fw->ver[0] = FIELD_GET(FW_HDR_W1_MAJOR_VERSION, w1);
+	fw->ver[1] = FIELD_GET(FW_HDR_W1_MINOR_VERSION, w1);
+	fw->ver[2] = FIELD_GET(FW_HDR_W1_SUBVERSION, w1);
+	fw->ver[3] = FIELD_GET(FW_HDR_W1_SUBINDEX, w1);
+
+	fw->nsections = FIELD_GET(FW_HDR_W6_SEC_NUM, w6);
+	if (fw->nsections == 0 || fw->nsections > FWDL_SECTION_MAX_NUM ||
+	    fw->nsections > nitems(fw->sections))
+		return EINVAL;
+	base_hdr_len = RTWB_FW_HDR_SIZE + fw->nsections * RTWB_FW_SEC_HDR_SIZE;
+	if (base_hdr_len > fw->imgsize)
+		return EINVAL;
+
+	fw->part_size = FWDL_SECTION_PER_PKT_LEN;	/* AX generation */
+	if (w7 & FW_HDR_W7_DYN_HDR) {
+		fw->hdr_len = FIELD_GET(FW_HDR_W3_LEN, w3);
+		if (fw->hdr_len < base_hdr_len + 4 || fw->hdr_len > fw->imgsize)
+			return EINVAL;
+		fw->dyn_hdr_len = fw->hdr_len - base_hdr_len;
+		/* struct rtw89_fw_dynhdr_hdr: hdr_len must match. */
+		if (rtwb_le32(hdr + base_hdr_len) != fw->dyn_hdr_len)
+			return EINVAL;
+	} else {
+		fw->hdr_len = base_hdr_len;
+		fw->dyn_hdr_len = 0;
+	}
+
+	bin = hdr + fw->hdr_len;
+	for (i = 0; i < fw->nsections; i++) {
+		sh = hdr + RTWB_FW_HDR_SIZE + i * RTWB_FW_SEC_HDR_SIZE;
+		sec = &fw->sections[i];
+		w1 = rtwb_le32(sh + 4);
+		sec->type = FIELD_GET(FWSECTION_HDR_W1_SECTIONTYPE, w1);
+		sec->len = FIELD_GET(FWSECTION_HDR_W1_SEC_SIZE, w1);
+		if (w1 & FWSECTION_HDR_W1_CHECKSUM)
+			sec->len += FWDL_SECTION_CHKSUM_LEN;
+		sec->dladdr = rtwb_le32(sh) & 0x1fffffff;
+		sec->addr = bin;
+
+		mssc_len = 0;
+		if (sec->type == FWDL_SECURITY_SECTION_TYPE) {
+			mssc = rtwb_le32(sh + 8);
+			if ((mssc & FORMATTED_MSSC_MASK) == FORMATTED_MSSC) {
+				/* Only used by newer, secure-boot firmware. */
+				printf("%s: formatted MSS section not "
+				    "supported\n", DEVNAME(sc));
+				return ENOTSUP;
+			}
+			/* Trailing signatures; only sent with secure boot. */
+			mssc_len = mssc * FWDL_SECURITY_SIGLEN;
+		}
+		if (sec->len > end - bin || mssc_len > end - bin - sec->len)
+			return EINVAL;
+		DPRINTF(("%s: fw section %d: type %u len 0x%x dl 0x%08x\n",
+		    DEVNAME(sc), i, sec->type, sec->len, sec->dladdr));
+		bin += sec->len + mssc_len;
+	}
+	if (bin != end) {
+		printf("%s: firmware size mismatch\n", DEVNAME(sc));
+		return EINVAL;
+	}
+	return 0;
+}
+
+/* request_firmware + rtw89_fw_recognize (normal firmware only) */
+int
+rtwb_fw_load(struct rtwb_softc *sc)
+{
+	struct rtwb_fw *fw = &sc->sc_fw;
+	int error;
+
+	if (fw->file != NULL)
+		return 0;
+
+	error = loadfirmware(RTWB_FW_NAME, &fw->file, &fw->filesize);
+	if (error) {
+		printf("%s: could not read firmware %s (%d)\n", DEVNAME(sc),
+		    RTWB_FW_NAME, error);
+		return error;
+	}
+
+	/* rtw89_fw_recognize tries the CE variant first. */
+	error = rtwb_mfw_recognize(sc, RTW89_FW_NORMAL_CE);
+	if (error == ENOENT)
+		error = rtwb_mfw_recognize(sc, RTW89_FW_NORMAL);
+	if (error == 0)
+		error = rtwb_fw_hdr_parse(sc);
+	if (error) {
+		printf("%s: invalid firmware %s (%d)\n", DEVNAME(sc),
+		    RTWB_FW_NAME, error);
+		free(fw->file, M_DEVBUF, fw->filesize);
+		fw->file = NULL;
+		return error;
+	}
+	return 0;
+}
+
+/*
+ * rtw89_fw_download_hdr: the image header goes first, with an H2C header
+ * and the chunk size patched in (__rtw89_fw_download_tweak_hdr_v0).
+ */
+static int
+rtwb_fw_download_hdr(struct rtwb_softc *sc)
+{
+	struct rtwb_fw *fw = &sc->sc_fw;
+	uint8_t buf[H2C_HEADER_LEN + 256];
+	uint32_t len = fw->hdr_len - fw->dyn_hdr_len, w7;
+	uint32_t hdr0, hdr1;
+	int error;
+
+	if (len < RTWB_FW_HDR_SIZE || H2C_HEADER_LEN + len > sizeof(buf))
+		return EINVAL;
+
+	hdr0 = FIELD_PREP(H2C_HDR_DEL_TYPE, FWCMD_TYPE_H2C) |
+	    FIELD_PREP(H2C_HDR_CAT, H2C_CAT_MAC) |
+	    FIELD_PREP(H2C_HDR_CLASS, H2C_CL_MAC_FWDL) |
+	    FIELD_PREP(H2C_HDR_FUNC, H2C_FUNC_MAC_FWHDR_DL) |
+	    FIELD_PREP(H2C_HDR_H2C_SEQ, sc->sc_h2c_seq);
+	hdr1 = FIELD_PREP(H2C_HDR_TOTAL_LEN, len + H2C_HEADER_LEN);
+	htolem32((uint32_t *)&buf[0], hdr0);
+	htolem32((uint32_t *)&buf[4], hdr1);
+
+	memcpy(buf + H2C_HEADER_LEN, fw->img, len);
+	w7 = rtwb_le32(buf + H2C_HEADER_LEN + 28);
+	w7 = (w7 & ~FW_HDR_W7_PART_SIZE) |
+	    FIELD_PREP(FW_HDR_W7_PART_SIZE, fw->part_size);
+	htolem32((uint32_t *)&buf[H2C_HEADER_LEN + 28], w7);
+
+	if ((error = rtwb_pci_h2c_tx(sc, buf, H2C_HEADER_LEN + len, 0)) != 0)
+		return error;
+
+	if (rtwb_mac_fwdl_check_path_ready(sc, 0)) {
+		printf("%s: firmware download path not ready\n", DEVNAME(sc));
+		return ETIMEDOUT;
+	}
+	rtwb_write32(sc, R_AX_HALT_H2C_CTRL, 0);
+	rtwb_write32(sc, R_AX_HALT_C2H_CTRL, 0);
+	return 0;
+}
+
+/* __rtw89_fw_download_main: each section in part_size chunks, no header. */
+static int
+rtwb_fw_download_sections(struct rtwb_softc *sc)
+{
+	struct rtwb_fw *fw = &sc->sc_fw;
+	const struct rtwb_fw_section *sec;
+	const uint8_t *p;
+	uint32_t resid, n;
+	int i, error;
+
+	for (i = 0; i < fw->nsections; i++) {
+		sec = &fw->sections[i];
+		p = sec->addr;
+		for (resid = sec->len; resid > 0; resid -= n, p += n) {
+			n = MIN(resid, fw->part_size);
+			if ((error = rtwb_pci_h2c_tx(sc, p, n, 1)) != 0) {
+				printf("%s: firmware section %d: H2C failed "
+				    "(%d)\n", DEVNAME(sc), i, error);
+				return error;
+			}
+		}
+	}
+	return 0;
+}
+
+/* rtw89_fw_check_rdy(RTW89_FWDL_CHECK_FREERTOS_DONE) */
+static int
+rtwb_fw_check_rdy(struct rtwb_softc *sc)
+{
+	uint32_t v;
+	int sts;
+
+	if (rtwb_poll32(sc, R_AX_WCPU_FW_CTRL, B_AX_WCPU_FWDL_STS_MASK,
+	    FIELD_PREP(B_AX_WCPU_FWDL_STS_MASK, RTW89_FWDL_WCPU_FW_INIT_RDY),
+	    1, FWDL_WAIT_CNT, &v) == 0)
+		return 0;
+
+	sts = FIELD_GET(B_AX_WCPU_FWDL_STS_MASK, v);
+	switch (sts) {
+	case RTW89_FWDL_CHECKSUM_FAIL:
+		printf("%s: firmware checksum failure\n", DEVNAME(sc));
+		return EINVAL;
+	case RTW89_FWDL_SECURITY_FAIL:
+		printf("%s: firmware security failure\n", DEVNAME(sc));
+		return EINVAL;
+	case RTW89_FWDL_CV_NOT_MATCH:
+		printf("%s: firmware does not match chip cut\n", DEVNAME(sc));
+		return EINVAL;
+	default:
+		printf("%s: unexpected firmware status %d\n", DEVNAME(sc), sts);
+		return EBUSY;
+	}
+}
+
+/* __rtw89_fw_download, normal firmware, AX generation. */
+static int
+rtwb_fw_download_once(struct rtwb_softc *sc)
+{
+	int error;
+
+	rtwb_mac_disable_cpu(sc);
+	if ((error = rtwb_mac_enable_cpu(sc, 0, 1)) != 0)
+		return error;
+
+	if (rtwb_mac_fwdl_check_path_ready(sc, 1)) {
+		printf("%s: H2C path not ready\n", DEVNAME(sc));
+		error = ETIMEDOUT;
+		goto fail;
+	}
+	if ((error = rtwb_fw_download_hdr(sc)) != 0)
+		goto fail;
+	if ((error = rtwb_fw_download_sections(sc)) != 0)
+		goto fail;
+
+	sc->sc_h2c_seq = 0;
+	sc->sc_h2c_counter = 0;
+	sc->sc_c2h_counter = 0;
+	delay(5000);
+	if ((error = rtwb_fw_check_rdy(sc)) != 0)
+		goto fail;
+	return 0;
+
+fail:
+	/* rtw89_fw_dl_fail_dump, read-only part */
+	printf("%s: firmware download failed: 0x1e0 = 0x%08x, 0x%x = 0x%08x\n",
+	    DEVNAME(sc), rtwb_read32(sc, R_AX_WCPU_FW_CTRL), R_AX_BOOT_DBG,
+	    rtwb_read32(sc, R_AX_BOOT_DBG));
+	return error;
+}
+
+/* rtw89_fw_download: up to five attempts. */
+int
+rtwb_fw_download(struct rtwb_softc *sc)
+{
+	int i, error;
+
+	/*
+	 * Secure-boot parts need a signature selected by efuse data and a
+	 * patched section length. This chip is not one; refuse rather than
+	 * send a firmware image the boot ROM would reject.
+	 */
+	if (sc->sc_fw_sec.secure_boot) {
+		printf("%s: secure boot not supported\n", DEVNAME(sc));
+		return ENOTSUP;
+	}
+
+	for (i = 0; i < 5; i++) {
+		if ((error = rtwb_fw_download_once(sc)) == 0)
+			return 0;
+	}
+	return error;
+}
+
+/*
+ * Register-based firmware messages (rtw89_fw_msg_reg): four 32-bit words
+ * each way, for use before the DMA C2H path is running.
+ */
+#define RTWB_H2CREG_NUM		4
+#define RTWB_C2HREG_NUM		4
+
+/* rtw89_fw_write_h2c_reg */
+static int
+rtwb_fw_write_h2c_reg(struct rtwb_softc *sc, uint8_t func, int content_len,
+    uint32_t *w)
+{
+	static const uint32_t regs[RTWB_H2CREG_NUM] = {
+		R_AX_H2CREG_DATA0, R_AX_H2CREG_DATA1, R_AX_H2CREG_DATA2,
+		R_AX_H2CREG_DATA3
+	};
+	int i, len;
+
+	for (i = 0; rtwb_read8(sc, R_AX_H2CREG_CTRL) != 0; i++) {
+		if (i == 5) {
+			printf("%s: firmware does not process H2C registers\n",
+			    DEVNAME(sc));
+			return ETIMEDOUT;
+		}
+		delay(1000);
+	}
+
+	len = howmany(content_len + RTW89_H2CREG_HDR_LEN, sizeof(uint32_t));
+	w[0] = (w[0] & ~(RTW89_H2CREG_HDR_FUNC_MASK | RTW89_H2CREG_HDR_LEN_MASK)) |
+	    FIELD_PREP(RTW89_H2CREG_HDR_FUNC_MASK, func) |
+	    FIELD_PREP(RTW89_H2CREG_HDR_LEN_MASK, len);
+	for (i = 0; i < RTWB_H2CREG_NUM; i++)
+		rtwb_write32(sc, regs[i], w[i]);
+
+	sc->sc_h2c_counter++;
+	rtwb_write8(sc, R_AX_UDM1 + 1, (rtwb_read8(sc, R_AX_UDM1 + 1) &
+	    ~(B_AX_UDM1_HALMAC_H2C_DEQ_CNT_MASK >> 8)) |
+	    FIELD_PREP(B_AX_UDM1_HALMAC_H2C_DEQ_CNT_MASK >> 8,
+	    sc->sc_h2c_counter));
+	rtwb_write8(sc, R_AX_H2CREG_CTRL, B_AX_H2CREG_TRIGGER);
+	return 0;
+}
+
+/* rtw89_fw_read_c2h_reg: returns the C2H function id in *func. */
+static int
+rtwb_fw_read_c2h_reg(struct rtwb_softc *sc, uint8_t *func, uint32_t *w)
+{
+	static const uint32_t regs[RTWB_C2HREG_NUM] = {
+		R_AX_C2HREG_DATA0, R_AX_C2HREG_DATA1, R_AX_C2HREG_DATA2,
+		R_AX_C2HREG_DATA3
+	};
+	int i;
+
+	for (i = 0; rtwb_read8(sc, R_AX_C2HREG_CTRL) == 0; i++) {
+		if (i == RTW89_C2H_TIMEOUT) {
+			printf("%s: C2H register timeout\n", DEVNAME(sc));
+			return ETIMEDOUT;
+		}
+		delay(1);
+	}
+	for (i = 0; i < RTWB_C2HREG_NUM; i++)
+		w[i] = rtwb_read32(sc, regs[i]);
+	rtwb_write8(sc, R_AX_C2HREG_CTRL, 0);
+	*func = FIELD_GET(RTW89_C2HREG_HDR_FUNC_MASK, w[0]);
+
+	sc->sc_c2h_counter++;
+	rtwb_write8(sc, R_AX_UDM1 + 1, (rtwb_read8(sc, R_AX_UDM1 + 1) &
+	    ~(B_AX_UDM1_HALMAC_C2H_ENQ_CNT_MASK >> 8)) |
+	    FIELD_PREP(B_AX_UDM1_HALMAC_C2H_ENQ_CNT_MASK >> 8,
+	    sc->sc_c2h_counter));
+	return 0;
+}
+
+/*
+ * rtw89_mac_setup_phycap (part 0 only on AX): ask the firmware for the
+ * chip's spatial streams and antenna configuration.
+ */
+int
+rtwb_fw_setup_phycap(struct rtwb_softc *sc)
+{
+	uint32_t h2c[RTWB_H2CREG_NUM] = { 0 }, c2h[RTWB_C2HREG_NUM];
+	uint8_t func, tx_nss, rx_nss, tx_ant, rx_ant;
+	int error;
+
+	/* GET_FEATURE, part 0, no content on AX. */
+	h2c[0] = FIELD_PREP(RTW89_H2CREG_GET_FEATURE_PART_NUM, 0);
+	error = rtwb_fw_write_h2c_reg(sc, RTW89_FWCMD_H2CREG_FUNC_GET_FEATURE,
+	    0, h2c);
+	if (error == 0)
+		error = rtwb_fw_read_c2h_reg(sc, &func, c2h);
+	if (error == 0 && func != RTW89_FWCMD_C2HREG_FUNC_PHY_CAP)
+		error = EINVAL;
+	if (error) {
+		printf("%s: could not read PHY capabilities (%d)\n",
+		    DEVNAME(sc), error);
+		return error;
+	}
+
+	tx_nss = FIELD_GET(RTW89_C2HREG_PHYCAP_W1_TX_NSS, c2h[1]);
+	rx_nss = FIELD_GET(RTW89_C2HREG_PHYCAP_W0_RX_NSS, c2h[0]);
+	tx_ant = FIELD_GET(RTW89_C2HREG_PHYCAP_W3_ANT_TX_NUM, c2h[3]);
+	rx_ant = FIELD_GET(RTW89_C2HREG_PHYCAP_W3_ANT_RX_NUM, c2h[3]);
+
+	/* rtw8852b_chip_info: two streams each way. */
+	sc->sc_tx_nss = tx_nss ? MIN(tx_nss, 2) : 2;
+	sc->sc_rx_nss = rx_nss ? MIN(rx_nss, 2) : 2;
+	if (tx_ant == 1)
+		sc->sc_antenna_tx = RF_B;
+	if (rx_ant == 1)
+		sc->sc_antenna_rx = RF_B;
+	if (tx_nss == 1 && tx_ant == 2 && rx_ant == 2) {
+		sc->sc_antenna_tx = RF_B;
+		sc->sc_tx_path_div = 1;
+	}
+	DPRINTF(("%s: phycap: tx_nss %u/%u rx_nss %u/%u ant tx %u rx %u\n",
+	    DEVNAME(sc), sc->sc_tx_nss, tx_nss, sc->sc_rx_nss, rx_nss,
+	    tx_ant, rx_ant));
+	return 0;
+}

@@ -3,8 +3,10 @@ guest test script. The disk is a throw-away snapshot, so every run starts
 from identical state.
 """
 
+import hashlib
 import os
 import shutil
+import subprocess
 import time
 
 from . import build, card, config, ssh
@@ -40,6 +42,45 @@ def _ddb_dump(con):
             break
 
 
+def _install_firmware():
+    """Make sure the test VM template has the stock firmware in
+    /etc/firmware. The file is decompressed from the host's linux-firmware
+    package and never modified; a stamp holding its sha256 avoids redoing
+    this on every run."""
+    os.makedirs(config.FW_DIR, exist_ok=True)
+    fw = os.path.join(config.FW_DIR, config.FW_NAME)
+    data = subprocess.run(["zstd", "-dc", config.FW_HOST], check=True,
+                          capture_output=True).stdout
+    with open(fw, "wb") as f:
+        f.write(data)
+    digest = hashlib.sha256(data).hexdigest()
+    stamp = config.TEST_IMG + ".fw"
+    if os.path.exists(stamp) and open(stamp).read().strip() == digest:
+        return
+    print(f"installing {config.FW_NAME} ({digest[:12]}) into test template")
+    vm = Qemu("test-setup", disk=config.TEST_IMG, mem=1024, smp=2,
+              ssh_port=config.TEST_SSH_PORT)
+    con = vm.start()
+    try:
+        con.expect(r"login: ", timeout=180)
+        ssh.wait_up(config.TEST_SSH_PORT, timeout=60)
+        ssh.run(config.TEST_SSH_PORT,
+                f"install -d /etc/firmware && cat > /etc/firmware/{config.FW_NAME}",
+                input=data)
+        r = ssh.run(config.TEST_SSH_PORT, f"sha256 -q /etc/firmware/{config.FW_NAME}",
+                    capture=True)
+        if r.stdout.decode().strip() != digest:
+            raise RuntimeError("firmware checksum mismatch in guest")
+        ssh.run(config.TEST_SSH_PORT, "sync; shutdown -p now", check=False, timeout=20)
+        vm.wait(60)
+    finally:
+        vm.kill()
+        if vm.console:
+            vm.console.close()
+    with open(stamp, "w") as f:
+        f.write(digest + "\n")
+
+
 class TestVM:
     """Context manager: boots, waits for ssh, kills the VM on exit."""
 
@@ -53,6 +94,7 @@ class TestVM:
 
     def __enter__(self):
         build._ensure_overlay(config.TEST_IMG)
+        _install_firmware()
         if self.with_card:
             card.to_vfio()
         kw = {}

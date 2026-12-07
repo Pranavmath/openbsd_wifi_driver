@@ -234,6 +234,30 @@ Notes: test kernel is GENERIC.MP minus GPU drivers (half the size, faster
 TFTP boot). The card stays bound to vfio-pci between runs; use
 `./t host-restore` to return it to Linux.
 
+### M1 status (2026-12-07): done
+
+`rtwb0: CV 1, ACV 1, RFE 1, 2T2R, firmware 0.29.29.19, address d0:39:57:bc:70:c5`
+
+Probe sequence, in rtw89 order (`rtw89_chip_info_setup`): power on →
+load `rtw8852b_fw-2.bin` (MFW container, cut-1 NORMAL_CE image) →
+partial init (HCI DMA, DLE in firmware-download layout, H2C flow control,
+PCIe PHY/MAC pre-init, all 9 DMA rings) → firmware download over the CH12
+H2C ring (header + 3 sections, 165 packets) → firmware reports
+`WCPU_FW_INIT_RDY` → efuse parse → GET_FEATURE over H2C/C2H registers
+(firmware answers: 2T2R) → power off.
+
+Verified:
+
+- `./t tracecheck`: every register written is one Linux writes.
+- The full write sequence diffs equal to Linux's probe trace except for DMA
+  ring addresses and Linux's rfkill GPIO setup at the end (not ported yet).
+- Repeatable across consecutive boots, traced and untraced.
+
+Harness additions: the test template gets the stock firmware in
+`/etc/firmware` automatically (decompressed from the host's
+linux-firmware, sha256-stamped). `tools/genregs.py` now handles
+multi-line macros and implicitly numbered enums.
+
 ## 7. Risks and open questions
 
 - **VFIO quirks**: some Realtek PCIe devices misbehave after reset in

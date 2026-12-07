@@ -1,0 +1,653 @@
+/*	$OpenBSD$	*/
+
+/*
+ * Copyright (c) 2026 The rtwb authors
+ *
+ * Permission to use, copy, modify, and distribute this software for any
+ * purpose with or without fee is hereby granted, provided that the above
+ * copyright notice and this permission notice appear in all copies.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+ * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+ * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+ * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+ * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+ */
+
+/*
+ * PCIe host interface: DMA rings, PCIe PHY/MAC setup and the firmware
+ * command (H2C) queue. Ported from rtw89 pci.c, AX generation, 8852BE only.
+ *
+ * All rings live below 4GB: the descriptors we write carry 32-bit
+ * addresses with the high bits zero, as rtw89 does without 36-bit DMA.
+ */
+
+#include <sys/param.h>
+#include <sys/systm.h>
+#include <sys/device.h>
+#include <sys/mbuf.h>
+
+#include <machine/bus.h>
+
+#include <net/if.h>
+#include <netinet/in.h>
+#include <netinet/if_ether.h>
+
+#include <dev/pci/pcireg.h>
+#include <dev/pci/pcivar.h>
+
+#include <dev/pci/if_rtwbreg.h>
+#include <dev/pci/if_rtwbvar.h>
+
+/* rtw89_pci_ch_dma_addr_set (AX), channels the 8852BE uses. */
+static const struct rtwb_ch_regs rtwb_txch_regs[RTWB_TXCH_NUM] = {
+	[RTWB_TXCH_ACH0] = { R_AX_ACH0_TXBD_NUM, R_AX_ACH0_TXBD_IDX,
+	    R_AX_ACH0_BDRAM_CTRL, R_AX_ACH0_TXBD_DESA_L },
+	[RTWB_TXCH_ACH1] = { R_AX_ACH1_TXBD_NUM, R_AX_ACH1_TXBD_IDX,
+	    R_AX_ACH1_BDRAM_CTRL, R_AX_ACH1_TXBD_DESA_L },
+	[RTWB_TXCH_ACH2] = { R_AX_ACH2_TXBD_NUM, R_AX_ACH2_TXBD_IDX,
+	    R_AX_ACH2_BDRAM_CTRL, R_AX_ACH2_TXBD_DESA_L },
+	[RTWB_TXCH_ACH3] = { R_AX_ACH3_TXBD_NUM, R_AX_ACH3_TXBD_IDX,
+	    R_AX_ACH3_BDRAM_CTRL, R_AX_ACH3_TXBD_DESA_L },
+	[RTWB_TXCH_CH8] = { R_AX_CH8_TXBD_NUM, R_AX_CH8_TXBD_IDX,
+	    R_AX_CH8_BDRAM_CTRL, R_AX_CH8_TXBD_DESA_L },
+	[RTWB_TXCH_CH9] = { R_AX_CH9_TXBD_NUM, R_AX_CH9_TXBD_IDX,
+	    R_AX_CH9_BDRAM_CTRL, R_AX_CH9_TXBD_DESA_L },
+	[RTWB_TXCH_CH12] = { R_AX_CH12_TXBD_NUM, R_AX_CH12_TXBD_IDX,
+	    R_AX_CH12_BDRAM_CTRL, R_AX_CH12_TXBD_DESA_L },
+};
+
+static const struct rtwb_ch_regs rtwb_rxch_regs[RTWB_RXCH_NUM] = {
+	[RTWB_RXCH_RXQ] = { R_AX_RXQ_RXBD_NUM, R_AX_RXQ_RXBD_IDX, 0,
+	    R_AX_RXQ_RXBD_DESA_L },
+	[RTWB_RXCH_RPQ] = { R_AX_RPQ_RXBD_NUM, R_AX_RPQ_RXBD_IDX, 0,
+	    R_AX_RPQ_RXBD_DESA_L },
+};
+
+/*
+ * TX channels in use, with rtw89_bd_ram_table_single: start index, max
+ * and min number of BDs cached on chip.
+ */
+static const struct {
+	uint8_t		ch, start, max, min;
+} rtwb_txch[RTWB_TXCH_USED] = {
+	{ RTWB_TXCH_ACH0,  0, 5, 2 },
+	{ RTWB_TXCH_ACH1,  5, 5, 2 },
+	{ RTWB_TXCH_ACH2, 10, 5, 2 },
+	{ RTWB_TXCH_ACH3, 15, 5, 2 },
+	{ RTWB_TXCH_CH8,  20, 4, 1 },
+	{ RTWB_TXCH_CH9,  24, 4, 1 },
+	{ RTWB_TXCH_CH12, 28, 4, 1 },
+};
+
+/* rtw8852b_pci_info */
+#define RTWB_PCI_TX_BURST	MAC_AX_TX_BURST_2048B
+#define RTWB_PCI_RX_BURST	MAC_AX_RX_BURST_128B
+#define RTWB_PCI_WD_DMA_INTVL	MAC_AX_WD_DMA_INTVL_256NS
+#define RTWB_PCI_TAG_NUM	MAC_AX_TAG_NUM_8
+#define RTWB_PCI_LBC_TMR	MAC_AX_LBC_TMR_2MS
+
+/*
+ * DMA memory helpers.
+ */
+static int
+rtwb_dmamem_alloc(struct rtwb_softc *sc, struct rtwb_dmamem *dm,
+    bus_size_t size, bus_size_t align)
+{
+	int nsegs;
+
+	dm->size = size;
+	if (bus_dmamap_create(sc->sc_dmat, size, 1, size, 0,
+	    BUS_DMA_NOWAIT | BUS_DMA_ALLOCNOW, &dm->map) != 0)
+		return ENOMEM;
+	if (bus_dmamem_alloc(sc->sc_dmat, size, align, 0, &dm->seg, 1, &nsegs,
+	    BUS_DMA_NOWAIT | BUS_DMA_ZERO) != 0)
+		goto destroy;
+	if (bus_dmamem_map(sc->sc_dmat, &dm->seg, nsegs, size, &dm->kva,
+	    BUS_DMA_NOWAIT | BUS_DMA_COHERENT) != 0)
+		goto free;
+	if (bus_dmamap_load(sc->sc_dmat, dm->map, dm->kva, size, NULL,
+	    BUS_DMA_NOWAIT) != 0)
+		goto unmap;
+	if (RTWB_DMA_PA(dm) + size > (1ULL << 32))
+		goto unload;
+	return 0;
+
+unload:
+	bus_dmamap_unload(sc->sc_dmat, dm->map);
+unmap:
+	bus_dmamem_unmap(sc->sc_dmat, dm->kva, size);
+free:
+	bus_dmamem_free(sc->sc_dmat, &dm->seg, 1);
+destroy:
+	bus_dmamap_destroy(sc->sc_dmat, dm->map);
+	dm->map = NULL;
+	return ENOMEM;
+}
+
+static void
+rtwb_dmamem_free(struct rtwb_softc *sc, struct rtwb_dmamem *dm)
+{
+	if (dm->map == NULL)
+		return;
+	bus_dmamap_unload(sc->sc_dmat, dm->map);
+	bus_dmamem_unmap(sc->sc_dmat, dm->kva, dm->size);
+	bus_dmamem_free(sc->sc_dmat, &dm->seg, 1);
+	bus_dmamap_destroy(sc->sc_dmat, dm->map);
+	dm->map = NULL;
+}
+
+/* rtw89_pci_init_rx_bd: attach a fresh receive buffer to BD `idx'. */
+static int
+rtwb_rx_buf_alloc(struct rtwb_softc *sc, struct rtwb_rx_ring *ring, int idx)
+{
+	struct rtwb_rx_data *data = &ring->data[idx];
+	struct rtwb_rx_bd *bd = &ring->bd[idx];
+	struct mbuf *m;
+	bus_addr_t pa;
+
+	m = MCLGETL(NULL, M_DONTWAIT, RTWB_RX_BUF_SIZE);
+	if (m == NULL)
+		return ENOBUFS;
+	m->m_len = m->m_pkthdr.len = RTWB_RX_BUF_SIZE;
+	memset(mtod(m, void *), 0, RTWB_RX_BUF_SIZE);
+	if (bus_dmamap_load_mbuf(sc->sc_dmat, data->map, m,
+	    BUS_DMA_NOWAIT | BUS_DMA_READ) != 0) {
+		m_freem(m);
+		return ENOBUFS;
+	}
+	pa = data->map->dm_segs[0].ds_addr;
+	if (pa + RTWB_RX_BUF_SIZE > (1ULL << 32)) {
+		bus_dmamap_unload(sc->sc_dmat, data->map);
+		m_freem(m);
+		return ENOBUFS;
+	}
+	bus_dmamap_sync(sc->sc_dmat, data->map, 0, RTWB_RX_BUF_SIZE,
+	    BUS_DMASYNC_PREREAD);
+	data->m = m;
+
+	bd->buf_size = htole16(RTWB_RX_BUF_SIZE);
+	bd->opt = 0;			/* RTW89_PCI_RXBD_OPT_DMA_HI = 0 */
+	bd->dma = htole32(pa);
+	return 0;
+}
+
+static void
+rtwb_pci_free(struct rtwb_softc *sc)
+{
+	struct rtwb_rx_ring *ring;
+	struct rtwb_rx_data *data;
+	int i, j;
+
+	for (i = 0; i < RTWB_RXCH_NUM; i++) {
+		ring = &sc->sc_rx[i];
+		for (j = 0; j < RTWB_RXBD_NUM; j++) {
+			data = &ring->data[j];
+			if (data->m != NULL) {
+				bus_dmamap_unload(sc->sc_dmat, data->map);
+				m_freem(data->m);
+				data->m = NULL;
+			}
+			if (data->map != NULL) {
+				bus_dmamap_destroy(sc->sc_dmat, data->map);
+				data->map = NULL;
+			}
+		}
+	}
+	rtwb_dmamem_free(sc, &sc->sc_h2c_buf);
+	rtwb_dmamem_free(sc, &sc->sc_rxbd_pool);
+	rtwb_dmamem_free(sc, &sc->sc_txbd_pool);
+}
+
+/*
+ * rtw89_pci_alloc_trx_rings: one BD pool per direction, carved into
+ * 256-entry rings; every RX BD gets a buffer up front.
+ */
+int
+rtwb_pci_alloc(struct rtwb_softc *sc)
+{
+	struct rtwb_tx_ring *txr;
+	struct rtwb_rx_ring *rxr;
+	bus_size_t txsz = RTWB_TXBD_NUM * sizeof(struct rtwb_tx_bd);
+	bus_size_t rxsz = RTWB_RXBD_NUM * sizeof(struct rtwb_rx_bd);
+	int i, j, ch;
+
+	if (rtwb_dmamem_alloc(sc, &sc->sc_txbd_pool, txsz * RTWB_TXCH_USED,
+	    PAGE_SIZE) != 0 ||
+	    rtwb_dmamem_alloc(sc, &sc->sc_rxbd_pool, rxsz * RTWB_RXCH_NUM,
+	    PAGE_SIZE) != 0 ||
+	    rtwb_dmamem_alloc(sc, &sc->sc_h2c_buf,
+	    RTWB_TXBD_NUM * RTWB_H2C_SLOT_SIZE, PAGE_SIZE) != 0)
+		goto fail;
+
+	for (i = 0; i < RTWB_TXCH_USED; i++) {
+		ch = rtwb_txch[i].ch;
+		txr = &sc->sc_tx[ch];
+		txr->regs = &rtwb_txch_regs[ch];
+		txr->bdram_val = FIELD_PREP(BDRAM_SIDX_MASK, rtwb_txch[i].start) |
+		    FIELD_PREP(BDRAM_MAX_MASK, rtwb_txch[i].max) |
+		    FIELD_PREP(BDRAM_MIN_MASK, rtwb_txch[i].min);
+		txr->bd_off = i * txsz;
+		txr->bd = (struct rtwb_tx_bd *)(sc->sc_txbd_pool.kva +
+		    txr->bd_off);
+		txr->bd_pa = RTWB_DMA_PA(&sc->sc_txbd_pool) + txr->bd_off;
+	}
+
+	for (i = 0; i < RTWB_RXCH_NUM; i++) {
+		rxr = &sc->sc_rx[i];
+		rxr->regs = &rtwb_rxch_regs[i];
+		rxr->bd_off = i * rxsz;
+		rxr->bd = (struct rtwb_rx_bd *)(sc->sc_rxbd_pool.kva +
+		    rxr->bd_off);
+		rxr->bd_pa = RTWB_DMA_PA(&sc->sc_rxbd_pool) + rxr->bd_off;
+		for (j = 0; j < RTWB_RXBD_NUM; j++) {
+			if (bus_dmamap_create(sc->sc_dmat, RTWB_RX_BUF_SIZE, 1,
+			    RTWB_RX_BUF_SIZE, 0, BUS_DMA_NOWAIT,
+			    &rxr->data[j].map) != 0)
+				goto fail;
+			if (rtwb_rx_buf_alloc(sc, rxr, j) != 0)
+				goto fail;
+		}
+	}
+	bus_dmamap_sync(sc->sc_dmat, sc->sc_rxbd_pool.map, 0,
+	    sc->sc_rxbd_pool.size, BUS_DMASYNC_PREWRITE);
+	return 0;
+
+fail:
+	printf("%s: could not allocate DMA rings\n", DEVNAME(sc));
+	rtwb_pci_free(sc);
+	return ENOMEM;
+}
+
+/*
+ * PCIe configuration space, byte access (rtw89_pci_{read,write}_config_byte).
+ */
+static int
+rtwb_pci_cfg_read8(struct rtwb_softc *sc, int off, uint8_t *val)
+{
+	pcireg_t v;
+
+	v = pci_conf_read(sc->sc_pc, sc->sc_tag, off & ~3);
+	if (v == 0xffffffff)
+		return EIO;
+	*val = (v >> ((off & 3) * 8)) & 0xff;
+	return 0;
+}
+
+static void
+rtwb_pci_cfg_write8(struct rtwb_softc *sc, int off, uint8_t val)
+{
+	pcireg_t v;
+	int shift = (off & 3) * 8;
+
+	v = pci_conf_read(sc->sc_pc, sc->sc_tag, off & ~3);
+	v = (v & ~(0xffU << shift)) | ((pcireg_t)val << shift);
+	pci_conf_write(sc->sc_pc, sc->sc_tag, off & ~3, v);
+}
+
+/*
+ * PCIe PHY registers over MDIO (rtw89_pci_check_mdio and friends).
+ */
+static int
+rtwb_mdio_cmd(struct rtwb_softc *sc, uint8_t addr, int gen, uint16_t rw_bit)
+{
+	uint16_t v;
+	int i;
+
+	rtwb_write8(sc, R_AX_MDIO_CFG, addr & 0x1f);
+
+	v = rtwb_read16(sc, R_AX_MDIO_CFG);
+	v &= ~B_AX_MDIO_PHY_ADDR_MASK;
+	if (gen == PCIE_PHY_GEN1)
+		v |= FIELD_PREP(B_AX_MDIO_PHY_ADDR_MASK,
+		    addr < 0x20 ? MDIO_PG0_G1 : MDIO_PG1_G1);
+	else
+		v |= FIELD_PREP(B_AX_MDIO_PHY_ADDR_MASK,
+		    addr < 0x20 ? MDIO_PG0_G2 : MDIO_PG1_G2);
+	rtwb_write16(sc, R_AX_MDIO_CFG, v);
+	rtwb_write16_set(sc, R_AX_MDIO_CFG, rw_bit);
+
+	for (i = 0; i <= 2000; i += 10) {
+		if ((rtwb_read16(sc, R_AX_MDIO_CFG) & rw_bit) == 0)
+			return 0;
+		delay(10);
+	}
+	printf("%s: MDIO 0x%x timeout\n", DEVNAME(sc), addr);
+	return ETIMEDOUT;
+}
+
+static int
+rtwb_mdio_read16(struct rtwb_softc *sc, uint8_t addr, int gen, uint16_t *val)
+{
+	int error;
+
+	if ((error = rtwb_mdio_cmd(sc, addr, gen, B_AX_MDIO_RFLAG)) != 0)
+		return error;
+	*val = rtwb_read16(sc, R_AX_MDIO_RDATA);
+	return 0;
+}
+
+static int
+rtwb_mdio_write16(struct rtwb_softc *sc, uint8_t addr, int gen, uint16_t val)
+{
+	rtwb_write16(sc, R_AX_MDIO_WDATA, val);
+	return rtwb_mdio_cmd(sc, addr, gen, B_AX_MDIO_WFLAG);
+}
+
+static int
+rtwb_mdio_write16_mask(struct rtwb_softc *sc, uint8_t addr, int gen,
+    uint16_t mask, uint16_t data)
+{
+	uint16_t v;
+	int error;
+
+	if ((error = rtwb_mdio_read16(sc, addr, gen, &v)) != 0)
+		return error;
+	v = (v & ~mask) | ((data << __builtin_ctz(mask)) & mask);
+	return rtwb_mdio_write16(sc, addr, gen, v);
+}
+
+/*
+ * rtw89_pci_auto_refclk_cal(rtwdev, false): the 8852BE has autok_en
+ * disabled, so this only makes sure the reference clock calibration is
+ * off, with L1 temporarily disabled around the PHY access.
+ */
+static int
+rtwb_pci_auto_refclk_cal_off(struct rtwb_softc *sc)
+{
+	uint8_t rate, l1;
+	uint16_t v;
+	int gen, l1_cleared = 0, error;
+
+	if ((error = rtwb_pci_cfg_read8(sc, RTW89_PCIE_PHY_RATE, &rate)) != 0)
+		return error;
+	switch (FIELD_GET(RTW89_PCIE_PHY_RATE_MASK, rate)) {
+	case 1:
+		gen = PCIE_PHY_GEN1;
+		break;
+	case 2:
+		gen = PCIE_PHY_GEN2;
+		break;
+	default:
+		printf("%s: PCIe PHY rate 0x%x not supported\n", DEVNAME(sc),
+		    rate);
+		return ENOTSUP;
+	}
+
+	if ((error = rtwb_pci_cfg_read8(sc, RTW89_PCIE_L1_CTRL, &l1)) != 0)
+		return error;
+	if (l1 & RTW89_PCIE_BIT_L1) {
+		rtwb_pci_cfg_write8(sc, RTW89_PCIE_L1_CTRL,
+		    l1 & ~RTW89_PCIE_BIT_L1);
+		l1_cleared = 1;
+	}
+
+	error = rtwb_mdio_read16(sc, RAC_CTRL_PPR_V1, gen, &v);
+	if (error == 0 && (v & B_AX_CALIB_EN))
+		error = rtwb_mdio_write16(sc, RAC_CTRL_PPR_V1, gen,
+		    v & ~B_AX_CALIB_EN);
+
+	if (l1_cleared)
+		rtwb_pci_cfg_write8(sc, RTW89_PCIE_L1_CTRL, l1);
+	return error;
+}
+
+/* rtw89_pci_set_lbc: enable the PCIe link watchdog. */
+static void
+rtwb_pci_set_lbc(struct rtwb_softc *sc)
+{
+	uint32_t lbc;
+
+	lbc = rtwb_read32(sc, R_AX_LBC_WATCHDOG);
+	lbc = (lbc & ~B_AX_LBC_TIMER) |
+	    FIELD_PREP(B_AX_LBC_TIMER, RTWB_PCI_LBC_TMR);
+	lbc |= B_AX_LBC_FLAG | B_AX_LBC_EN;
+	rtwb_write32(sc, R_AX_LBC_WATCHDOG, lbc);
+	rtwb_write32_set(sc, R_AX_LBC_WATCHDOG, lbc);
+}
+
+/* rtw89_pci_set_dbg */
+static void
+rtwb_pci_set_dbg(struct rtwb_softc *sc)
+{
+	rtwb_write32_set(sc, R_AX_PCIE_DBG_CTRL,
+	    B_AX_ASFF_FULL_NO_STK | B_AX_EN_STUCK_DBG);
+	/* Same field semantics as rtw89_write32_mask() here. */
+	rtwb_write32_mask(sc, R_AX_PCIE_EXP_CTRL,
+	    B_AX_EN_STUCK_DBG | B_AX_ASFF_FULL_NO_STK, B_AX_EN_STUCK_DBG);
+}
+
+/* rtw89_pci_ctrl_dma_all: PCIe I/O and the host TX/RX DMA engines. */
+static void
+rtwb_pci_ctrl_dma_all(struct rtwb_softc *sc, int enable)
+{
+	if (enable) {
+		rtwb_write32_clr(sc, R_AX_PCIE_DMA_STOP1, B_AX_STOP_PCIEIO);
+		rtwb_write32_set(sc, R_AX_PCIE_INIT_CFG1,
+		    B_AX_RXHCI_EN | B_AX_TXHCI_EN);
+	} else {
+		rtwb_write32_set(sc, R_AX_PCIE_DMA_STOP1, B_AX_STOP_PCIEIO);
+		rtwb_write32_clr(sc, R_AX_PCIE_INIT_CFG1,
+		    B_AX_RXHCI_EN | B_AX_TXHCI_EN);
+	}
+}
+
+/* rtw89_pci_poll_dma_all_idle */
+static int
+rtwb_pci_poll_dma_all_idle(struct rtwb_softc *sc)
+{
+	if (rtwb_poll32(sc, R_AX_PCIE_DMA_BUSY1, DMA_BUSY1_CHECK_V1, 0,
+	    10, 100, NULL)) {
+		printf("%s: TX DMA busy\n", DEVNAME(sc));
+		return ETIMEDOUT;
+	}
+	if (rtwb_poll32(sc, R_AX_PCIE_DMA_BUSY1, B_AX_RXQ_BUSY | B_AX_RPQ_BUSY,
+	    0, 10, 100, NULL)) {
+		printf("%s: RX DMA busy\n", DEVNAME(sc));
+		return ETIMEDOUT;
+	}
+	return 0;
+}
+
+/* rtw89_pci_clr_idx_all_ax */
+static void
+rtwb_pci_clr_idx_all(struct rtwb_softc *sc)
+{
+	rtwb_write32_set(sc, R_AX_TXBD_RWPTR_CLR1,
+	    B_AX_CLR_ACH0_IDX | B_AX_CLR_ACH1_IDX | B_AX_CLR_ACH2_IDX |
+	    B_AX_CLR_ACH3_IDX | B_AX_CLR_CH8_IDX | B_AX_CLR_CH9_IDX |
+	    B_AX_CLR_CH12_IDX);
+	rtwb_write32_set(sc, R_AX_RXBD_RWPTR_CLR,
+	    B_AX_CLR_RXQ_IDX | B_AX_CLR_RPQ_IDX);
+}
+
+/*
+ * rtw89_pci_mode_op, with rtw8852b_pci_info: truncated (8-byte address
+ * info) TX BDs, packet-mode RX BDs, multi-tag DMA.
+ */
+static void
+rtwb_pci_mode_op(struct rtwb_softc *sc)
+{
+	/* TX/RX BD truncation: only 8852A CBV needs the explicit bits. */
+	rtwb_write32_clr(sc, R_AX_PCIE_INIT_CFG1, B_AX_RXBD_MODE);
+	rtwb_write32_mask(sc, R_AX_PCIE_INIT_CFG1, B_AX_PCIE_MAX_TXDMA_MASK,
+	    RTWB_PCI_TX_BURST);
+	rtwb_write32_mask(sc, R_AX_PCIE_INIT_CFG1, B_AX_PCIE_MAX_RXDMA_MASK,
+	    RTWB_PCI_RX_BURST);
+	rtwb_write32(sc, R_AX_PCIE_INIT_CFG1,
+	    rtwb_read32(sc, R_AX_PCIE_INIT_CFG1) | B_AX_LATENCY_CONTROL);
+	rtwb_write32_mask(sc, R_AX_PCIE_EXP_CTRL, B_AX_MAX_TAG_NUM,
+	    RTWB_PCI_TAG_NUM);
+	rtwb_write32_mask(sc, R_AX_PCIE_INIT_CFG2, B_AX_WD_ITVL_IDLE,
+	    RTWB_PCI_WD_DMA_INTVL);
+	rtwb_write32_mask(sc, R_AX_PCIE_INIT_CFG2, B_AX_WD_ITVL_ACT,
+	    RTWB_PCI_WD_DMA_INTVL);
+	rtwb_write32_set(sc, R_AX_TX_ADDRESS_INFO_MODE_SETTING,
+	    B_AX_HOST_ADDR_INFO_8B_SEL);
+	rtwb_write32_clr(sc, R_AX_PKTIN_SETTING, B_AX_WD_ADDR_INFO_LENGTH);
+}
+
+/*
+ * rtw89_pci_ops_reset / rtw89_pci_reset_trx_rings: program ring sizes,
+ * BD cache allocation and base addresses; restart all indexes at 0.
+ */
+static void
+rtwb_pci_reset_rings(struct rtwb_softc *sc)
+{
+	struct rtwb_tx_ring *txr;
+	struct rtwb_rx_ring *rxr;
+	int i;
+
+	for (i = 0; i < RTWB_TXCH_USED; i++) {
+		txr = &sc->sc_tx[rtwb_txch[i].ch];
+		txr->wp = txr->rp = 0;
+		rtwb_write16(sc, txr->regs->num, RTWB_TXBD_NUM);
+		rtwb_write32(sc, txr->regs->bdram, txr->bdram_val);
+		rtwb_write32(sc, txr->regs->desa_l, (uint32_t)txr->bd_pa);
+		rtwb_write32(sc, txr->regs->desa_l + 4, 0);
+	}
+	for (i = 0; i < RTWB_RXCH_NUM; i++) {
+		rxr = &sc->sc_rx[i];
+		rxr->wp = rxr->rp = 0;
+		rtwb_write16(sc, rxr->regs->num, RTWB_RXBD_NUM);
+		rtwb_write32(sc, rxr->regs->desa_l, (uint32_t)rxr->bd_pa);
+		rtwb_write32(sc, rxr->regs->desa_l + 4, 0);
+	}
+}
+
+/* rtw89_pci_rst_bdram_ax */
+static int
+rtwb_pci_rst_bdram(struct rtwb_softc *sc)
+{
+	rtwb_write32_set(sc, R_AX_PCIE_INIT_CFG1, B_AX_RST_BDRAM);
+	return rtwb_poll32(sc, R_AX_PCIE_INIT_CFG1, B_AX_RST_BDRAM, 0,
+	    1, RTW89_PCI_POLL_BDRAM_RST_CNT, NULL);
+}
+
+/* rtw89_pci_ops_mac_pre_init_ax, steps that apply to the 8852BE. */
+int
+rtwb_pci_mac_pre_init(struct rtwb_softc *sc)
+{
+	int error;
+
+	/* rtw89_pci_l1off_pwroff */
+	rtwb_write32_clr(sc, R_AX_PCIE_PS_CTRL, B_AX_L1OFF_PWR_OFF_EN);
+	/* rtw89_pci_aphy_pwrcut */
+	rtwb_write32_clr(sc, R_AX_SYS_PW_CTRL, B_AX_PSUS_OFF_CAPC_EN);
+	/* rtw89_pci_hci_ldo */
+	rtwb_write32_set(sc, R_AX_SYS_SDIO_CTRL, B_AX_PCIE_DIS_L2_CTRL_LDO_HCI);
+	rtwb_write32_clr(sc, R_AX_SYS_SDIO_CTRL, B_AX_PCIE_DIS_WLSUS_AFT_PDN);
+
+	/* rtw89_pci_dphy_delay */
+	error = rtwb_mdio_write16_mask(sc, RAC_REG_REV2, PCIE_PHY_GEN1,
+	    BAC_CMU_EN_DLY_MASK, PCIE_DPHY_DLY_25US);
+	if (error)
+		return error;
+	/* rtw89_pci_autok_x */
+	error = rtwb_mdio_write16_mask(sc, RAC_REG_FLD_0, PCIE_PHY_GEN1,
+	    BAC_AUTOK_N_MASK, PCIE_AUTOK_4);
+	if (error)
+		return error;
+	if ((error = rtwb_pci_auto_refclk_cal_off(sc)) != 0) {
+		printf("%s: PCIe refclk calibration failed (%d)\n",
+		    DEVNAME(sc), error);
+		return error;
+	}
+
+	/* rtw89_pci_power_wake_ax(rtwdev, true) */
+	rtwb_write32_set(sc, R_AX_HCI_OPT_CTRL, BIT_WAKE_CTRL);
+	/* rtw89_pci_set_sic */
+	rtwb_write32_clr(sc, R_AX_PCIE_EXP_CTRL, B_AX_SIC_EN_FORCE_CLKREQ);
+	rtwb_pci_set_lbc(sc);
+	rtwb_pci_set_dbg(sc);
+	/* rtw89_pci_set_keep_reg */
+	rtwb_write32_set(sc, R_AX_PCIE_INIT_CFG1,
+	    B_AX_PCIE_TXRST_KEEP_REG | B_AX_PCIE_RXRST_KEEP_REG);
+
+	rtwb_write32_set(sc, R_AX_PCIE_DMA_STOP1, B_AX_STOP_WPDMA);
+
+	/* Stop DMA, reprogram the rings, then restart with only CH12 on. */
+	rtwb_pci_ctrl_dma_all(sc, 0);
+	if ((error = rtwb_pci_poll_dma_all_idle(sc)) != 0)
+		return error;
+	rtwb_pci_clr_idx_all(sc);
+	rtwb_pci_mode_op(sc);
+	rtwb_pci_reset_rings(sc);
+	if ((error = rtwb_pci_rst_bdram(sc)) != 0) {
+		printf("%s: BD RAM reset timeout\n", DEVNAME(sc));
+		return error;
+	}
+	/* rtw89_pci_ctrl_txdma_ch_ax(false), _fw_ch_ax(true) */
+	rtwb_write32_set(sc, R_AX_PCIE_DMA_STOP1, B_AX_TX_STOP1_MASK_V1);
+	rtwb_write32_clr(sc, R_AX_PCIE_DMA_STOP1, B_AX_STOP_CH12);
+	rtwb_pci_ctrl_dma_all(sc, 1);
+	return 0;
+}
+
+/* rtw89_pci_ops_mac_pre_deinit_ax */
+void
+rtwb_pci_mac_pre_deinit(struct rtwb_softc *sc)
+{
+	rtwb_write32_clr(sc, R_AX_HCI_OPT_CTRL, BIT_WAKE_CTRL);
+}
+
+/*
+ * Firmware command queue (rtw89_pci_fwcmd_submit). Each CH12 BD owns a
+ * fixed buffer slot holding the WD body and the payload. Slots are reused
+ * only RTWB_MULTITAG BDs after the hardware reports them done, since
+ * multi-tag DMA may still be reading them (rtw89_pci_release_fwcmd).
+ */
+int
+rtwb_pci_h2c_tx(struct rtwb_softc *sc, const void *buf, size_t len, int fwdl)
+{
+	struct rtwb_tx_ring *ring = &sc->sc_tx[RTWB_TXCH_CH12];
+	struct rtwb_tx_bd *bd;
+	uint32_t *wd;
+	uint8_t *slot;
+	bus_addr_t pa;
+	int avail;
+
+	if (len > RTWB_H2C_MAX_LEN)
+		return EINVAL;
+
+	/* rtw89_pci_reclaim_tx_fwcmd: hardware read index. */
+	ring->rp = FIELD_GET(TXBD_HW_IDX_MASK,
+	    rtwb_read32(sc, ring->regs->idx));
+	if (ring->rp >= RTWB_TXBD_NUM)
+		return EIO;
+	if (ring->rp > ring->wp)
+		avail = ring->rp - ring->wp - 1;
+	else
+		avail = RTWB_TXBD_NUM - (ring->wp - ring->rp) - 1;
+	if (avail <= RTWB_MULTITAG)
+		return ENOBUFS;
+
+	slot = sc->sc_h2c_buf.kva + ring->wp * RTWB_H2C_SLOT_SIZE;
+	pa = RTWB_DMA_PA(&sc->sc_h2c_buf) + ring->wp * RTWB_H2C_SLOT_SIZE;
+
+	/* rtw89_core_fill_txdesc for an H2C (rtw89_core_tx_update_h2c_info) */
+	wd = (uint32_t *)slot;
+	memset(wd, 0, RTWB_H2C_DESC_SIZE);
+	wd[0] = htole32(FIELD_PREP(RTW89_TXWD_BODY0_CHANNEL_DMA,
+	    RTW89_DMA_H2C) | (fwdl ? RTW89_TXWD_BODY0_FW_DL : 0));
+	wd[2] = htole32(FIELD_PREP(RTW89_TXWD_BODY2_TXPKT_SIZE, len));
+	memcpy(slot + RTWB_H2C_DESC_SIZE, buf, len);
+	bus_dmamap_sync(sc->sc_dmat, sc->sc_h2c_buf.map,
+	    ring->wp * RTWB_H2C_SLOT_SIZE, RTWB_H2C_SLOT_SIZE,
+	    BUS_DMASYNC_PREWRITE);
+
+	bd = &ring->bd[ring->wp];
+	bd->length = htole16(RTWB_H2C_DESC_SIZE + len);
+	bd->opt = htole16(RTW89_PCI_TXBD_OPT_LS);
+	bd->dma = htole32((uint32_t)pa);
+	bus_dmamap_sync(sc->sc_dmat, sc->sc_txbd_pool.map,
+	    ring->bd_off + ring->wp * sizeof(*bd), sizeof(*bd),
+	    BUS_DMASYNC_PREWRITE);
+
+	/* rtw89_pci_tx_bd_ring_update + __rtw89_pci_tx_kick_off */
+	ring->wp = (ring->wp + 1) % RTWB_TXBD_NUM;
+	rtwb_write16(sc, ring->regs->idx, ring->wp);
+	return 0;
+}

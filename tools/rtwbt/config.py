@@ -16,6 +16,11 @@ BASE_IMG = os.path.join(VM, "base.qcow2")    # pristine install, never written a
 BUILD_IMG = os.path.join(VM, "build.qcow2")  # overlay on base: build VM
 TEST_IMG = os.path.join(VM, "test.qcow2")    # overlay on base: test VM template
 
+# Stock Realtek firmware, taken unmodified from the host's linux-firmware.
+FW_NAME = "rtw8852b_fw-2.bin"
+FW_HOST = "/lib/firmware/rtw89/" + FW_NAME + ".zst"
+FW_DIR = os.path.join(VM, "fw")
+
 # The laptop's RTL8852BE. Only ever handed to VMs via the rtwb-vfio helper.
 WIFI_PCI = "0000:2b:00.0"
 VFIO_HELPER = "/usr/local/sbin/rtwb-vfio"

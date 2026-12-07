@@ -6,3 +6,5 @@ attach	rtwb at pci
 file	dev/pci/if_rtwb.c		rtwb
 file	dev/pci/rtwb_mac.c		rtwb
 file	dev/pci/rtwb_efuse.c		rtwb
+file	dev/pci/rtwb_fw.c		rtwb
+file	dev/pci/rtwb_pci.c		rtwb

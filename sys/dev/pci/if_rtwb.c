@@ -88,6 +88,10 @@ rtwb_attach(struct device *parent, struct device *self, void *aux)
 
 	printf("\n");
 
+	/* rtw89_pci_setup_resource: DMA rings are allocated once, here. */
+	if (rtwb_pci_alloc(sc) != 0)
+		return;
+
 	/* Chip bring-up needs firmware from the root filesystem. */
 	config_mountroot(self, rtwb_attachhook);
 }
@@ -107,14 +111,25 @@ rtwb_attachhook(struct device *self)
 		return;
 	}
 
-	error = rtwb_efuse_parse(sc);
+	if ((error = rtwb_fw_load(sc)) != 0)
+		goto out;
 
+	/* rtw89_chip_efuse_info_setup */
+	if ((error = rtwb_mac_partial_init(sc)) != 0)
+		goto out;
+	if ((error = rtwb_efuse_parse(sc)) == 0)
+		error = rtwb_fw_setup_phycap(sc);
+	rtwb_pci_mac_pre_deinit(sc);
+
+out:
 	rtwb_mac_pwr_off(sc);
 	if (error)
 		return;
 
 	sc->sc_flags |= RTWB_F_PROBE_DONE;
-	printf("%s: CV %u, ACV %u, RFE %u, address %s\n", DEVNAME(sc),
-	    sc->sc_cv, sc->sc_acv, sc->sc_efuse.rfe_type,
-	    ether_sprintf(sc->sc_efuse.addr));
+	printf("%s: CV %u, ACV %u, RFE %u, %uT%uR, firmware %u.%u.%u.%u, "
+	    "address %s\n", DEVNAME(sc), sc->sc_cv, sc->sc_acv,
+	    sc->sc_efuse.rfe_type, sc->sc_tx_nss, sc->sc_rx_nss,
+	    sc->sc_fw.ver[0], sc->sc_fw.ver[1], sc->sc_fw.ver[2],
+	    sc->sc_fw.ver[3], ether_sprintf(sc->sc_efuse.addr));
 }

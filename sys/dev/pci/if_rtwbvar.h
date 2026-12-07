@@ -50,6 +50,116 @@ struct rtwb_fw_secure {
 	int		secure_boot;
 };
 
+/*
+ * Firmware (rtw89 fw.c). The file is a container ("MFW") holding images
+ * for several chip cuts; we keep the whole file and point at the image
+ * that matches our cut.
+ */
+#define RTWB_FW_NAME		"rtw8852b_fw-2.bin"
+
+struct rtwb_fw_section {
+	uint32_t	type;
+	uint32_t	len;
+	uint32_t	dladdr;
+	const uint8_t	*addr;
+};
+
+struct rtwb_fw {
+	u_char		*file;		/* whole firmware file */
+	size_t		filesize;
+	const uint8_t	*img;		/* image for our chip cut */
+	size_t		imgsize;
+	uint8_t		ver[4];		/* major, minor, sub, idx */
+	uint32_t	hdr_len;	/* header incl. dynamic part */
+	uint32_t	dyn_hdr_len;
+	uint32_t	part_size;	/* download chunk size */
+	int		nsections;
+	struct rtwb_fw_section sections[10];	/* FWDL_SECTION_MAX_NUM */
+};
+
+/*
+ * PCIe DMA (rtw89 pci.c). Channel numbers follow enum rtw89_tx_channel;
+ * the 8852BE has ACH0-3, CH8/9 (band 0 management/high queue) and CH12
+ * (firmware command queue).
+ */
+#define RTWB_TXCH_ACH0		0
+#define RTWB_TXCH_ACH1		1
+#define RTWB_TXCH_ACH2		2
+#define RTWB_TXCH_ACH3		3
+#define RTWB_TXCH_CH8		8
+#define RTWB_TXCH_CH9		9
+#define RTWB_TXCH_CH12		12
+#define RTWB_TXCH_NUM		13	/* index space; 7 channels in use */
+#define RTWB_TXCH_USED		7
+
+#define RTWB_RXCH_RXQ		0	/* received frames and C2H */
+#define RTWB_RXCH_RPQ		1	/* TX completion reports */
+#define RTWB_RXCH_NUM		2
+
+#define RTWB_TXBD_NUM		256	/* RTW89_PCI_TXBD_NUM_MAX */
+#define RTWB_RXBD_NUM		256	/* RTW89_PCI_RXBD_NUM_MAX */
+#define RTWB_RX_BUF_SIZE	(11454 + 40 + 4)	/* RTW89_PCI_RX_BUF_SIZE */
+/* Completed buffers the DMA engine may still read (RTW89_PCI_MULTITAG). */
+#define RTWB_MULTITAG		8
+
+/* H2C: 24-byte WD body (struct rtw89_txwd_body) + payload, one slot each. */
+#define RTWB_H2C_DESC_SIZE	24
+#define RTWB_H2C_SLOT_SIZE	2048
+#define RTWB_H2C_MAX_LEN	(RTWB_H2C_SLOT_SIZE - RTWB_H2C_DESC_SIZE)
+
+struct rtwb_tx_bd {			/* struct rtw89_pci_tx_bd_32 */
+	uint16_t	length;
+	uint16_t	opt;
+	uint32_t	dma;
+} __packed;
+
+struct rtwb_rx_bd {			/* struct rtw89_pci_rx_bd_32 */
+	uint16_t	buf_size;
+	uint16_t	opt;
+	uint32_t	dma;
+} __packed;
+
+struct rtwb_dmamem {
+	bus_dmamap_t		map;
+	bus_dma_segment_t	seg;
+	bus_size_t		size;
+	caddr_t			kva;
+};
+#define RTWB_DMA_KVA(dm)	((void *)(dm)->kva)
+#define RTWB_DMA_PA(dm)		((dm)->map->dm_segs[0].ds_addr)
+
+struct rtwb_ch_regs {
+	uint32_t	num;		/* ring length */
+	uint32_t	idx;		/* host write / hw read index */
+	uint32_t	bdram;		/* on-chip BD cache allocation (TX) */
+	uint32_t	desa_l;		/* ring base address, low (+4: high) */
+};
+
+struct rtwb_tx_ring {
+	const struct rtwb_ch_regs *regs;
+	uint32_t	bdram_val;
+	struct rtwb_tx_bd *bd;
+	bus_addr_t	bd_pa;
+	bus_size_t	bd_off;		/* offset in the TX BD pool */
+	int		wp;		/* next BD the host fills */
+	int		rp;		/* next BD the hardware completes */
+};
+
+struct rtwb_rx_data {
+	struct mbuf	*m;
+	bus_dmamap_t	map;
+};
+
+struct rtwb_rx_ring {
+	const struct rtwb_ch_regs *regs;
+	struct rtwb_rx_bd *bd;
+	bus_addr_t	bd_pa;
+	bus_size_t	bd_off;		/* offset in the RX BD pool */
+	int		wp;
+	int		rp;
+	struct rtwb_rx_data data[RTWB_RXBD_NUM];
+};
+
 struct rtwb_softc {
 	struct device		sc_dev;
 
@@ -69,6 +179,23 @@ struct rtwb_softc {
 
 	struct rtwb_efuse	sc_efuse;
 	struct rtwb_fw_secure	sc_fw_sec;
+	struct rtwb_fw		sc_fw;
+	uint8_t			sc_h2c_seq;
+	uint8_t			sc_h2c_counter;	/* H2C register messages */
+	uint8_t			sc_c2h_counter;	/* C2H register messages */
+
+	/* PHY capabilities reported by firmware (rtw89_hal). */
+	uint8_t			sc_tx_nss;
+	uint8_t			sc_rx_nss;
+	uint8_t			sc_antenna_tx;	/* RF_A/RF_B mask, 0: both */
+	uint8_t			sc_antenna_rx;
+	int			sc_tx_path_div;
+
+	struct rtwb_dmamem	sc_txbd_pool;	/* BD rings of all TX channels */
+	struct rtwb_dmamem	sc_rxbd_pool;	/* BD rings of both RX channels */
+	struct rtwb_dmamem	sc_h2c_buf;	/* one slot per CH12 BD */
+	struct rtwb_tx_ring	sc_tx[RTWB_TXCH_NUM];
+	struct rtwb_rx_ring	sc_rx[RTWB_RXCH_NUM];
 };
 
 #define DEVNAME(sc)	((sc)->sc_dev.dv_xname)
@@ -192,6 +319,22 @@ int	rtwb_write_xtal_si(struct rtwb_softc *, uint8_t, uint8_t, uint8_t);
 int	rtwb_read_xtal_si(struct rtwb_softc *, uint8_t, uint8_t *);
 int	rtwb_mac_pwr_on(struct rtwb_softc *);
 void	rtwb_mac_pwr_off(struct rtwb_softc *);
+
+int	rtwb_mac_partial_init(struct rtwb_softc *);
+void	rtwb_mac_disable_cpu(struct rtwb_softc *);
+int	rtwb_mac_enable_cpu(struct rtwb_softc *, uint8_t, int);
+int	rtwb_mac_fwdl_check_path_ready(struct rtwb_softc *, int);
+
+/* rtwb_pci.c */
+int	rtwb_pci_alloc(struct rtwb_softc *);
+int	rtwb_pci_mac_pre_init(struct rtwb_softc *);
+void	rtwb_pci_mac_pre_deinit(struct rtwb_softc *);
+int	rtwb_pci_h2c_tx(struct rtwb_softc *, const void *, size_t, int);
+
+/* rtwb_fw.c */
+int	rtwb_fw_load(struct rtwb_softc *);
+int	rtwb_fw_download(struct rtwb_softc *);
+int	rtwb_fw_setup_phycap(struct rtwb_softc *);
 
 /* rtwb_efuse.c */
 int	rtwb_efuse_read_fw_secure(struct rtwb_softc *);

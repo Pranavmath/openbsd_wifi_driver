@@ -403,3 +403,338 @@ rtwb_mac_pwr_off(struct rtwb_softc *sc)
 	if (rtwb_mac_power_off(sc))
 		printf("%s: power off failed\n", DEVNAME(sc));
 }
+
+/*
+ * Data Link Engine: on-chip packet buffer split into WDE (WD pages) and
+ * PLE (payload) regions, with per-client quotas. Sizes come from
+ * rtw8852b_dle_mem_pcie / rtw89_mac_size.
+ */
+struct rtwb_dle_size {
+	uint16_t	pge_size;
+	uint16_t	lnk_pge_num;
+	uint16_t	unlnk_pge_num;
+};
+
+struct rtwb_wde_quota {
+	uint16_t	hif, wcpu, pkt_in, cpu_io;
+};
+
+struct rtwb_ple_quota {
+	uint16_t	cma0_tx, cma1_tx, c2h, h2c, wcpu, mpdu_proc, cma0_dma,
+			cma1_dma, bb_rpt, wd_rel, cpu_io;
+};
+
+struct rtwb_dle_mem {
+	const struct rtwb_dle_size	*wde_size, *ple_size;
+	const struct rtwb_wde_quota	*wde_min, *wde_max;
+	const struct rtwb_ple_quota	*ple_min, *ple_max;
+};
+
+#define RTWB_WDE_PG_64		64
+#define RTWB_PLE_PG_128		128
+#define RTWB_FIFO_SIZE		196608		/* rtw8852b fifo_size */
+
+/* rtw89_mac_size: wde_size9, ple_size8, wde_qt4, ple_qt13 */
+static const struct rtwb_dle_size rtwb_wde_size9 = { RTWB_WDE_PG_64, 0, 1024 };
+static const struct rtwb_dle_size rtwb_ple_size8 = { RTWB_PLE_PG_128, 64, 960 };
+static const struct rtwb_wde_quota rtwb_wde_qt4 = { 0, 0, 0, 0 };
+static const struct rtwb_ple_quota rtwb_ple_qt13 =
+    { 0, 0, 16, 48, 0, 0, 0, 0, 0, 0, 0 };
+
+/* rtw8852b_dle_mem_pcie[RTW89_QTA_DLFW]: firmware download layout. */
+static const struct rtwb_dle_mem rtwb_dle_mem_dlfw = {
+	&rtwb_wde_size9, &rtwb_ple_size8,
+	&rtwb_wde_qt4, &rtwb_wde_qt4, &rtwb_ple_qt13, &rtwb_ple_qt13,
+};
+
+/*
+ * WCPU quota taken from the mode used after download (SCC, wde_qt7), as
+ * rtw89_mac_dle_init() does for RTW89_QTA_DLFW.
+ */
+#define RTWB_DLFW_EXT_WDE_MIN_QT_WCPU	48
+
+static uint32_t
+rtwb_dle_used_size(const struct rtwb_dle_mem *cfg)
+{
+	return cfg->wde_size->pge_size *
+	    (cfg->wde_size->lnk_pge_num + cfg->wde_size->unlnk_pge_num) +
+	    cfg->ple_size->pge_size *
+	    (cfg->ple_size->lnk_pge_num + cfg->ple_size->unlnk_pge_num);
+}
+
+/* rtw89_mac_check_mac_en_ax(RTW89_DMAC_SEL) */
+static int
+rtwb_mac_check_dmac_en(struct rtwb_softc *sc)
+{
+	uint32_t v = rtwb_read32(sc, R_AX_DMAC_FUNC_EN);
+	uint32_t want = B_AX_MAC_FUNC_EN | B_AX_DMAC_FUNC_EN;
+
+	if (v == RTW89_R32_EA || v == RTW89_R32_DEAD || (v & want) != want)
+		return EIO;
+	return 0;
+}
+
+/* dle_mix_cfg_ax: page sizes, boundaries and free page counts. */
+static void
+rtwb_dle_mix_cfg(struct rtwb_softc *sc, const struct rtwb_dle_mem *cfg)
+{
+	const struct rtwb_dle_size *wde = cfg->wde_size, *ple = cfg->ple_size;
+	uint32_t v, bound;
+
+	v = rtwb_read32(sc, R_AX_WDE_PKTBUF_CFG);
+	v &= ~(B_AX_WDE_PAGE_SEL_MASK | B_AX_WDE_START_BOUND_MASK |
+	    B_AX_WDE_FREE_PAGE_NUM_MASK);
+	v |= FIELD_PREP(B_AX_WDE_PAGE_SEL_MASK, S_AX_WDE_PAGE_SEL_64) |
+	    FIELD_PREP(B_AX_WDE_START_BOUND_MASK, 0) |
+	    FIELD_PREP(B_AX_WDE_FREE_PAGE_NUM_MASK, wde->lnk_pge_num);
+	rtwb_write32(sc, R_AX_WDE_PKTBUF_CFG, v);
+
+	bound = (wde->lnk_pge_num + wde->unlnk_pge_num) * wde->pge_size /
+	    DLE_BOUND_UNIT;
+	v = rtwb_read32(sc, R_AX_PLE_PKTBUF_CFG);
+	v &= ~(B_AX_PLE_PAGE_SEL_MASK | B_AX_PLE_START_BOUND_MASK |
+	    B_AX_PLE_FREE_PAGE_NUM_MASK);
+	v |= FIELD_PREP(B_AX_PLE_PAGE_SEL_MASK, S_AX_PLE_PAGE_SEL_128) |
+	    FIELD_PREP(B_AX_PLE_START_BOUND_MASK, bound) |
+	    FIELD_PREP(B_AX_PLE_FREE_PAGE_NUM_MASK, ple->lnk_pge_num);
+	rtwb_write32(sc, R_AX_PLE_PKTBUF_CFG, v);
+}
+
+#define RTWB_WDE_QTA(min, max) \
+	(FIELD_PREP(B_AX_WDE_MIN_SIZE_MASK, (min)) | \
+	 FIELD_PREP(B_AX_WDE_MAX_SIZE_MASK, (max)))
+#define RTWB_PLE_QTA(min, max) \
+	(FIELD_PREP(B_AX_PLE_MIN_SIZE_MASK, (min)) | \
+	 FIELD_PREP(B_AX_PLE_MAX_SIZE_MASK, (max)))
+
+/* wde_quota_cfg_ax + ple_quota_cfg_ax */
+static void
+rtwb_dle_quota_cfg(struct rtwb_softc *sc, const struct rtwb_dle_mem *cfg,
+    uint16_t wde_min_qt_wcpu)
+{
+	const struct rtwb_wde_quota *wn = cfg->wde_min, *wx = cfg->wde_max;
+	const struct rtwb_ple_quota *pn = cfg->ple_min, *px = cfg->ple_max;
+
+	rtwb_write32(sc, R_AX_WDE_QTA0_CFG, RTWB_WDE_QTA(wn->hif, wx->hif));
+	rtwb_write32(sc, R_AX_WDE_QTA1_CFG,
+	    RTWB_WDE_QTA(wde_min_qt_wcpu, wx->wcpu));
+	rtwb_write32(sc, R_AX_WDE_QTA3_CFG,
+	    RTWB_WDE_QTA(wn->pkt_in, wx->pkt_in));
+	rtwb_write32(sc, R_AX_WDE_QTA4_CFG,
+	    RTWB_WDE_QTA(wn->cpu_io, wx->cpu_io));
+
+	rtwb_write32(sc, R_AX_PLE_QTA0_CFG,
+	    RTWB_PLE_QTA(pn->cma0_tx, px->cma0_tx));
+	rtwb_write32(sc, R_AX_PLE_QTA1_CFG,
+	    RTWB_PLE_QTA(pn->cma1_tx, px->cma1_tx));
+	rtwb_write32(sc, R_AX_PLE_QTA2_CFG, RTWB_PLE_QTA(pn->c2h, px->c2h));
+	rtwb_write32(sc, R_AX_PLE_QTA3_CFG, RTWB_PLE_QTA(pn->h2c, px->h2c));
+	rtwb_write32(sc, R_AX_PLE_QTA4_CFG, RTWB_PLE_QTA(pn->wcpu, px->wcpu));
+	rtwb_write32(sc, R_AX_PLE_QTA5_CFG,
+	    RTWB_PLE_QTA(pn->mpdu_proc, px->mpdu_proc));
+	rtwb_write32(sc, R_AX_PLE_QTA6_CFG,
+	    RTWB_PLE_QTA(pn->cma0_dma, px->cma0_dma));
+	rtwb_write32(sc, R_AX_PLE_QTA7_CFG,
+	    RTWB_PLE_QTA(pn->cma1_dma, px->cma1_dma));
+	rtwb_write32(sc, R_AX_PLE_QTA8_CFG,
+	    RTWB_PLE_QTA(pn->bb_rpt, px->bb_rpt));
+	rtwb_write32(sc, R_AX_PLE_QTA9_CFG,
+	    RTWB_PLE_QTA(pn->wd_rel, px->wd_rel));
+	rtwb_write32(sc, R_AX_PLE_QTA10_CFG,
+	    RTWB_PLE_QTA(pn->cpu_io, px->cpu_io));
+}
+
+#undef RTWB_WDE_QTA
+#undef RTWB_PLE_QTA
+
+/* rtw89_mac_dle_init */
+static int
+rtwb_mac_dle_init(struct rtwb_softc *sc, const struct rtwb_dle_mem *cfg,
+    uint16_t wde_min_qt_wcpu)
+{
+	int error;
+
+	if ((error = rtwb_mac_check_dmac_en(sc)) != 0)
+		return error;
+	if (rtwb_dle_used_size(cfg) != RTWB_FIFO_SIZE)
+		return EINVAL;
+
+	/* dle_func_en_ax(false), dle_clk_en_ax(true) */
+	rtwb_write32_clr(sc, R_AX_DMAC_FUNC_EN,
+	    B_AX_DLE_WDE_EN | B_AX_DLE_PLE_EN);
+	rtwb_write32_set(sc, R_AX_DMAC_CLK_EN,
+	    B_AX_DLE_WDE_CLK_EN | B_AX_DLE_PLE_CLK_EN);
+
+	rtwb_dle_mix_cfg(sc, cfg);
+	rtwb_dle_quota_cfg(sc, cfg, wde_min_qt_wcpu);
+
+	rtwb_write32_set(sc, R_AX_DMAC_FUNC_EN,
+	    B_AX_DLE_WDE_EN | B_AX_DLE_PLE_EN);
+
+	/* chk_dle_rdy_ax */
+	if (rtwb_poll32(sc, R_AX_WDE_INI_STATUS, WDE_MGN_INI_RDY,
+	    WDE_MGN_INI_RDY, 1, 2000, NULL)) {
+		printf("%s: WDE not ready\n", DEVNAME(sc));
+		return ETIMEDOUT;
+	}
+	if (rtwb_poll32(sc, R_AX_PLE_INI_STATUS, PLE_MGN_INI_RDY,
+	    PLE_MGN_INI_RDY, 1, 2000, NULL)) {
+		printf("%s: PLE not ready\n", DEVNAME(sc));
+		return ETIMEDOUT;
+	}
+	return 0;
+}
+
+/* hfc_func_en_ax: host flow control on/off, globally and for CH12. */
+static void
+rtwb_hfc_func_en(struct rtwb_softc *sc, int en, int h2c_en)
+{
+	uint32_t v;
+
+	v = rtwb_read32(sc, R_AX_HCI_FC_CTRL);
+	v = en ? (v | B_AX_HCI_FC_EN) : (v & ~B_AX_HCI_FC_EN);
+	v = h2c_en ? (v | B_AX_HCI_FC_CH12_EN) : (v & ~B_AX_HCI_FC_CH12_EN);
+	rtwb_write32(sc, R_AX_HCI_FC_CTRL, v);
+}
+
+/* rtw89_mac_size.hfc_preccfg_pcie: H2C pre-cost and full condition. */
+#define RTWB_HFC_H2C_PREC		40
+#define RTWB_HFC_H2C_FULL_COND		0
+
+/*
+ * rtw89_mac_hfc_init(rtwdev, reset = true, en = false, h2c_en = true):
+ * only the firmware command channel is flow controlled during download.
+ */
+static int
+rtwb_mac_hfc_init_h2c(struct rtwb_softc *sc)
+{
+	int error;
+
+	if ((error = rtwb_mac_check_dmac_en(sc)) != 0)
+		return error;
+
+	rtwb_hfc_func_en(sc, 0, 0);
+	/* hfc_h2c_cfg_ax */
+	rtwb_write32(sc, R_AX_CH_PAGE_CTRL,
+	    FIELD_PREP(B_AX_PREC_PAGE_CH12_MASK, RTWB_HFC_H2C_PREC));
+	rtwb_write32_mask(sc, R_AX_HCI_FC_CTRL,
+	    B_AX_HCI_FC_CH12_FULL_COND_MASK, RTWB_HFC_H2C_FULL_COND);
+	rtwb_hfc_func_en(sc, 0, 1);
+	return 0;
+}
+
+/* rtw89_mac_dmac_pre_init */
+static int
+rtwb_mac_dmac_pre_init(struct rtwb_softc *sc)
+{
+	int error;
+
+	/* rtw89_mac_hci_func_en_ax */
+	rtwb_write32(sc, R_AX_DMAC_FUNC_EN, B_AX_MAC_FUNC_EN |
+	    B_AX_DMAC_FUNC_EN | B_AX_DISPATCHER_EN | B_AX_PKT_BUF_EN);
+	/* rtw89_mac_dmac_func_pre_en_ax */
+	rtwb_write32(sc, R_AX_DMAC_CLK_EN, B_AX_DISPATCHER_CLK_EN);
+
+	error = rtwb_mac_dle_init(sc, &rtwb_dle_mem_dlfw,
+	    RTWB_DLFW_EXT_WDE_MIN_QT_WCPU);
+	if (error) {
+		printf("%s: DLE pre-init failed (%d): WDE 0x%08x PLE 0x%08x\n",
+		    DEVNAME(sc), error, rtwb_read32(sc, R_AX_WDE_INI_STATUS),
+		    rtwb_read32(sc, R_AX_PLE_INI_STATUS));
+		return error;
+	}
+	error = rtwb_mac_hfc_init_h2c(sc);
+	if (error) {
+		printf("%s: HCI flow control pre-init failed (%d)\n",
+		    DEVNAME(sc), error);
+		return error;
+	}
+	return 0;
+}
+
+/* rtw89_mac_disable_cpu_ax */
+void
+rtwb_mac_disable_cpu(struct rtwb_softc *sc)
+{
+	rtwb_write32_clr(sc, R_AX_PLATFORM_ENABLE, B_AX_WCPU_EN);
+	rtwb_write32_clr(sc, R_AX_WCPU_FW_CTRL, B_AX_WCPU_FWDL_EN |
+	    B_AX_H2C_PATH_RDY | B_AX_FWDL_PATH_RDY);
+	rtwb_write32_clr(sc, R_AX_SYS_CLK_CTRL, B_AX_CPU_CLK_EN);
+
+	/* rtw89_disable_fw_watchdog, 885xB variant */
+	rtwb_write32_clr(sc, R_AX_PLATFORM_ENABLE, B_AX_APB_WRAP_EN);
+	rtwb_write32_set(sc, R_AX_PLATFORM_ENABLE, B_AX_APB_WRAP_EN);
+
+	rtwb_write32_clr(sc, R_AX_PLATFORM_ENABLE, B_AX_PLATFORM_EN);
+	rtwb_write32_set(sc, R_AX_PLATFORM_ENABLE, B_AX_PLATFORM_EN);
+}
+
+/*
+ * rtw89_mac_enable_cpu_ax. With dlfw set the WCPU starts in its boot ROM
+ * and waits for the firmware over the H2C path.
+ */
+int
+rtwb_mac_enable_cpu(struct rtwb_softc *sc, uint8_t boot_reason, int dlfw)
+{
+	uint32_t v;
+
+	if (rtwb_read32(sc, R_AX_PLATFORM_ENABLE) & B_AX_WCPU_EN)
+		return EBUSY;
+
+	rtwb_write32(sc, R_AX_UDM1, 0);
+	rtwb_write32(sc, R_AX_UDM2, 0);
+	rtwb_write32(sc, R_AX_HALT_H2C_CTRL, 0);
+	rtwb_write32(sc, R_AX_HALT_C2H_CTRL, 0);
+	rtwb_write32(sc, R_AX_HALT_H2C, 0);
+	rtwb_write32(sc, R_AX_HALT_C2H, 0);
+
+	rtwb_write32_set(sc, R_AX_SYS_CLK_CTRL, B_AX_CPU_CLK_EN);
+
+	v = rtwb_read32(sc, R_AX_WCPU_FW_CTRL);
+	v &= ~(B_AX_WCPU_FWDL_EN | B_AX_H2C_PATH_RDY | B_AX_FWDL_PATH_RDY |
+	    B_AX_WCPU_FWDL_STS_MASK);
+	v |= FIELD_PREP(B_AX_WCPU_FWDL_STS_MASK, RTW89_FWDL_INITIAL_STATE);
+	if (dlfw)
+		v |= B_AX_WCPU_FWDL_EN;
+	rtwb_write32(sc, R_AX_WCPU_FW_CTRL, v);
+
+	rtwb_write32_mask(sc, R_AX_SEC_CTRL, B_AX_SEC_IDMEM_SIZE_CONFIG_MASK,
+	    0x2);
+	rtwb_write16_mask(sc, R_AX_BOOT_REASON, B_AX_BOOT_REASON_MASK,
+	    boot_reason);
+	rtwb_write32_set(sc, R_AX_PLATFORM_ENABLE, B_AX_WCPU_EN);
+
+	/* Booting without download is only used for WoWLAN; not supported. */
+	KASSERT(dlfw);
+	return 0;
+}
+
+/* rtw89_fwdl_check_path_ready_ax: h2c != 0 waits for the H2C path. */
+int
+rtwb_mac_fwdl_check_path_ready(struct rtwb_softc *sc, int h2c)
+{
+	uint32_t bit = h2c ? B_AX_H2C_PATH_RDY : B_AX_FWDL_PATH_RDY;
+
+	return rtwb_poll32(sc, R_AX_WCPU_FW_CTRL, bit, bit, 1, FWDL_WAIT_CNT,
+	    NULL);
+}
+
+/*
+ * rtw89_mac_partial_init: enough of the MAC and host interface to
+ * download and start the firmware.
+ */
+int
+rtwb_mac_partial_init(struct rtwb_softc *sc)
+{
+	int error;
+
+	/* rtw89_mac_ctrl_hci_dma_trx(rtwdev, true) */
+	rtwb_write32_set(sc, R_AX_HCI_FUNC_EN,
+	    B_AX_HCI_TXDMA_EN | B_AX_HCI_RXDMA_EN);
+
+	if ((error = rtwb_mac_dmac_pre_init(sc)) != 0)
+		return error;
+	if ((error = rtwb_pci_mac_pre_init(sc)) != 0)
+		return error;
+	return rtwb_fw_download(sc);
+}

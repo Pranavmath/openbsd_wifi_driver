@@ -23,7 +23,8 @@ OUT = os.path.join(DRV, "if_rtwbreg.h")
 TOKEN = re.compile(r"\b[A-Z][A-Z0-9_]{2,}\b")
 DEFINE = re.compile(r"^#define\s+([A-Z][A-Z0-9_]+)\s+(.+?)\s*$")
 # Enumerators with explicit values ("\tXTAL_SI_CV = 0x41,") become #defines.
-ENUMVAL = re.compile(r"^\s+([A-Z][A-Z0-9_]+)\s*=\s*([^,/]+?)\s*,")
+ENUMVAL = re.compile(r"^\s+([A-Z][A-Z0-9_]+)\s*=\s*([^,/]+?)\s*(?:,|/|$)")
+ENUMIMPL = re.compile(r"^\s+([A-Z][A-Z0-9_]+)\s*(?:,|/|$)")
 # Function-like macros and things we provide ourselves.
 PROVIDED = {"BIT", "GENMASK", "BIT_ULL", "GENMASK_ULL"}
 
@@ -76,14 +77,39 @@ HEADER = """\
 def load_defines():
     defs = {}
     for h in HEADERS:
-        path = os.path.join(SRC, h)
-        with open(path) as f:
-            for line in f:
-                if re.match(r"^#define\s+[A-Z0-9_]+\(", line):
-                    continue  # function-like macro
-                m = DEFINE.match(line) or ENUMVAL.match(line)
-                if m and m[1] not in defs:
-                    defs[m[1]] = m[2]
+        with open(os.path.join(SRC, h)) as f:
+            text = f.read()
+        # Join backslash-continued lines so multi-line macros parse whole.
+        lines = re.sub(r"\\\n\s*", " ", text).splitlines()
+        in_enum = False
+        counter = None      # value of the previous enumerator, if known
+        for line in lines:
+            if re.match(r"^#define\s+[A-Z0-9_]+\(", line):
+                continue    # function-like macro
+            if re.match(r"^enum\s+\w+\s*{", line):
+                in_enum, counter = True, -1
+                continue
+            if in_enum and line.startswith("}"):
+                in_enum = False
+                continue
+            m = DEFINE.match(line)
+            if not m and in_enum:
+                m = ENUMVAL.match(line)
+                if m:
+                    try:
+                        counter = int(m[2], 0)
+                    except ValueError:
+                        counter = None
+                else:
+                    # Implicitly numbered enumerator: previous + 1.
+                    m2 = ENUMIMPL.match(line)
+                    if m2:
+                        counter = None if counter is None else counter + 1
+                        if counter is not None and m2[1] not in defs:
+                            defs[m2[1]] = str(counter)
+                    continue
+            if m and m[1] not in defs:
+                defs[m[1]] = m[2]
     return defs
 
 
