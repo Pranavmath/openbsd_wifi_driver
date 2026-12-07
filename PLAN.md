@@ -258,6 +258,23 @@ Harness additions: the test template gets the stock firmware in
 linux-firmware, sha256-stamped). `tools/genregs.py` now handles
 multi-line macros and implicitly numbered enums.
 
+### M2 progress (2026-12-07)
+
+- Full `rtw89_mac_init` port (sys_init, DLE/HFC in SCC mode, DMAC and
+  CMAC init, IMRs, PCIe post-init, firmware offload config H2C). On
+  hardware: the mac_init write segment matches Linux interface-up write
+  for write (436/436).
+- Incident: an early stub assumed "no factory power calibration", so the
+  driver wrote rtw89's uncalibrated-chip regulator trims (SPS
+  `0x200`, HCI LDO `0x7a`). These are rtw89's own values for other
+  8852B units, so nothing is out of spec. But the registers are always-on
+  and persist until the laptop is fully powered off. Fixed by porting
+  `rtw8852bx_phycap_parsing_power_cal`. `./t tracecheck` now also
+  compares the regulator register's power-up value with Linux's and
+  fails until a cold power-off clears the drift.
+- Next: PHY (BB/RF tables, gain, TX power unit), BTC/DM/RFK, interrupts
+  and RX/C2H, then net80211 attach and scanning.
+
 ## 7. Risks and open questions
 
 - **VFIO quirks**: some Realtek PCIe devices misbehave after reset in

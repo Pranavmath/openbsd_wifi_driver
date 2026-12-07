@@ -371,6 +371,62 @@ rtwb_fw_download(struct rtwb_softc *sc)
 }
 
 /*
+ * Send a firmware command over the H2C DMA queue: rtw89_h2c_pkt_set_hdr
+ * followed by rtw89_h2c_tx. rack/dack ask the firmware to acknowledge
+ * receipt/completion; on AX every fourth command requests a receive ack.
+ */
+int
+rtwb_fw_h2c_send(struct rtwb_softc *sc, uint8_t cat, uint8_t class,
+    uint8_t func, int rack, int dack, const void *payload, size_t len)
+{
+	uint8_t *buf;
+	size_t buflen = H2C_HEADER_LEN + len;
+	uint32_t hdr0, hdr1;
+	int error;
+
+	buf = malloc(buflen, M_DEVBUF, M_NOWAIT);
+	if (buf == NULL)
+		return ENOMEM;
+
+	if (sc->sc_h2c_seq % 4 == 0)
+		rack = 1;
+	hdr0 = FIELD_PREP(H2C_HDR_DEL_TYPE, FWCMD_TYPE_H2C) |
+	    FIELD_PREP(H2C_HDR_CAT, cat) |
+	    FIELD_PREP(H2C_HDR_CLASS, class) |
+	    FIELD_PREP(H2C_HDR_FUNC, func) |
+	    FIELD_PREP(H2C_HDR_H2C_SEQ, sc->sc_h2c_seq);
+	hdr1 = FIELD_PREP(H2C_HDR_TOTAL_LEN, buflen) |
+	    (rack ? H2C_HDR_REC_ACK : 0) |
+	    (dack ? H2C_HDR_DONE_ACK : 0);
+	htolem32((uint32_t *)&buf[0], hdr0);
+	htolem32((uint32_t *)&buf[4], hdr1);
+	memcpy(buf + H2C_HEADER_LEN, payload, len);
+	sc->sc_h2c_seq++;
+
+	/* rtw89_h2c_tx drops commands while the chip is powered off. */
+	error = 0;
+	if (sc->sc_flags & RTWB_F_POWERON)
+		error = rtwb_pci_h2c_tx(sc, buf, buflen, 0);
+	if (error)
+		printf("%s: failed to send H2C %u/%u/%u (%d)\n", DEVNAME(sc),
+		    cat, class, func, error);
+	free(buf, M_DEVBUF, buflen);
+	return error;
+}
+
+/* rtw89_fw_h2c_set_ofld_cfg */
+int
+rtwb_fw_h2c_set_ofld_cfg(struct rtwb_softc *sc)
+{
+	static const uint8_t cfg[] = {
+		0x09, 0x00, 0x00, 0x00, 0x5e, 0x00, 0x00, 0x00
+	};
+
+	return rtwb_fw_h2c_send(sc, H2C_CAT_MAC, H2C_CL_MAC_FW_OFLD,
+	    H2C_FUNC_OFLD_CFG, 0, 1, cfg, sizeof(cfg));
+}
+
+/*
  * Register-based firmware messages (rtw89_fw_msg_reg): four 32-bit words
  * each way, for use before the DMA C2H path is running.
  */

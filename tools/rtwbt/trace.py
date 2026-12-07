@@ -49,3 +49,18 @@ def check_allowlist(ref_path, our_path):
         if op == "W" and (r, off & ~3) not in allowed:
             bad[(r, off & ~3)] += 1
     return bad
+
+
+# Always-on (SYSON) registers holding analog trim: switching regulator and
+# HCI LDO. They survive FLR and VM reboots, so a stray write persists until
+# the laptop is powered off. Their power-up value must match Linux's.
+SYSON_TRIM_REGS = (0x200, 0x78)
+
+
+def first_reads(path, offsets):
+    """Map aligned offset -> value of the first 4-byte read of it."""
+    out = {}
+    for op, r, off, size, val in parse(path):
+        if op == "R" and size == 4 and off in offsets and off not in out:
+            out[off] = val
+    return out

@@ -29,6 +29,9 @@
 #define RTWB_EFUSE_DAV_LOG_SIZE	16
 #define RTWB_PHYCAP_ADDR	0x580
 #define RTWB_PHYCAP_SIZE	128
+/* Phycap byte marking a factory power calibration (PWR_K_CHK_*). */
+#define RTWB_PWR_K_CHK_OFFSET	0x5e9
+#define RTWB_PWR_K_CHK_VALUE	0xaa
 
 /* Chip cut versions (R_AX_SYS_CFG1 B_AX_CHIP_VER_MASK). */
 #define RTWB_CHIP_CAV		0
@@ -36,7 +39,7 @@
 
 struct rtwb_efuse {
 	int		valid;		/* autoload succeeded */
-	int		power_k_valid;	/* always 0 on this chip generation */
+	int		power_k_valid;	/* factory power calibration present */
 	uint8_t		addr[ETHER_ADDR_LEN];
 	uint8_t		rfe_type;
 	uint8_t		xtal_cap;
@@ -209,6 +212,7 @@ struct rtwb_softc {
 /* Bitfield helpers, as in Linux <linux/bitfield.h>; mask must be constant. */
 #define FIELD_GET(_m, _v)	(((_v) & (_m)) >> (__builtin_ctz(_m)))
 #define FIELD_PREP(_m, _v)	(((_v) << (__builtin_ctz(_m))) & (_m))
+#define FIELD_PREP_CONST(_m, _v)	FIELD_PREP(_m, _v)
 
 /*
  * MMIO accessors, mirroring rtw89_{read,write}{8,16,32}[_set,_clr,_mask].
@@ -300,6 +304,16 @@ rtwb_write16_mask(struct rtwb_softc *sc, uint32_t reg, uint16_t mask,
 }
 
 static inline void
+rtwb_write8_mask(struct rtwb_softc *sc, uint32_t reg, uint8_t mask,
+    uint8_t val)
+{
+	uint8_t v;
+
+	v = rtwb_read8(sc, reg) & ~mask;
+	rtwb_write8(sc, reg, v | ((val << __builtin_ctz(mask)) & mask));
+}
+
+static inline void
 rtwb_write8_set(struct rtwb_softc *sc, uint32_t reg, uint8_t bits)
 {
 	rtwb_write8(sc, reg, rtwb_read8(sc, reg) | bits);
@@ -321,6 +335,7 @@ int	rtwb_mac_pwr_on(struct rtwb_softc *);
 void	rtwb_mac_pwr_off(struct rtwb_softc *);
 
 int	rtwb_mac_partial_init(struct rtwb_softc *);
+int	rtwb_mac_init(struct rtwb_softc *);
 void	rtwb_mac_disable_cpu(struct rtwb_softc *);
 int	rtwb_mac_enable_cpu(struct rtwb_softc *, uint8_t, int);
 int	rtwb_mac_fwdl_check_path_ready(struct rtwb_softc *, int);
@@ -329,12 +344,16 @@ int	rtwb_mac_fwdl_check_path_ready(struct rtwb_softc *, int);
 int	rtwb_pci_alloc(struct rtwb_softc *);
 int	rtwb_pci_mac_pre_init(struct rtwb_softc *);
 void	rtwb_pci_mac_pre_deinit(struct rtwb_softc *);
+int	rtwb_pci_mac_post_init(struct rtwb_softc *);
 int	rtwb_pci_h2c_tx(struct rtwb_softc *, const void *, size_t, int);
 
 /* rtwb_fw.c */
 int	rtwb_fw_load(struct rtwb_softc *);
 int	rtwb_fw_download(struct rtwb_softc *);
 int	rtwb_fw_setup_phycap(struct rtwb_softc *);
+int	rtwb_fw_h2c_send(struct rtwb_softc *, uint8_t, uint8_t, uint8_t, int,
+	    int, const void *, size_t);
+int	rtwb_fw_h2c_set_ofld_cfg(struct rtwb_softc *);
 
 /* rtwb_efuse.c */
 int	rtwb_efuse_read_fw_secure(struct rtwb_softc *);

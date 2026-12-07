@@ -593,6 +593,82 @@ rtwb_pci_mac_pre_deinit(struct rtwb_softc *sc)
 	rtwb_write32_clr(sc, R_AX_HCI_OPT_CTRL, BIT_WAKE_CTRL);
 }
 
+/* rtw89_pci_dev_ltr_enabled: LTR as enabled by the host in DEVCTL2. */
+static int
+rtwb_pci_dev_ltr_enabled(struct rtwb_softc *sc)
+{
+	pcireg_t v;
+	int off;
+
+	if (!pci_get_capability(sc->sc_pc, sc->sc_tag, PCI_CAP_PCIEXPRESS,
+	    &off, NULL))
+		return 0;
+	v = pci_conf_read(sc->sc_pc, sc->sc_tag, off + PCI_PCIE_DCSR2);
+	return (v & PCI_PCIE_DCSR2_LTREN) != 0;
+}
+
+/* rtw89_pci_ltr_is_err_reg_val */
+static int
+rtwb_pci_ltr_is_err_reg_val(uint32_t v)
+{
+	return v == 0xffffffff || v == 0xeaeaeaea;
+}
+
+/* rtw89_pci_ltr_set(rtwdev, true) */
+static int
+rtwb_pci_ltr_set(struct rtwb_softc *sc)
+{
+	if (!rtwb_pci_dev_ltr_enabled(sc))
+		return 0;
+
+	if (rtwb_pci_ltr_is_err_reg_val(rtwb_read32(sc, R_AX_LTR_CTRL_0)) ||
+	    rtwb_pci_ltr_is_err_reg_val(rtwb_read32(sc, R_AX_LTR_CTRL_1)) ||
+	    rtwb_pci_ltr_is_err_reg_val(rtwb_read32(sc,
+	    R_AX_LTR_IDLE_LATENCY)) ||
+	    rtwb_pci_ltr_is_err_reg_val(rtwb_read32(sc,
+	    R_AX_LTR_ACTIVE_LATENCY)))
+		return EINVAL;
+
+	rtwb_write32_set(sc, R_AX_LTR_CTRL_0,
+	    B_AX_LTR_HW_EN | B_AX_LTR_EN | B_AX_LTR_WD_NOEMP_CHK);
+	rtwb_write32_mask(sc, R_AX_LTR_CTRL_0, B_AX_LTR_SPACE_IDX_MASK,
+	    PCI_LTR_SPC_500US);
+	rtwb_write32_mask(sc, R_AX_LTR_CTRL_0, B_AX_LTR_IDLE_TIMER_IDX_MASK,
+	    PCI_LTR_IDLE_TIMER_3_2MS);
+	rtwb_write32_mask(sc, R_AX_LTR_CTRL_1, B_AX_LTR_RX0_TH_MASK, 0x28);
+	rtwb_write32_mask(sc, R_AX_LTR_CTRL_1, B_AX_LTR_RX1_TH_MASK, 0x28);
+	rtwb_write32(sc, R_AX_LTR_IDLE_LATENCY, 0x90039003);
+	rtwb_write32(sc, R_AX_LTR_ACTIVE_LATENCY, 0x880b880b);
+	return 0;
+}
+
+/*
+ * rtw89_pci_ops_mac_post_init_ax: once the MAC is initialized, open all
+ * TX DMA channels and release PCIe I/O.
+ */
+int
+rtwb_pci_mac_post_init(struct rtwb_softc *sc)
+{
+	int error;
+
+	if ((error = rtwb_pci_ltr_set(sc)) != 0) {
+		printf("%s: PCIe LTR setup failed\n", DEVNAME(sc));
+		return error;
+	}
+
+	/* ADDR info 8-byte mode */
+	rtwb_write32_set(sc, R_AX_TX_ADDRESS_INFO_MODE_SETTING,
+	    B_AX_HOST_ADDR_INFO_8B_SEL);
+	rtwb_write32_clr(sc, R_AX_PKTIN_SETTING, B_AX_WD_ADDR_INFO_LENGTH);
+
+	/* rtw89_pci_ctrl_txdma_ch_ax(rtwdev, true) */
+	rtwb_write32_clr(sc, R_AX_PCIE_DMA_STOP1, B_AX_TX_STOP1_MASK_V1);
+
+	rtwb_write32_clr(sc, R_AX_PCIE_DMA_STOP1,
+	    B_AX_STOP_WPDMA | B_AX_STOP_PCIEIO);
+	return 0;
+}
+
 /*
  * Firmware command queue (rtw89_pci_fwcmd_submit). Each CH12 BD owns a
  * fixed buffer slot holding the WD body and the payload. Slots are reused

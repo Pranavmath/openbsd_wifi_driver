@@ -65,11 +65,22 @@ def cmd_tracecheck(args):
     for off, vals in sorted(bad.items()):
         print(f"  NOT IN LINUX: {off:#07x} {regnames.name(names, off)} "
               f"x{len(vals)} first={vals[0]:#x}")
+    ok = not bad
     if bad:
         print("FAIL: writes to registers Linux never writes")
-        return 1
-    print("OK: every register written is one Linux also writes")
-    return 0
+    else:
+        print("OK: every register written is one Linux also writes")
+
+    # Persistent analog trim must be at the state Linux found it in.
+    ref = trace.first_reads(refs[0], trace.SYSON_TRIM_REGS)
+    our = trace.first_reads(ours, trace.SYSON_TRIM_REGS)
+    for off in trace.SYSON_TRIM_REGS:
+        if off in ref and off in our and ref[off] != our[off]:
+            ok = False
+            print(f"FAIL: {off:#07x} {regnames.name(names, off)} powered up "
+                  f"as {our[off]:#010x}, Linux saw {ref[off]:#010x} "
+                  "(persistent trim drifted; needs a full power-off)")
+    return 0 if ok else 1
 
 
 def main():

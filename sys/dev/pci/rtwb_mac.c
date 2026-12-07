@@ -425,6 +425,7 @@ struct rtwb_ple_quota {
 };
 
 struct rtwb_dle_mem {
+	int				mode;	/* enum rtw89_qta_mode */
 	const struct rtwb_dle_size	*wde_size, *ple_size;
 	const struct rtwb_wde_quota	*wde_min, *wde_max;
 	const struct rtwb_ple_quota	*ple_min, *ple_max;
@@ -433,6 +434,7 @@ struct rtwb_dle_mem {
 #define RTWB_WDE_PG_64		64
 #define RTWB_PLE_PG_128		128
 #define RTWB_FIFO_SIZE		196608		/* rtw8852b fifo_size */
+#define RTWB_DLE_SCC_RSVD_SIZE	98304		/* rtw8852b dle_scc_rsvd_size */
 
 /* rtw89_mac_size: wde_size9, ple_size8, wde_qt4, ple_qt13 */
 static const struct rtwb_dle_size rtwb_wde_size9 = { RTWB_WDE_PG_64, 0, 1024 };
@@ -441,17 +443,26 @@ static const struct rtwb_wde_quota rtwb_wde_qt4 = { 0, 0, 0, 0 };
 static const struct rtwb_ple_quota rtwb_ple_qt13 =
     { 0, 0, 16, 48, 0, 0, 0, 0, 0, 0, 0 };
 
+/* rtw89_mac_size: wde_size7, ple_size6, wde_qt7, ple_qt18, ple_qt58 */
+static const struct rtwb_dle_size rtwb_wde_size7 = { RTWB_WDE_PG_64, 510, 2 };
+static const struct rtwb_dle_size rtwb_ple_size6 = { RTWB_PLE_PG_128, 496, 16 };
+static const struct rtwb_wde_quota rtwb_wde_qt7 = { 446, 48, 0, 16 };
+static const struct rtwb_ple_quota rtwb_ple_qt18 =
+    { 147, 0, 16, 20, 17, 13, 89, 0, 32, 14, 8 };
+static const struct rtwb_ple_quota rtwb_ple_qt58 =
+    { 147, 0, 16, 20, 157, 13, 229, 0, 172, 14, 24 };
+
 /* rtw8852b_dle_mem_pcie[RTW89_QTA_DLFW]: firmware download layout. */
 static const struct rtwb_dle_mem rtwb_dle_mem_dlfw = {
-	&rtwb_wde_size9, &rtwb_ple_size8,
+	RTW89_QTA_DLFW, &rtwb_wde_size9, &rtwb_ple_size8,
 	&rtwb_wde_qt4, &rtwb_wde_qt4, &rtwb_ple_qt13, &rtwb_ple_qt13,
 };
 
-/*
- * WCPU quota taken from the mode used after download (SCC, wde_qt7), as
- * rtw89_mac_dle_init() does for RTW89_QTA_DLFW.
- */
-#define RTWB_DLFW_EXT_WDE_MIN_QT_WCPU	48
+/* rtw8852b_dle_mem_pcie[RTW89_QTA_SCC]: normal operation, one band. */
+static const struct rtwb_dle_mem rtwb_dle_mem_scc = {
+	RTW89_QTA_SCC, &rtwb_wde_size7, &rtwb_ple_size6,
+	&rtwb_wde_qt7, &rtwb_wde_qt7, &rtwb_ple_qt18, &rtwb_ple_qt58,
+};
 
 static uint32_t
 rtwb_dle_used_size(const struct rtwb_dle_mem *cfg)
@@ -460,6 +471,15 @@ rtwb_dle_used_size(const struct rtwb_dle_mem *cfg)
 	    (cfg->wde_size->lnk_pge_num + cfg->wde_size->unlnk_pge_num) +
 	    cfg->ple_size->pge_size *
 	    (cfg->ple_size->lnk_pge_num + cfg->ple_size->unlnk_pge_num);
+}
+
+/* dle_expected_used_size: PCIe SCC leaves part of the FIFO reserved. */
+static uint32_t
+rtwb_dle_expected_used_size(const struct rtwb_dle_mem *cfg)
+{
+	if (cfg->mode == RTW89_QTA_SCC)
+		return RTWB_FIFO_SIZE - RTWB_DLE_SCC_RSVD_SIZE;
+	return RTWB_FIFO_SIZE;
 }
 
 /* rtw89_mac_check_mac_en_ax(RTW89_DMAC_SEL) */
@@ -547,16 +567,22 @@ rtwb_dle_quota_cfg(struct rtwb_softc *sc, const struct rtwb_dle_mem *cfg,
 #undef RTWB_WDE_QTA
 #undef RTWB_PLE_QTA
 
-/* rtw89_mac_dle_init */
+/*
+ * rtw89_mac_dle_init. For the download layout, the WCPU's minimum WDE
+ * quota comes from the layout used after download (ext_cfg).
+ */
 static int
 rtwb_mac_dle_init(struct rtwb_softc *sc, const struct rtwb_dle_mem *cfg,
-    uint16_t wde_min_qt_wcpu)
+    const struct rtwb_dle_mem *ext_cfg)
 {
+	uint16_t wde_min_qt_wcpu;
 	int error;
 
 	if ((error = rtwb_mac_check_dmac_en(sc)) != 0)
 		return error;
-	if (rtwb_dle_used_size(cfg) != RTWB_FIFO_SIZE)
+	wde_min_qt_wcpu = ext_cfg != NULL ? ext_cfg->wde_min->wcpu :
+	    cfg->wde_min->wcpu;
+	if (rtwb_dle_used_size(cfg) != rtwb_dle_expected_used_size(cfg))
 		return EINVAL;
 
 	/* dle_func_en_ax(false), dle_clk_en_ax(true) */
@@ -585,6 +611,54 @@ rtwb_mac_dle_init(struct rtwb_softc *sc, const struct rtwb_dle_mem *cfg,
 	return 0;
 }
 
+/*
+ * Host flow control: per-channel page quotas for the host TX DMA
+ * channels (rtw8852b_hfc_param_ini_pcie).
+ */
+struct rtwb_hfc_ch_cfg {
+	uint16_t	min, max;
+	uint8_t		grp;
+};
+
+struct rtwb_hfc_pub_cfg {
+	uint16_t	grp0, grp1, pub_max, wp_thrd;
+};
+
+struct rtwb_hfc_prec_cfg {
+	uint16_t	ch011_prec, h2c_prec, wp_ch07_prec, wp_ch811_prec;
+	uint8_t		ch011_full_cond, h2c_full_cond, wp_ch07_full_cond,
+			wp_ch811_full_cond;
+};
+
+/* rtw8852b_hfc_chcfg_pcie, indexed by enum rtw89_dma_ch */
+static const struct rtwb_hfc_ch_cfg rtwb_hfc_chcfg_pcie[RTW89_DMA_CH_NUM] = {
+	{ 5, 341, 0 },		/* ACH 0 */
+	{ 5, 341, 0 },		/* ACH 1 */
+	{ 4, 342, 0 },		/* ACH 2 */
+	{ 4, 342, 0 },		/* ACH 3 */
+	{ 0, 0, 0 },		/* ACH 4 */
+	{ 0, 0, 0 },		/* ACH 5 */
+	{ 0, 0, 0 },		/* ACH 6 */
+	{ 0, 0, 0 },		/* ACH 7 */
+	{ 4, 342, 0 },		/* B0MGQ */
+	{ 4, 342, 0 },		/* B0HIQ */
+	{ 0, 0, 0 },		/* B1MGQ */
+	{ 0, 0, 0 },		/* B1HIQ */
+	{ 40, 0, 0 },		/* FWCMDQ */
+};
+
+/* rtw8852b_hfc_pubcfg_pcie */
+static const struct rtwb_hfc_pub_cfg rtwb_hfc_pubcfg_pcie = { 446, 0, 446, 0 };
+
+/* rtw89_mac_size.hfc_preccfg_pcie */
+static const struct rtwb_hfc_prec_cfg rtwb_hfc_preccfg_pcie =
+    { 2, 40, 0, 0, 1, 0, 0, 0 };
+
+/* rtw8852b_chip_info.dma_ch_mask: DMA channels the chip does not have. */
+#define RTWB_DMA_CH_MASK \
+	(BIT(RTW89_DMA_ACH4) | BIT(RTW89_DMA_ACH5) | BIT(RTW89_DMA_ACH6) | \
+	 BIT(RTW89_DMA_ACH7) | BIT(RTW89_DMA_B1MG) | BIT(RTW89_DMA_B1HI))
+
 /* hfc_func_en_ax: host flow control on/off, globally and for CH12. */
 static void
 rtwb_hfc_func_en(struct rtwb_softc *sc, int en, int h2c_en)
@@ -597,30 +671,133 @@ rtwb_hfc_func_en(struct rtwb_softc *sc, int en, int h2c_en)
 	rtwb_write32(sc, R_AX_HCI_FC_CTRL, v);
 }
 
-/* rtw89_mac_size.hfc_preccfg_pcie: H2C pre-cost and full condition. */
-#define RTWB_HFC_H2C_PREC		40
-#define RTWB_HFC_H2C_FULL_COND		0
+/* hfc_h2c_cfg_ax */
+static void
+rtwb_hfc_h2c_cfg(struct rtwb_softc *sc, const struct rtwb_hfc_prec_cfg *prec)
+{
+	rtwb_write32(sc, R_AX_CH_PAGE_CTRL,
+	    FIELD_PREP(B_AX_PREC_PAGE_CH12_MASK, prec->h2c_prec));
+	rtwb_write32_mask(sc, R_AX_HCI_FC_CTRL,
+	    B_AX_HCI_FC_CH12_FULL_COND_MASK, prec->h2c_full_cond);
+}
+
+/* hfc_mix_cfg_ax */
+static void
+rtwb_hfc_mix_cfg(struct rtwb_softc *sc, const struct rtwb_hfc_pub_cfg *pub,
+    const struct rtwb_hfc_prec_cfg *prec)
+{
+	uint32_t v;
+
+	rtwb_write32(sc, R_AX_CH_PAGE_CTRL,
+	    FIELD_PREP(B_AX_PREC_PAGE_CH011_MASK, prec->ch011_prec) |
+	    FIELD_PREP(B_AX_PREC_PAGE_CH12_MASK, prec->h2c_prec));
+	rtwb_write32(sc, R_AX_PUB_PAGE_CTRL2,
+	    FIELD_PREP(B_AX_PUBPG_ALL_MASK, pub->pub_max));
+	rtwb_write32(sc, R_AX_WP_PAGE_CTRL1,
+	    FIELD_PREP(B_AX_PREC_PAGE_WP_CH07_MASK, prec->wp_ch07_prec) |
+	    FIELD_PREP(B_AX_PREC_PAGE_WP_CH811_MASK, prec->wp_ch811_prec));
+
+	v = rtwb_read32(sc, R_AX_HCI_FC_CTRL);
+	v &= ~(B_AX_HCI_FC_MODE_MASK | B_AX_HCI_FC_WD_FULL_COND_MASK |
+	    B_AX_HCI_FC_CH12_FULL_COND_MASK |
+	    B_AX_HCI_FC_WP_CH07_FULL_COND_MASK |
+	    B_AX_HCI_FC_WP_CH811_FULL_COND_MASK);
+	v |= FIELD_PREP(B_AX_HCI_FC_MODE_MASK, RTW89_HCIFC_POH) |
+	    FIELD_PREP(B_AX_HCI_FC_WD_FULL_COND_MASK, prec->ch011_full_cond) |
+	    FIELD_PREP(B_AX_HCI_FC_CH12_FULL_COND_MASK, prec->h2c_full_cond) |
+	    FIELD_PREP(B_AX_HCI_FC_WP_CH07_FULL_COND_MASK,
+	    prec->wp_ch07_full_cond) |
+	    FIELD_PREP(B_AX_HCI_FC_WP_CH811_FULL_COND_MASK,
+	    prec->wp_ch811_full_cond);
+	rtwb_write32(sc, R_AX_HCI_FC_CTRL, v);
+}
 
 /*
- * rtw89_mac_hfc_init(rtwdev, reset = true, en = false, h2c_en = true):
- * only the firmware command channel is flow controlled during download.
+ * hfc_upd_mix_info: with flow control on, the public pages in use plus
+ * those available must add up to the public page total.
+ * (hfc_get_mix_info_ax reads more registers into rtw89's bookkeeping;
+ * only the ones hfc_pub_info_chk looks at are read here.)
  */
 static int
-rtwb_mac_hfc_init_h2c(struct rtwb_softc *sc)
+rtwb_hfc_upd_mix_info(struct rtwb_softc *sc)
 {
+	uint32_t info1, pub_aval, pub_max;
 	int error;
 
 	if ((error = rtwb_mac_check_dmac_en(sc)) != 0)
 		return error;
 
-	rtwb_hfc_func_en(sc, 0, 0);
-	/* hfc_h2c_cfg_ax */
-	rtwb_write32(sc, R_AX_CH_PAGE_CTRL,
-	    FIELD_PREP(B_AX_PREC_PAGE_CH12_MASK, RTWB_HFC_H2C_PREC));
-	rtwb_write32_mask(sc, R_AX_HCI_FC_CTRL,
-	    B_AX_HCI_FC_CH12_FULL_COND_MASK, RTWB_HFC_H2C_FULL_COND);
-	rtwb_hfc_func_en(sc, 0, 1);
+	info1 = rtwb_read32(sc, R_AX_PUB_PAGE_INFO1);
+	pub_aval = rtwb_read32_mask(sc, R_AX_PUB_PAGE_INFO2,
+	    B_AX_PUB_AVAL_PG_MASK);
+	if ((rtwb_read32(sc, R_AX_HCI_FC_CTRL) & B_AX_HCI_FC_EN) == 0)
+		return 0;
+	pub_max = rtwb_read32_mask(sc, R_AX_PUB_PAGE_CTRL2,
+	    B_AX_PUBPG_ALL_MASK);
+	if (FIELD_GET(B_AX_G0_USE_PG_MASK, info1) +
+	    FIELD_GET(B_AX_G1_USE_PG_MASK, info1) + pub_aval != pub_max)
+		return EIO;
 	return 0;
+}
+
+/*
+ * rtw89_mac_hfc_init(rtwdev, reset = true, en, h2c_en). With only h2c_en
+ * (firmware download), just the firmware command channel is flow
+ * controlled; otherwise all host channels get their page quotas.
+ */
+static int
+rtwb_mac_hfc_init(struct rtwb_softc *sc, int en, int h2c_en)
+{
+	const struct rtwb_hfc_ch_cfg *ch_cfg = rtwb_hfc_chcfg_pcie;
+	const struct rtwb_hfc_pub_cfg *pub = &rtwb_hfc_pubcfg_pcie;
+	const struct rtwb_hfc_prec_cfg *prec = &rtwb_hfc_preccfg_pcie;
+	uint32_t v;
+	int ch, error;
+
+	if ((error = rtwb_mac_check_dmac_en(sc)) != 0)
+		return error;
+
+	rtwb_hfc_func_en(sc, 0, 0);
+
+	if (!en && h2c_en) {
+		rtwb_hfc_h2c_cfg(sc, prec);
+		rtwb_hfc_func_en(sc, en, h2c_en);
+		return 0;
+	}
+
+	/* hfc_ch_ctrl */
+	for (ch = RTW89_DMA_ACH0; ch < RTW89_DMA_H2C; ch++) {
+		if (RTWB_DMA_CH_MASK & BIT(ch))
+			continue;
+		/* hfc_ch_cfg_chk */
+		if ((ch_cfg[ch].min && ch_cfg[ch].min < prec->ch011_prec) ||
+		    ch_cfg[ch].max > pub->pub_max)
+			return EINVAL;
+		v = FIELD_PREP(B_AX_MIN_PG_MASK, ch_cfg[ch].min) |
+		    FIELD_PREP(B_AX_MAX_PG_MASK, ch_cfg[ch].max) |
+		    (ch_cfg[ch].grp ? B_AX_GRP : 0);
+		rtwb_write32(sc, R_AX_ACH0_PAGE_CTRL + ch * 4, v);
+	}
+
+	/* hfc_pub_ctrl */
+	if (pub->grp0 + pub->grp1 != pub->pub_max)	/* hfc_pub_cfg_chk */
+		return EIO;
+	rtwb_write32(sc, R_AX_PUB_PAGE_CTRL1,
+	    FIELD_PREP(B_AX_PUBPG_G0_MASK, pub->grp0) |
+	    FIELD_PREP(B_AX_PUBPG_G1_MASK, pub->grp1));
+	rtwb_write32(sc, R_AX_WP_PAGE_CTRL2,
+	    FIELD_PREP(B_AX_WP_THRD_MASK, pub->wp_thrd));
+
+	rtwb_hfc_mix_cfg(sc, pub, prec);
+	if (en || h2c_en) {
+		rtwb_hfc_func_en(sc, en, h2c_en);
+		delay(10);
+	}
+	/*
+	 * hfc_upd_ch_info only reads the per-channel page counters into
+	 * rtw89's bookkeeping; nothing here uses them.
+	 */
+	return rtwb_hfc_upd_mix_info(sc);
 }
 
 /* rtw89_mac_dmac_pre_init */
@@ -635,15 +812,14 @@ rtwb_mac_dmac_pre_init(struct rtwb_softc *sc)
 	/* rtw89_mac_dmac_func_pre_en_ax */
 	rtwb_write32(sc, R_AX_DMAC_CLK_EN, B_AX_DISPATCHER_CLK_EN);
 
-	error = rtwb_mac_dle_init(sc, &rtwb_dle_mem_dlfw,
-	    RTWB_DLFW_EXT_WDE_MIN_QT_WCPU);
+	error = rtwb_mac_dle_init(sc, &rtwb_dle_mem_dlfw, &rtwb_dle_mem_scc);
 	if (error) {
 		printf("%s: DLE pre-init failed (%d): WDE 0x%08x PLE 0x%08x\n",
 		    DEVNAME(sc), error, rtwb_read32(sc, R_AX_WDE_INI_STATUS),
 		    rtwb_read32(sc, R_AX_PLE_INI_STATUS));
 		return error;
 	}
-	error = rtwb_mac_hfc_init_h2c(sc);
+	error = rtwb_mac_hfc_init(sc, 0, 1);
 	if (error) {
 		printf("%s: HCI flow control pre-init failed (%d)\n",
 		    DEVNAME(sc), error);
@@ -737,4 +913,614 @@ rtwb_mac_partial_init(struct rtwb_softc *sc)
 	if ((error = rtwb_pci_mac_pre_init(sc)) != 0)
 		return error;
 	return rtwb_fw_download(sc);
+}
+
+/* rtw8852bx_mac_enable_bb_rf (__rtw8852bx_mac_enable_bb_rf, 8852B) */
+static int
+rtwb_mac_enable_bb_rf(struct rtwb_softc *sc)
+{
+	int error;
+
+	rtwb_write8_set(sc, R_AX_SYS_FUNC_EN,
+	    B_AX_FEN_BBRSTB | B_AX_FEN_BB_GLB_RSTN);
+	rtwb_write32_mask(sc, R_AX_SPS_DIG_ON_CTRL0, B_AX_REG_ZCDC_H_MASK, 0x1);
+	rtwb_write32_set(sc, R_AX_WLRF_CTRL, B_AX_AFC_AFEDIG);
+	rtwb_write32_clr(sc, R_AX_WLRF_CTRL, B_AX_AFC_AFEDIG);
+	rtwb_write32_set(sc, R_AX_WLRF_CTRL, B_AX_AFC_AFEDIG);
+
+	error = rtwb_write_xtal_si(sc, XTAL_SI_WL_RFC_S0, 0xC7, FULL_BIT_MASK);
+	if (error)
+		return error;
+	error = rtwb_write_xtal_si(sc, XTAL_SI_WL_RFC_S1, 0xC7, FULL_BIT_MASK);
+	if (error)
+		return error;
+
+	rtwb_write8(sc, R_AX_PHYREG_SET, PHYREG_SET_XYN_CYCLE);
+	return 0;
+}
+
+/* sys_init_ax: dmac_func_en_ax, cmac_func_en_ax(MAC_0), chip_func_en_ax */
+static void
+rtwb_mac_sys_init(struct rtwb_softc *sc)
+{
+	rtwb_write32(sc, R_AX_DMAC_FUNC_EN,
+	    B_AX_MAC_FUNC_EN | B_AX_DMAC_FUNC_EN | B_AX_MAC_SEC_EN |
+	    B_AX_DISPATCHER_EN | B_AX_DLE_CPUIO_EN | B_AX_PKT_IN_EN |
+	    B_AX_DMAC_TBL_EN | B_AX_PKT_BUF_EN | B_AX_STA_SCH_EN |
+	    B_AX_TXPKT_CTRL_EN | B_AX_WD_RLS_EN | B_AX_MPDU_PROC_EN |
+	    B_AX_DMAC_CRPRT);
+	rtwb_write32(sc, R_AX_DMAC_CLK_EN,
+	    B_AX_MAC_SEC_CLK_EN | B_AX_DISPATCHER_CLK_EN |
+	    B_AX_DLE_CPUIO_CLK_EN | B_AX_PKT_IN_CLK_EN | B_AX_STA_SCH_CLK_EN |
+	    B_AX_TXPKT_CTRL_CLK_EN | B_AX_WD_RLS_CLK_EN | B_AX_BBRPT_CLK_EN);
+
+	rtwb_write32_set(sc, R_AX_CK_EN,
+	    B_AX_CMAC_CKEN | B_AX_PHYINTF_CKEN | B_AX_CMAC_DMA_CKEN |
+	    B_AX_PTCLTOP_CKEN | B_AX_SCHEDULER_CKEN | B_AX_TMAC_CKEN |
+	    B_AX_RMAC_CKEN);
+	rtwb_write32_set(sc, R_AX_CMAC_FUNC_EN,
+	    B_AX_CMAC_EN | B_AX_CMAC_TXEN | B_AX_CMAC_RXEN | B_AX_PHYINTF_EN |
+	    B_AX_CMAC_DMA_EN | B_AX_PTCLTOP_EN | B_AX_SCHEDULER_EN |
+	    B_AX_TMAC_EN | B_AX_RMAC_EN | B_AX_CMAC_CRPRT);
+
+	rtwb_write32_set(sc, R_AX_SPS_DIG_ON_CTRL0, B_AX_OCP_L1_MASK);
+}
+
+/* sta_sch_init_ax (_patch_ss2f_path does not apply to 885xB) */
+static int
+rtwb_mac_sta_sch_init(struct rtwb_softc *sc)
+{
+	int error;
+
+	if ((error = rtwb_mac_check_dmac_en(sc)) != 0)
+		return error;
+
+	rtwb_write8(sc, R_AX_SS_CTRL, rtwb_read8(sc, R_AX_SS_CTRL) | B_AX_SS_EN);
+	if (rtwb_poll32(sc, R_AX_SS_CTRL, B_AX_SS_INIT_DONE_1,
+	    B_AX_SS_INIT_DONE_1, 1, TRXCFG_WAIT_CNT, NULL)) {
+		printf("%s: STA scheduler init timeout\n", DEVNAME(sc));
+		return ETIMEDOUT;
+	}
+	rtwb_write32_set(sc, R_AX_SS_CTRL, B_AX_SS_WARM_INIT_FLG);
+	rtwb_write32_clr(sc, R_AX_SS_CTRL, B_AX_SS_NONEMPTY_SS2FINFO_EN);
+	return 0;
+}
+
+/* mpdu_proc_init_ax */
+static int
+rtwb_mac_mpdu_proc_init(struct rtwb_softc *sc)
+{
+	int error;
+
+	if ((error = rtwb_mac_check_dmac_en(sc)) != 0)
+		return error;
+
+	rtwb_write32(sc, R_AX_ACTION_FWD0, TRXCFG_MPDU_PROC_ACT_FRWD);
+	rtwb_write32(sc, R_AX_TF_FWD, TRXCFG_MPDU_PROC_TF_FRWD);
+	rtwb_write32_set(sc, R_AX_MPDU_PROC, B_AX_APPEND_FCS | B_AX_A_ICV_ERR);
+	rtwb_write32(sc, R_AX_CUT_AMSDU_CTRL, TRXCFG_MPDU_PROC_CUT_CTRL);
+	return 0;
+}
+
+/* sec_eng_init_ax */
+static int
+rtwb_mac_sec_eng_init(struct rtwb_softc *sc)
+{
+	uint32_t v;
+	int error;
+
+	if ((error = rtwb_mac_check_dmac_en(sc)) != 0)
+		return error;
+
+	v = rtwb_read32(sc, R_AX_SEC_ENG_CTRL);
+	v |= B_AX_CLK_EN_CGCMP | B_AX_CLK_EN_WAPI | B_AX_CLK_EN_WEP_TKIP;
+	v |= B_AX_SEC_TX_ENC | B_AX_SEC_RX_DEC;
+	v |= B_AX_MC_DEC | B_AX_BC_DEC;
+	v &= ~B_AX_TX_PARTIAL_MODE;
+	rtwb_write32(sc, R_AX_SEC_ENG_CTRL, v);
+
+	rtwb_write32(sc, R_AX_SEC_MPDU_PROC, rtwb_read32(sc, R_AX_SEC_MPDU_PROC) |
+	    B_AX_APPEND_ICV | B_AX_APPEND_MIC);
+	return 0;
+}
+
+/*
+ * dmac_init_ax, SCC layout. rtw89_mac_preload_init returns early for
+ * 885xB chips.
+ */
+static int
+rtwb_mac_dmac_init(struct rtwb_softc *sc)
+{
+	int error;
+
+	if ((error = rtwb_mac_dle_init(sc, &rtwb_dle_mem_scc, NULL)) != 0) {
+		printf("%s: DLE init failed (%d): WDE 0x%08x PLE 0x%08x\n",
+		    DEVNAME(sc), error, rtwb_read32(sc, R_AX_WDE_INI_STATUS),
+		    rtwb_read32(sc, R_AX_PLE_INI_STATUS));
+		return error;
+	}
+	if ((error = rtwb_mac_hfc_init(sc, 1, 1)) != 0) {
+		printf("%s: HCI flow control init failed (%d)\n", DEVNAME(sc),
+		    error);
+		return error;
+	}
+	if ((error = rtwb_mac_sta_sch_init(sc)) != 0)
+		return error;
+	if ((error = rtwb_mac_mpdu_proc_init(sc)) != 0)
+		return error;
+	return rtwb_mac_sec_eng_init(sc);
+}
+
+/* rtw89_mac_check_mac_en_ax(MAC_0, RTW89_CMAC_SEL) */
+static int
+rtwb_mac_check_cmac_en(struct rtwb_softc *sc)
+{
+	uint32_t v = rtwb_read32(sc, R_AX_CMAC_FUNC_EN);
+
+	if (v == RTW89_R32_EA || v == RTW89_R32_DEAD || !(v & B_AX_CMAC_EN))
+		return EIO;
+	return 0;
+}
+
+/* scheduler_init_ax */
+static void
+rtwb_mac_scheduler_init(struct rtwb_softc *sc)
+{
+	rtwb_write32_mask(sc, R_AX_PREBKF_CFG_1, B_AX_SIFS_MACTXEN_T1_MASK,
+	    SIFS_MACTXEN_T1);
+	rtwb_write32_set(sc, R_AX_SCH_EXT_CTRL, B_AX_PORT_RST_TSF_ADV);
+	rtwb_write32_clr(sc, R_AX_CCA_CFG_0, B_AX_BTCCA_EN);
+	rtwb_write32_mask(sc, R_AX_PREBKF_CFG_0, B_AX_PREBKF_TIME_MASK,
+	    SCH_PREBKF_24US);
+}
+
+/* addr_cam_init_ax */
+static int
+rtwb_mac_addr_cam_init(struct rtwb_softc *sc)
+{
+	uint32_t v;
+	int i;
+
+	v = rtwb_read32(sc, R_AX_ADDR_CAM_CTRL);
+	v |= FIELD_PREP(B_AX_ADDR_CAM_RANGE_MASK, 0x7f) | B_AX_ADDR_CAM_CLR |
+	    B_AX_ADDR_CAM_EN;
+	rtwb_write32(sc, R_AX_ADDR_CAM_CTRL, v);
+
+	for (i = 0; rtwb_read16(sc, R_AX_ADDR_CAM_CTRL) & B_AX_ADDR_CAM_CLR;
+	    i++) {
+		if (i >= TRXCFG_WAIT_CNT) {
+			printf("%s: address CAM reset timeout\n", DEVNAME(sc));
+			return ETIMEDOUT;
+		}
+		delay(1);
+	}
+	return 0;
+}
+
+/* rx_fltr_init_ax, with rtw89's default filter (hal.rx_fltr) */
+static void
+rtwb_mac_rx_fltr_init(struct rtwb_softc *sc)
+{
+	/* rtw89_mac_typ_fltr_opt_ax(RTW89_FWD_TO_HOST): MGNT, CTRL, DATA */
+	rtwb_write32(sc, R_AX_MGNT_FLTR, RX_FLTR_FRAME_TO_HOST);
+	rtwb_write32(sc, R_AX_CTRL_FLTR, RX_FLTR_FRAME_TO_HOST);
+	rtwb_write32(sc, R_AX_DATA_FLTR, RX_FLTR_FRAME_TO_HOST);
+
+	rtwb_write32(sc, R_AX_RX_FLTR_OPT, DEFAULT_AX_RX_FLTR);
+	rtwb_write16(sc, R_AX_PLCP_HDR_FLTR,
+	    B_AX_CCK_CRC_CHK | B_AX_CCK_SIG_CHK | B_AX_LSIG_PARITY_CHK_EN |
+	    B_AX_SIGA_CRC_CHK | B_AX_VHT_SU_SIGB_CRC_CHK |
+	    B_AX_VHT_MU_SIGB_CRC_CHK | B_AX_HE_SIGB_CRC_CHK);
+}
+
+/* cca_ctrl_init_ax, with _patch_dis_resp_chk for 8852B */
+static void
+rtwb_mac_cca_ctrl_init(struct rtwb_softc *sc)
+{
+	uint32_t v;
+
+	v = rtwb_read32(sc, R_AX_CCA_CONTROL);
+	v |= B_AX_TB_CHK_BASIC_NAV | B_AX_TB_CHK_BTCCA | B_AX_TB_CHK_EDCCA |
+	    B_AX_TB_CHK_CCA_P20 | B_AX_SIFS_CHK_BTCCA | B_AX_SIFS_CHK_CCA_P20 |
+	    B_AX_CTN_CHK_INTRA_NAV | B_AX_CTN_CHK_BASIC_NAV |
+	    B_AX_CTN_CHK_BTCCA | B_AX_CTN_CHK_EDCCA | B_AX_CTN_CHK_CCA_S80 |
+	    B_AX_CTN_CHK_CCA_S40 | B_AX_CTN_CHK_CCA_S20 | B_AX_CTN_CHK_CCA_P20;
+	v &= ~(B_AX_TB_CHK_TX_NAV | B_AX_TB_CHK_CCA_S80 | B_AX_TB_CHK_CCA_S40 |
+	    B_AX_TB_CHK_CCA_S20 | B_AX_SIFS_CHK_CCA_S80 |
+	    B_AX_SIFS_CHK_CCA_S40 | B_AX_SIFS_CHK_CCA_S20 |
+	    B_AX_CTN_CHK_TXNAV | B_AX_SIFS_CHK_EDCCA);
+	rtwb_write32(sc, R_AX_CCA_CONTROL, v);
+
+	rtwb_write32(sc, R_AX_RSP_CHK_SIG, rtwb_read32(sc, R_AX_RSP_CHK_SIG) &
+	    ~(B_AX_RSP_CHK_TXNAV | B_AX_RSP_CHK_INTRA_NAV |
+	    B_AX_RSP_CHK_BASIC_NAV));
+	rtwb_write32(sc, R_AX_TRXPTCL_RESP_0,
+	    rtwb_read32(sc, R_AX_TRXPTCL_RESP_0) &
+	    ~(B_AX_RSP_CHK_SEC_CCA_80 | B_AX_RSP_CHK_SEC_CCA_40 |
+	    B_AX_RSP_CHK_SEC_CCA_20 | B_AX_RSP_CHK_BTCCA |
+	    B_AX_RSP_CHK_EDCCA | B_AX_RSP_CHK_CCA));
+}
+
+/* nav_ctrl_init_ax */
+static void
+rtwb_mac_nav_ctrl_init(struct rtwb_softc *sc)
+{
+	rtwb_write32_set(sc, R_AX_WMAC_NAV_CTL, B_AX_WMAC_PLCP_UP_NAV_EN |
+	    B_AX_WMAC_TF_UP_NAV_EN | B_AX_WMAC_NAV_UPPER_EN);
+	rtwb_write32_mask(sc, R_AX_WMAC_NAV_CTL, B_AX_WMAC_NAV_UPPER_MASK,
+	    NAV_25MS);
+}
+
+/* spatial_reuse_init_ax */
+static void
+rtwb_mac_spatial_reuse_init(struct rtwb_softc *sc)
+{
+	rtwb_write8_clr(sc, R_AX_RX_SR_CTRL, B_AX_SR_EN);
+	rtwb_write8_set(sc, R_AX_BSSID_SRC_CTRL, B_AX_PLCP_SRC_EN);
+}
+
+/* tmac_init_ax */
+static void
+rtwb_mac_tmac_init(struct rtwb_softc *sc)
+{
+	rtwb_write32_clr(sc, R_AX_MAC_LOOPBACK, B_AX_MACLBK_EN);
+	rtwb_write32_mask(sc, R_AX_TCR0, B_AX_TCR_UDF_THSD_MASK, TCR_UDF_THSD);
+	rtwb_write32_mask(sc, R_AX_TXD_FIFO_CTRL,
+	    B_AX_TXDFIFO_HIGH_MCS_THRE_MASK, TXDFIFO_HIGH_MCS_THRE);
+	rtwb_write32_mask(sc, R_AX_TXD_FIFO_CTRL,
+	    B_AX_TXDFIFO_LOW_MCS_THRE_MASK, TXDFIFO_LOW_MCS_THRE);
+}
+
+/* trxptcl_init_ax, with rtw8852b_rrsr_cfgs */
+static void
+rtwb_mac_trxptcl_init(struct rtwb_softc *sc)
+{
+	uint32_t v;
+
+	v = rtwb_read32(sc, R_AX_TRXPTCL_RESP_0);
+	v &= ~(B_AX_WMAC_SPEC_SIFS_CCK_MASK | B_AX_WMAC_SPEC_SIFS_OFDM_MASK);
+	v |= FIELD_PREP(B_AX_WMAC_SPEC_SIFS_CCK_MASK, WMAC_SPEC_SIFS_CCK) |
+	    FIELD_PREP(B_AX_WMAC_SPEC_SIFS_OFDM_MASK, WMAC_SPEC_SIFS_OFDM_52B);
+	rtwb_write32(sc, R_AX_TRXPTCL_RESP_0, v);
+
+	rtwb_write32_set(sc, R_AX_RXTRIG_TEST_USER_2, B_AX_RXTRIG_FCSCHK_EN);
+
+	rtwb_write32_mask(sc, R_AX_TRXPTCL_RRSR_CTL_0,
+	    B_AX_WMAC_RESP_REF_RATE_SEL, 0);
+	rtwb_write32_mask(sc, R_AX_TRXPTCL_RRSR_CTL_0,
+	    B_AX_WMAC_RESP_RSC_MASK, 2);
+}
+
+/* rmac_init_ax, MAC_0 */
+#define RTWB_RMAC_CCA_TO	32	/* TRXCFG_RMAC_CCA_TO */
+#define RTWB_RMAC_DATA_TO	15	/* TRXCFG_RMAC_DATA_TO */
+#define RTWB_RX_MAX_LEN_UNIT	512	/* RX_MAX_LEN_UNIT */
+#define RTWB_PLD_RLS_MAX_PG	127	/* PLD_RLS_MAX_PG */
+#define RTWB_RX_SPEC_MAX_LEN	(11454 + RTWB_RX_MAX_LEN_UNIT)
+
+static void
+rtwb_mac_rmac_init(struct rtwb_softc *sc)
+{
+	const struct rtwb_dle_mem *cfg = &rtwb_dle_mem_scc;
+	uint32_t rx_qta, rx_max_len;
+	uint16_t v;
+
+	/* rst_bacam: rtw89 only warns if the reset does not complete. */
+	rtwb_write32_mask(sc, R_AX_RESPBA_CAM_CTRL, B_AX_BACAM_RST_MASK,
+	    S_AX_BACAM_RST_ALL);
+	if (rtwb_poll32(sc, R_AX_RESPBA_CAM_CTRL, B_AX_BACAM_RST_MASK, 0,
+	    1, 1000, NULL))
+		printf("%s: failed to reset BA CAM\n", DEVNAME(sc));
+
+	rtwb_write8_set(sc, R_AX_RESPBA_CAM_CTRL, B_AX_SSN_SEL);
+
+	v = rtwb_read16(sc, R_AX_DLK_PROTECT_CTL);
+	v &= ~(B_AX_RX_DLK_DATA_TIME_MASK | B_AX_RX_DLK_CCA_TIME_MASK);
+	v |= FIELD_PREP(B_AX_RX_DLK_DATA_TIME_MASK, RTWB_RMAC_DATA_TO) |
+	    FIELD_PREP(B_AX_RX_DLK_CCA_TIME_MASK, RTWB_RMAC_CCA_TO);
+	rtwb_write16(sc, R_AX_DLK_PROTECT_CTL, v);
+
+	rtwb_write8_mask(sc, R_AX_RCR, B_AX_CH_EN_MASK, 0x1);
+
+	/* dle_info c0_rx_qta and ple_pg_size of the SCC layout */
+	rx_qta = MIN(cfg->ple_min->cma0_dma, RTWB_PLD_RLS_MAX_PG);
+	rx_max_len = MIN(rx_qta * cfg->ple_size->pge_size,
+	    RTWB_RX_SPEC_MAX_LEN) / RTWB_RX_MAX_LEN_UNIT;
+	rtwb_write32_mask(sc, R_AX_RX_FLTR_OPT, B_AX_RX_MPDU_MAX_LEN_MASK,
+	    rx_max_len);
+
+	rtwb_write8_clr(sc, R_AX_PLCP_HDR_FLTR, B_AX_VHT_SU_SIGB_CRC_CHK);
+}
+
+/* cmac_com_init_ax */
+static void
+rtwb_mac_cmac_com_init(struct rtwb_softc *sc)
+{
+	uint32_t v;
+
+	v = rtwb_read32(sc, R_AX_TX_SUB_CARRIER_VALUE);
+	v &= ~(B_AX_TXSC_20M_MASK | B_AX_TXSC_40M_MASK | B_AX_TXSC_80M_MASK);
+	rtwb_write32(sc, R_AX_TX_SUB_CARRIER_VALUE, v);
+
+	rtwb_write32_mask(sc, R_AX_PTCL_RRSR1, B_AX_RRSR_RATE_EN_MASK,
+	    RRSR_OFDM_CCK_EN);
+}
+
+/* ptcl_init_ax, PCIe, MAC_0 */
+static void
+rtwb_mac_ptcl_init(struct rtwb_softc *sc)
+{
+	uint32_t v;
+
+	v = rtwb_read32(sc, R_AX_SIFS_SETTING);
+	v &= ~(B_AX_HW_CTS2SELF_PKT_LEN_TH_MASK |
+	    B_AX_HW_CTS2SELF_PKT_LEN_TH_TWW_MASK);
+	v |= FIELD_PREP(B_AX_HW_CTS2SELF_PKT_LEN_TH_MASK, S_AX_CTS2S_TH_1K) |
+	    FIELD_PREP(B_AX_HW_CTS2SELF_PKT_LEN_TH_TWW_MASK,
+	    S_AX_CTS2S_TH_SEC_256B) | B_AX_HW_CTS2SELF_EN;
+	rtwb_write32(sc, R_AX_SIFS_SETTING, v);
+
+	v = rtwb_read32(sc, R_AX_PTCL_FSM_MON);
+	v &= ~(B_AX_PTCL_TX_ARB_TO_THR_MASK | B_AX_PTCL_TX_ARB_TO_MODE);
+	v |= FIELD_PREP(B_AX_PTCL_TX_ARB_TO_THR_MASK, S_AX_PTCL_TO_2MS);
+	rtwb_write32(sc, R_AX_PTCL_FSM_MON, v);
+
+	rtwb_write8_set(sc, R_AX_PTCL_COMMON_SETTING_0,
+	    B_AX_CMAC_TX_MODE_0 | B_AX_CMAC_TX_MODE_1);
+	rtwb_write8_clr(sc, R_AX_PTCL_COMMON_SETTING_0,
+	    B_AX_PTCL_TRIGGER_SS_EN_0 | B_AX_PTCL_TRIGGER_SS_EN_1 |
+	    B_AX_PTCL_TRIGGER_SS_EN_UL);
+	rtwb_write8_mask(sc, R_AX_PTCLRPT_FULL_HDL, B_AX_SPE_RPT_PATH_MASK,
+	    FWD_TO_WLCPU);
+
+	rtwb_write32_mask(sc, R_AX_AGG_LEN_VHT_0, B_AX_AMPDU_MAX_LEN_VHT_MASK,
+	    0x3FF80);
+}
+
+/*
+ * cmac_init_ax(MAC_0). Every step starts with the CMAC enable check, as
+ * in rtw89.
+ */
+static int
+rtwb_mac_cmac_init(struct rtwb_softc *sc)
+{
+	int error;
+
+	if ((error = rtwb_mac_check_cmac_en(sc)) != 0)
+		goto fail;
+	rtwb_mac_scheduler_init(sc);
+
+	if ((error = rtwb_mac_check_cmac_en(sc)) != 0)
+		goto fail;
+	if ((error = rtwb_mac_addr_cam_init(sc)) != 0)
+		return error;
+
+	if ((error = rtwb_mac_check_cmac_en(sc)) != 0)
+		goto fail;
+	rtwb_mac_rx_fltr_init(sc);
+
+	if ((error = rtwb_mac_check_cmac_en(sc)) != 0)
+		goto fail;
+	rtwb_mac_cca_ctrl_init(sc);
+
+	rtwb_mac_nav_ctrl_init(sc);	/* no enable check in rtw89 */
+
+	if ((error = rtwb_mac_check_cmac_en(sc)) != 0)
+		goto fail;
+	rtwb_mac_spatial_reuse_init(sc);
+
+	if ((error = rtwb_mac_check_cmac_en(sc)) != 0)
+		goto fail;
+	rtwb_mac_tmac_init(sc);
+
+	if ((error = rtwb_mac_check_cmac_en(sc)) != 0)
+		goto fail;
+	rtwb_mac_trxptcl_init(sc);
+
+	if ((error = rtwb_mac_check_cmac_en(sc)) != 0)
+		goto fail;
+	rtwb_mac_rmac_init(sc);
+
+	if ((error = rtwb_mac_check_cmac_en(sc)) != 0)
+		goto fail;
+	rtwb_mac_cmac_com_init(sc);
+
+	if ((error = rtwb_mac_check_cmac_en(sc)) != 0)
+		goto fail;
+	rtwb_mac_ptcl_init(sc);
+
+	/* cmac_dma_init_ax (885xB only) */
+	if ((error = rtwb_mac_check_cmac_en(sc)) != 0)
+		goto fail;
+	rtwb_write8_clr(sc, R_AX_RXDMA_CTRL_0, RX_FULL_MODE);
+	return 0;
+
+fail:
+	printf("%s: CMAC0 not enabled\n", DEVNAME(sc));
+	return error;
+}
+
+/*
+ * enable_imr_ax(MAC_0, RTW89_DMAC_SEL) with rtw8852b_imr_info. Some of
+ * the 8852B's set/clear masks are 0; rtw89 still does the read-modify-
+ * write, and so do we.
+ */
+static void
+rtwb_mac_dmac_imr_enable(struct rtwb_softc *sc)
+{
+	/* rtw89_wdrls_imr_enable */
+	rtwb_write32_clr(sc, R_AX_WDRLS_ERR_IMR, B_AX_WDRLS_IMR_EN_CLR);
+	rtwb_write32_set(sc, R_AX_WDRLS_ERR_IMR, B_AX_WDRLS_IMR_SET);
+
+	/* rtw89_wsec_imr_enable */
+	rtwb_write32_set(sc, R_AX_SEC_DEBUG, B_AX_IMR_ERROR);
+
+	/* rtw89_mpdu_trx_imr_enable */
+	rtwb_write32_clr(sc, R_AX_MPDU_TX_ERR_IMR,
+	    B_AX_TX_GET_ERRPKTID_INT_EN | B_AX_TX_NXT_ERRPKTID_INT_EN |
+	    B_AX_TX_MPDU_SIZE_ZERO_INT_EN | B_AX_TX_OFFSET_ERR_INT_EN |
+	    B_AX_TX_HDR3_SIZE_ERR_INT_EN);
+	rtwb_write32_set(sc, R_AX_MPDU_TX_ERR_IMR, 0);	/* mpdu_tx_imr_set */
+	rtwb_write32_clr(sc, R_AX_MPDU_RX_ERR_IMR,
+	    B_AX_GETPKTID_ERR_INT_EN | B_AX_MHDRLEN_ERR_INT_EN |
+	    B_AX_RPT_ERR_INT_EN);
+	rtwb_write32_set(sc, R_AX_MPDU_RX_ERR_IMR, 0);	/* mpdu_rx_imr_set */
+
+	/* rtw89_sta_sch_imr_enable */
+	rtwb_write32_clr(sc, R_AX_STA_SCHEDULER_ERR_IMR,
+	    B_AX_SEARCH_HANG_TIMEOUT_INT_EN | B_AX_RPT_HANG_TIMEOUT_INT_EN |
+	    B_AX_PLE_B_PKTID_ERR_INT_EN);
+	rtwb_write32_set(sc, R_AX_STA_SCHEDULER_ERR_IMR,
+	    B_AX_STA_SCHEDULER_IMR_SET);
+
+	/* rtw89_txpktctl_imr_enable */
+	rtwb_write32_clr(sc, R_AX_TXPKTCTL_ERR_IMR_ISR,
+	    B_AX_TXPKTCTL_IMR_B0_CLR);
+	rtwb_write32_set(sc, R_AX_TXPKTCTL_ERR_IMR_ISR,
+	    B_AX_TXPKTCTL_IMR_B0_SET);
+	rtwb_write32_clr(sc, R_AX_TXPKTCTL_ERR_IMR_ISR_B1,
+	    B_AX_TXPKTCTL_IMR_B1_CLR);
+	rtwb_write32_set(sc, R_AX_TXPKTCTL_ERR_IMR_ISR_B1,
+	    B_AX_TXPKTCTL_IMR_B1_SET);
+
+	/* rtw89_wde_imr_enable, rtw89_ple_imr_enable */
+	rtwb_write32_clr(sc, R_AX_WDE_ERR_IMR, B_AX_WDE_IMR_CLR);
+	rtwb_write32_set(sc, R_AX_WDE_ERR_IMR, B_AX_WDE_IMR_SET);
+	rtwb_write32_clr(sc, R_AX_PLE_ERR_IMR, B_AX_PLE_IMR_CLR);
+	rtwb_write32_set(sc, R_AX_PLE_ERR_IMR, B_AX_PLE_IMR_SET);
+
+	/* rtw89_pktin_imr_enable */
+	rtwb_write32_set(sc, R_AX_PKTIN_ERR_IMR, B_AX_PKTIN_GETPKTID_ERR_INT_EN);
+
+	/* rtw89_dispatcher_imr_enable */
+	rtwb_write32_clr(sc, R_AX_HOST_DISPATCHER_ERR_IMR,
+	    B_AX_HOST_DISP_IMR_CLR);
+	rtwb_write32_set(sc, R_AX_HOST_DISPATCHER_ERR_IMR,
+	    B_AX_HOST_DISP_IMR_SET);
+	rtwb_write32_clr(sc, R_AX_CPU_DISPATCHER_ERR_IMR,
+	    B_AX_CPU_DISP_IMR_CLR);
+	rtwb_write32_set(sc, R_AX_CPU_DISPATCHER_ERR_IMR,
+	    B_AX_CPU_DISP_IMR_SET);
+	rtwb_write32_clr(sc, R_AX_OTHER_DISPATCHER_ERR_IMR,
+	    B_AX_OTHER_DISP_IMR_CLR);
+	rtwb_write32_set(sc, R_AX_OTHER_DISPATCHER_ERR_IMR, 0);
+
+	/* rtw89_cpuio_imr_enable */
+	rtwb_write32_clr(sc, R_AX_CPUIO_ERR_IMR, B_AX_CPUIO_IMR_CLR);
+	rtwb_write32_set(sc, R_AX_CPUIO_ERR_IMR, B_AX_CPUIO_IMR_SET);
+
+	/* rtw89_bbrpt_imr_enable */
+	rtwb_write32_set(sc, R_AX_BBRPT_COM_ERR_IMR_ISR,
+	    B_AX_BBRPT_COM_NULL_PLPKTID_ERR_INT_EN);
+	rtwb_write32_clr(sc, R_AX_BBRPT_CHINFO_ERR_IMR_ISR,
+	    B_AX_BBRPT_CHINFO_IMR_CLR);
+	rtwb_write32_set(sc, R_AX_BBRPT_CHINFO_ERR_IMR_ISR, 0);
+	rtwb_write32_set(sc, R_AX_BBRPT_DFS_ERR_IMR_ISR,
+	    B_AX_BBRPT_DFS_TO_ERR_INT_EN);
+	rtwb_write32_set(sc, R_AX_LA_ERRFLAG, B_AX_LA_IMR_DATA_LOSS_ERR);
+}
+
+/* enable_imr_ax(MAC_0, RTW89_CMAC_SEL) with rtw8852b_imr_info */
+static void
+rtwb_mac_cmac_imr_enable(struct rtwb_softc *sc)
+{
+	/* rtw89_scheduler_imr_enable */
+	rtwb_write32_clr(sc, R_AX_SCHEDULE_ERR_IMR,
+	    B_AX_SORT_NON_IDLE_ERR_INT_EN | B_AX_FSM_TIMEOUT_ERR_INT_EN);
+	rtwb_write32_set(sc, R_AX_SCHEDULE_ERR_IMR, B_AX_FSM_TIMEOUT_ERR_INT_EN);
+
+	/* rtw89_ptcl_imr_enable */
+	rtwb_write32_clr(sc, R_AX_PTCL_IMR0, B_AX_PTCL_IMR_CLR_ALL);
+	rtwb_write32_set(sc, R_AX_PTCL_IMR0, B_AX_PTCL_IMR_SET);
+
+	/* rtw89_cdma_imr_enable */
+	rtwb_write32_clr(sc, R_AX_DLE_CTRL, B_AX_DLE_IMR_CLR);
+	rtwb_write32_set(sc, R_AX_DLE_CTRL, B_AX_DLE_IMR_SET);
+
+	/* rtw89_phy_intf_imr_enable */
+	rtwb_write32_clr(sc, R_AX_PHYINFO_ERR_IMR, 0);
+	rtwb_write32_set(sc, R_AX_PHYINFO_ERR_IMR, 0);
+
+	/* rtw89_rmac_imr_enable */
+	rtwb_write32_clr(sc, R_AX_RMAC_ERR_ISR, B_AX_RMAC_IMR_CLR);
+	rtwb_write32_set(sc, R_AX_RMAC_ERR_ISR, B_AX_RMAC_IMR_SET);
+
+	/* rtw89_tmac_imr_enable */
+	rtwb_write32_clr(sc, R_AX_TMAC_ERR_IMR_ISR, B_AX_TMAC_IMR_CLR);
+	rtwb_write32_set(sc, R_AX_TMAC_ERR_IMR_ISR, B_AX_TMAC_IMR_SET);
+}
+
+/*
+ * trx_init_ax. The SCC layout has no CMAC1 RX quota, so DBCC stays off
+ * (rtw89_mac_is_qta_dbcc).
+ */
+static int
+rtwb_mac_trx_init(struct rtwb_softc *sc)
+{
+	int error;
+
+	if ((error = rtwb_mac_dmac_init(sc)) != 0)
+		return error;
+	if ((error = rtwb_mac_cmac_init(sc)) != 0)
+		return error;
+
+	if ((error = rtwb_mac_check_dmac_en(sc)) != 0) {
+		printf("%s: DMAC not ready for IMR\n", DEVNAME(sc));
+		return error;
+	}
+	rtwb_mac_dmac_imr_enable(sc);
+	if ((error = rtwb_mac_check_cmac_en(sc)) != 0) {
+		printf("%s: CMAC0 not ready for IMR\n", DEVNAME(sc));
+		return error;
+	}
+	rtwb_mac_cmac_imr_enable(sc);
+
+	/* err_imr_ctrl_ax(rtwdev, true); no CMAC1 on 885xB */
+	rtwb_write32(sc, R_AX_DMAC_ERR_IMR, DMAC_ERR_IMR_EN);
+	rtwb_write32(sc, R_AX_CMAC_ERR_IMR, CMAC0_ERR_IMR_EN);
+
+	/* set_host_rpr_ax, PCIe */
+	rtwb_write32_mask(sc, R_AX_WDRLS_CFG, B_AX_WDRLS_MODE_MASK,
+	    RTW89_RPR_MODE_POH);
+	rtwb_write32_set(sc, R_AX_RLSRPT0_CFG0, B_AX_RLSRPT0_FLTR_MAP_MASK);
+	rtwb_write32_mask(sc, R_AX_RLSRPT0_CFG1, B_AX_RLSRPT0_AGGNUM_MASK, 30);
+	rtwb_write32_mask(sc, R_AX_RLSRPT0_CFG1, B_AX_RLSRPT0_TO_MASK, 255);
+	return 0;
+}
+
+/*
+ * rtw89_mac_preinit + rtw89_mac_init: power on, download the firmware and
+ * bring the MAC up for normal operation. On failure the chip is powered
+ * off again.
+ *
+ * rtw89_mac_feat_init is a no-op (bacam_ver is RTW89_BACAM_V0), and the
+ * early H2C list rtw89_fw_send_all_early_h2c sends is only filled from
+ * debugfs.
+ */
+int
+rtwb_mac_init(struct rtwb_softc *sc)
+{
+	int error;
+
+	/* rtw89_mac_preinit; mac_func_en is NULL on AX. */
+	if ((error = rtwb_mac_pwr_on(sc)) != 0)
+		return error;
+
+	if ((error = rtwb_mac_partial_init(sc)) != 0)
+		goto fail;
+	if ((error = rtwb_mac_enable_bb_rf(sc)) != 0)
+		goto fail;
+	rtwb_mac_sys_init(sc);
+	if ((error = rtwb_mac_trx_init(sc)) != 0)
+		goto fail;
+	if ((error = rtwb_pci_mac_post_init(sc)) != 0)
+		goto fail;
+
+	/* rtw89 ignores the result of this one. */
+	rtwb_fw_h2c_set_ofld_cfg(sc);
+	return 0;
+
+fail:
+	rtwb_mac_pwr_off(sc);
+	return error;
 }

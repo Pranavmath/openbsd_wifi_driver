@@ -317,8 +317,14 @@ rtwb_efuse_parse(struct rtwb_softc *sc)
 
 	error = rtwb_efuse_read_phys(sc, ef->phycap_map, RTWB_PHYCAP_ADDR,
 	    RTWB_PHYCAP_SIZE, 0);
-	if (error)
+	if (error) {
 		printf("%s: failed to read phycap map\n", DEVNAME(sc));
+		goto out;
+	}
+	/* rtw8852bx_phycap_parsing_power_cal */
+	if (ef->phycap_map[RTWB_PWR_K_CHK_OFFSET - RTWB_PHYCAP_ADDR] ==
+	    RTWB_PWR_K_CHK_VALUE)
+		ef->power_k_valid = 1;
 out:
 	free(dav, M_DEVBUF, RTWB_EFUSE_DAV_PHY_SIZE);
 	free(phy, M_DEVBUF, RTWB_EFUSE_PHY_SIZE);
