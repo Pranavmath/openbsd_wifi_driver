@@ -30,7 +30,7 @@ def cmd_boot(args):
 
 def cmd_trace_linux(args):
     """Run stock Linux rtw89 against the card, recording all MMIO."""
-    img = linuxref.build_initramfs()
+    img = linuxref.build_initramfs(script="" if args.probe_only else linuxref.SCRIPT)
     card.to_vfio()
     with Qemu("linuxref", kernel="/boot/vmlinuz-lts", initrd=img,
               append="console=ttyS0 loglevel=7", mem=1024, smp=2,
@@ -40,6 +40,35 @@ def cmd_trace_linux(args):
         i, _ = con.expect(["RTWB-LINUX-DONE", "Kernel panic"], timeout=args.timeout)
         vm.wait(30)
     print(f"console: {vm.path('serial.log')}\nmmio trace: {vm.path('qemu.log')}")
+    return 0
+
+
+def cmd_tracecheck(args):
+    """Check our last MMIO trace against the Linux reference allowlist."""
+    from rtwbt import regnames, trace
+    ours = args.trace or os.path.join(config.RUN, "test", "qemu.log")
+    refs = [os.path.join(config.VM, "ref", "traces", f)
+            for f in ("linux-probe.log", "linux-connect.log")]
+    allowed = set()
+    for r in refs:
+        allowed |= trace.written_regs(r)
+    names = regnames.load()
+    bad = {}
+    nwrites = 0
+    for op, region, off, size, val in trace.parse(ours):
+        if op != "W":
+            continue
+        nwrites += 1
+        if (region, off & ~3) not in allowed:
+            bad.setdefault(off, []).append(val)
+    print(f"{nwrites} writes checked against {len(allowed)} Linux-written registers")
+    for off, vals in sorted(bad.items()):
+        print(f"  NOT IN LINUX: {off:#07x} {regnames.name(names, off)} "
+              f"x{len(vals)} first={vals[0]:#x}")
+    if bad:
+        print("FAIL: writes to registers Linux never writes")
+        return 1
+    print("OK: every register written is one Linux also writes")
     return 0
 
 
@@ -58,8 +87,12 @@ def main():
     b.add_argument("--shell", action="store_true", help="interactive ssh before shutdown")
     tl = sub.add_parser("trace-linux", help="record Linux rtw89 reference trace")
     tl.add_argument("--no-trace", action="store_true")
+    tl.add_argument("--probe-only", action="store_true",
+                    help="only load the driver (attach path), no interface bring-up")
     tl.add_argument("--timeout", type=int, default=240)
     sub.add_parser("host-restore", help="give the card back to Linux rtw89")
+    tc = sub.add_parser("tracecheck", help="check last test trace against Linux allowlist")
+    tc.add_argument("trace", nargs="?")
     args = p.parse_args()
 
     if args.cmd == "make-base":
@@ -72,6 +105,8 @@ def main():
         return cmd_boot(args)
     elif args.cmd == "trace-linux":
         return cmd_trace_linux(args)
+    elif args.cmd == "tracecheck":
+        return cmd_tracecheck(args)
     elif args.cmd == "host-restore":
         card.to_host()
         print(f"card bound to {card.driver()}")

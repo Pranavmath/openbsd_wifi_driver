@@ -19,24 +19,30 @@
 /*
  * Driver for the Realtek RTL8852BE PCIe 802.11ax adapter.
  *
- * Milestone 0 stub: matches the device and does nothing else. It exists to
- * validate the build and test pipeline without touching the hardware.
+ * The chip-specific logic is ported from the Linux rtw89 driver; function
+ * comments name the rtw89 function a piece of code corresponds to.
  */
 
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/device.h>
 
+#include <machine/bus.h>
+
+#include <net/if.h>
+#include <netinet/in.h>
+#include <netinet/if_ether.h>
+
 #include <dev/pci/pcireg.h>
 #include <dev/pci/pcivar.h>
 #include <dev/pci/pcidevs.h>
 
-struct rtwb_softc {
-	struct device		sc_dev;
-};
+#include <dev/pci/if_rtwbreg.h>
+#include <dev/pci/if_rtwbvar.h>
 
 int	rtwb_match(struct device *, void *, void *);
 void	rtwb_attach(struct device *, struct device *, void *);
+void	rtwb_attachhook(struct device *);
 
 const struct cfattach rtwb_ca = {
 	sizeof(struct rtwb_softc), rtwb_match, rtwb_attach
@@ -59,5 +65,56 @@ rtwb_match(struct device *parent, void *match, void *aux)
 void
 rtwb_attach(struct device *parent, struct device *self, void *aux)
 {
-	printf(": stub\n");
+	struct rtwb_softc *sc = (struct rtwb_softc *)self;
+	struct pci_attach_args *pa = aux;
+	pcireg_t memtype, reg;
+
+	sc->sc_pc = pa->pa_pc;
+	sc->sc_tag = pa->pa_tag;
+	sc->sc_dmat = pa->pa_dmat;	/* 32-bit DMA, as rtw89 in our setup */
+
+	/* Registers live in BAR 2 (rtw89_pci_setup_mapping). */
+	memtype = pci_mapreg_type(pa->pa_pc, pa->pa_tag, PCI_MAPREG_START + 0x08);
+	if (pci_mapreg_map(pa, PCI_MAPREG_START + 0x08, memtype, 0,
+	    &sc->sc_st, &sc->sc_sh, NULL, &sc->sc_sz, 0)) {
+		printf(": can't map registers\n");
+		return;
+	}
+
+	/* rtw89_pci_claim_device: enable bus mastering. */
+	reg = pci_conf_read(sc->sc_pc, sc->sc_tag, PCI_COMMAND_STATUS_REG);
+	reg |= PCI_COMMAND_MASTER_ENABLE;
+	pci_conf_write(sc->sc_pc, sc->sc_tag, PCI_COMMAND_STATUS_REG, reg);
+
+	printf("\n");
+
+	/* Chip bring-up needs firmware from the root filesystem. */
+	config_mountroot(self, rtwb_attachhook);
+}
+
+/* rtw89_chip_info_setup */
+void
+rtwb_attachhook(struct device *self)
+{
+	struct rtwb_softc *sc = (struct rtwb_softc *)self;
+	int error;
+
+	rtwb_read_chip_ver(sc);
+
+	error = rtwb_mac_pwr_on(sc);
+	if (error) {
+		printf("%s: failed to power on (%d)\n", DEVNAME(sc), error);
+		return;
+	}
+
+	error = rtwb_efuse_parse(sc);
+
+	rtwb_mac_pwr_off(sc);
+	if (error)
+		return;
+
+	sc->sc_flags |= RTWB_F_PROBE_DONE;
+	printf("%s: CV %u, ACV %u, RFE %u, address %s\n", DEVNAME(sc),
+	    sc->sc_cv, sc->sc_acv, sc->sc_efuse.rfe_type,
+	    ether_sprintf(sc->sc_efuse.addr));
 }

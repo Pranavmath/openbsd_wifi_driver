@@ -1,0 +1,8 @@
+#	$OpenBSD$
+
+# Realtek RTL8852BE 802.11ax
+device	rtwb: ifnet, wlan, firmload
+attach	rtwb at pci
+file	dev/pci/if_rtwb.c		rtwb
+file	dev/pci/rtwb_mac.c		rtwb
+file	dev/pci/rtwb_efuse.c		rtwb
