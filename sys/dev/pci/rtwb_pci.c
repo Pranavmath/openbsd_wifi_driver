@@ -1354,6 +1354,7 @@ rtwb_pci_poll_rxq(struct rtwb_softc *sc)
 	while (cnt--)
 		rtwb_pci_rxbd_deliver_one(sc, ring);
 	rtwb_write16(sc, ring->regs->idx, ring->wp);
+	rtwb_rx_input(sc);
 }
 
 /*

@@ -73,11 +73,16 @@ int	rtwb_ampdu_rx_start(struct ieee80211com *, struct ieee80211_node *,
 	    uint8_t);
 void	rtwb_ampdu_rx_stop(struct ieee80211com *, struct ieee80211_node *,
 	    uint8_t);
+int	rtwb_ampdu_tx_start(struct ieee80211com *, struct ieee80211_node *,
+	    uint8_t);
+void	rtwb_ampdu_tx_stop(struct ieee80211com *, struct ieee80211_node *,
+	    uint8_t);
 void	rtwb_ba_task(void *);
 void	rtwb_recv_mgmt(struct ieee80211com *, struct mbuf *,
 	    struct ieee80211_node *, struct ieee80211_rxinfo *, int);
 void	rtwb_track_timeout(void *);
 void	rtwb_track_task(void *);
+void	rtwb_print_link_stats(struct rtwb_softc *);
 int	rtwb_core_start(struct rtwb_softc *);
 void	rtwb_core_stop(struct rtwb_softc *);
 
@@ -253,14 +258,20 @@ rtwb_ifattach(struct rtwb_softc *sc)
 	ic->ic_opmode = IEEE80211_M_STA;
 	ic->ic_state = IEEE80211_S_INIT;
 	ic->ic_caps = IEEE80211_C_MONITOR | IEEE80211_C_SHPREAMBLE |
-	    IEEE80211_C_SHSLOT | IEEE80211_C_QOS |
+	    IEEE80211_C_SHSLOT | IEEE80211_C_QOS | IEEE80211_C_TX_AMPDU |
 	    IEEE80211_C_SCANALL |	/* firmware scans all channels */
 	    IEEE80211_C_SCANALLBAND;	/* in both bands at once */
 	IEEE80211_ADDR_COPY(ic->ic_myaddr, sc->sc_efuse.addr);
 
+	/*
+	 * SM power save disabled: mac80211 fills that in (SMPS off), and
+	 * the field's 0 would mean static SM power save, which limits
+	 * the AP to sending one spatial stream.
+	 */
 	ic->ic_htcaps = IEEE80211_HTCAP_LDPC | IEEE80211_HTCAP_SGI20 |
 	    IEEE80211_HTCAP_TXSTBC | (1 << IEEE80211_HTCAP_RXSTBC_SHIFT) |
-	    IEEE80211_HTCAP_AMSDU7935;
+	    IEEE80211_HTCAP_AMSDU7935 |
+	    (IEEE80211_HTCAP_SMPS_DIS << IEEE80211_HTCAP_SMPS_SHIFT);
 	ic->ic_htxcaps = 0;
 	ic->ic_txbfcaps = 0;
 	ic->ic_aselcaps = 0;
@@ -313,6 +324,8 @@ rtwb_ifattach(struct rtwb_softc *sc)
 	ic->ic_updateslot = rtwb_updateslot;
 	ic->ic_ampdu_rx_start = rtwb_ampdu_rx_start;
 	ic->ic_ampdu_rx_stop = rtwb_ampdu_rx_stop;
+	ic->ic_ampdu_tx_start = rtwb_ampdu_tx_start;
+	ic->ic_ampdu_tx_stop = rtwb_ampdu_tx_stop;
 	ieee80211_media_init(ifp, rtwb_media_change, ieee80211_media_status);
 	sc->sc_flags |= RTWB_F_ATTACHED;
 }
@@ -479,6 +492,7 @@ rtwb_stop(struct ifnet *ifp)
 	task_del(sc->sc_taskq, &sc->sc_conf_tx_task);
 	task_del(sc->sc_taskq, &sc->sc_ba_task);
 	sc->sc_ba_start_tidmask = sc->sc_ba_stop_tidmask = 0;
+	sc->sc_txba_start_tidmask = sc->sc_txba_stop_tidmask = 0;
 	/* ieee80211_do_stop cancels a scan (rtw89_ops_cancel_hw_scan). */
 	rtwb_scan_cancel_hw_scan(sc);
 	if (ic->ic_opmode == IEEE80211_M_STA &&
@@ -513,6 +527,7 @@ rtwb_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg)
 		task_del(sc->sc_taskq, &sc->sc_conf_tx_task);
 		task_del(sc->sc_taskq, &sc->sc_ba_task);
 		sc->sc_ba_start_tidmask = sc->sc_ba_stop_tidmask = 0;
+		sc->sc_txba_start_tidmask = sc->sc_txba_stop_tidmask = 0;
 	}
 	sc->sc_ns_nstate = nstate;
 	sc->sc_ns_arg = arg;
@@ -763,10 +778,11 @@ rtwb_bss_assoc(struct rtwb_softc *sc)
  * Undo a connection from net80211 state ostate (AUTH: authenticating;
  * ASSOC: authenticated, associating; RUN), as mac80211 does when it
  * disconnects: flush the station's frames (rtw89_ops_flush with drop),
- * end its RX Block Ack sessions (IEEE80211_AMPDU_RX_STOP), take it down
- * from associated (rtw89_core_sta_link_disassoc; rtwb never enables
- * the beacon filter), authenticated (rtw89_core_sta_link_disconnect)
- * and existing (rtw89_core_sta_link_remove), then clear the BSSID.
+ * end its Block Ack sessions (IEEE80211_AMPDU_RX_STOP, _TX_STOP_FLUSH),
+ * take it down from associated (rtw89_core_sta_link_disassoc; rtwb
+ * never enables the beacon filter), authenticated
+ * (rtw89_core_sta_link_disconnect) and existing
+ * (rtw89_core_sta_link_remove), then clear the BSSID.
  *
  * Unlike rtw89, which then has mac80211 power the chip off (idle power
  * save), rtwb keeps the chip running with the port as rtw89 leaves it.
@@ -782,6 +798,10 @@ rtwb_bss_leave(struct rtwb_softc *sc, enum ieee80211_state ostate)
 		rtwb_fw_pkt_drop_sta(sc);
 		for (tid = 0; tid < IEEE80211_NUM_TID; tid++)
 			rtwb_fw_h2c_ba_cam(sc, 0, tid, 0, 0);
+		if (sta->ampdu_map != 0) {
+			sta->ampdu_map = 0;
+			rtwb_phy_ra_recalc_agg_limit(sc);
+		}
 		sta->assoc = 0;
 	}
 	if (ostate >= IEEE80211_S_ASSOC) {
@@ -915,11 +935,53 @@ rtwb_ampdu_rx_stop(struct ieee80211com *ic, struct ieee80211_node *ni,
 	task_add(sc->sc_taskq, &sc->sc_ba_task);
 }
 
+/*
+ * TX Block Ack sessions (rtw89_ops_ampdu_action, IEEE80211_AMPDU_TX_
+ * OPERATIONAL and _STOP_*): the hardware aggregates a TID's QoS data
+ * frames once its bit is set in ampdu_map (rtwb_tx.c), up to the window
+ * size; rate adaptation gets the smallest window as its limit. net80211
+ * keeps the window it requested (64) rather than the responder's buffer
+ * size, so that is the window used. The agreement is confirmed once the
+ * limit register is written, from the task.
+ */
+int
+rtwb_ampdu_tx_start(struct ieee80211com *ic, struct ieee80211_node *ni,
+    uint8_t tid)
+{
+	struct rtwb_softc *sc = ic->ic_if.if_softc;
+
+	if (ic->ic_state != IEEE80211_S_RUN || ni != ic->ic_bss)
+		return ENXIO;
+
+	sc->sc_txba_stop_tidmask &= ~(1 << tid);
+	sc->sc_txba_start_tidmask |= 1 << tid;
+	task_add(sc->sc_taskq, &sc->sc_ba_task);
+	return EBUSY;
+}
+
+void
+rtwb_ampdu_tx_stop(struct ieee80211com *ic, struct ieee80211_node *ni,
+    uint8_t tid)
+{
+	struct rtwb_softc *sc = ic->ic_if.if_softc;
+
+	if (ic->ic_state != IEEE80211_S_RUN || ni != ic->ic_bss)
+		return;
+
+	/* Frames queued from now on are not aggregated. */
+	sc->sc_sta.ampdu_map &= ~(1 << tid);
+	sc->sc_txba_start_tidmask &= ~(1 << tid);
+	sc->sc_txba_stop_tidmask |= 1 << tid;
+	task_add(sc->sc_taskq, &sc->sc_ba_task);
+}
+
 void
 rtwb_ba_task(void *arg)
 {
 	struct rtwb_softc *sc = arg;
 	struct ieee80211com *ic = &sc->sc_ic;
+	struct ieee80211_node *ni;
+	struct rtwb_sta *sta = &sc->sc_sta;
 	int s, tid;
 
 	rw_enter_write(&sc->sc_ioctl_rwl);
@@ -927,16 +989,27 @@ rtwb_ba_task(void *arg)
 	if (!(ic->ic_if.if_flags & IFF_RUNNING) ||
 	    ic->ic_state != IEEE80211_S_RUN)
 		goto out;
+	ni = ic->ic_bss;
 
 	for (tid = 0; tid < IEEE80211_NUM_TID; tid++) {
 		if (sc->sc_ba_start_tidmask & (1 << tid)) {
 			sc->sc_ba_start_tidmask &= ~(1 << tid);
 			rtwb_fw_h2c_ba_cam(sc, 1, tid, sc->sc_ba_ssn[tid],
 			    sc->sc_ba_winsize[tid]);
-			ieee80211_addba_req_accept(ic, ic->ic_bss, tid);
+			ieee80211_addba_req_accept(ic, ni, tid);
 		} else if (sc->sc_ba_stop_tidmask & (1 << tid)) {
 			sc->sc_ba_stop_tidmask &= ~(1 << tid);
 			rtwb_fw_h2c_ba_cam(sc, 0, tid, 0, 0);
+		}
+		if (sc->sc_txba_start_tidmask & (1 << tid)) {
+			sc->sc_txba_start_tidmask &= ~(1 << tid);
+			sta->ampdu_agg_num[tid] = ni->ni_tx_ba[tid].ba_winsize;
+			sta->ampdu_map |= 1 << tid;
+			rtwb_phy_ra_recalc_agg_limit(sc);
+			ieee80211_addba_resp_accept(ic, ni, tid);
+		} else if (sc->sc_txba_stop_tidmask & (1 << tid)) {
+			sc->sc_txba_stop_tidmask &= ~(1 << tid);
+			rtwb_phy_ra_recalc_agg_limit(sc);
 		}
 	}
 out:
@@ -1073,6 +1146,34 @@ rtwb_core_stop(struct rtwb_softc *sc)
 	    sc->sc_stats.c2h_btc, sc->sc_stats.c2h_other, sc->sc_stats.c2h_drop,
 	    sc->sc_stats.rx_ppdu_sts, sc->sc_stats.rx_wifi,
 	    sc->sc_stats.rx_other, sc->sc_stats.rx_err, sc->sc_stats.rpp));
+	rtwb_print_link_stats(sc);
+}
+
+/* The link statistics, for debugging (rtw89 has them in debugfs). */
+void
+rtwb_print_link_stats(struct rtwb_softc *sc)
+{
+#ifdef RTWB_DEBUG
+	struct rtwb_stats *ss = &sc->sc_stats;
+	struct rtwb_ra_report *ra = &sc->sc_sta.ra_report;
+	int i, nss;
+
+	printf("%s: rx data: %u legacy, %u HT, %u short GI; VHT", DEVNAME(sc),
+	    ss->rx_legacy, ss->rx_ht, ss->rx_sgi);
+	for (nss = 0; nss < 2; nss++) {
+		printf(" %dSS:", nss + 1);
+		for (i = 0; i < 10; i++)
+			printf(" %u", ss->rx_vht[nss][i]);
+	}
+	printf("\n%s: rx MPDUs/PPDU 1,2,4,..,64+:", DEVNAME(sc));
+	for (i = 0; i < nitems(ss->rx_ampdu_hist); i++)
+		printf(" %u", ss->rx_ampdu_hist[i]);
+	printf("\n%s: tx: %u acked, %u retry limit, %u lifetime, %u dropped; "
+	    "last RA report: %s mode %u mcs %u nss %u gi %u\n", DEVNAME(sc),
+	    ss->tx_acked, ss->tx_retry_lmt, ss->tx_life_time,
+	    ss->tx_mac_id_drop, ra->valid ? "valid" : "none", ra->mode,
+	    ra->mcs, ra->nss, ra->gi_ltf);
+#endif
 }
 
 void

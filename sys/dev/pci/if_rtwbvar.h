@@ -481,6 +481,9 @@ struct rtwb_sta {
 	struct rtwb_ra_info ra;
 	struct rtwb_ra_report ra_report;
 	struct rtwb_ba_cam_entry ba_cam[RTWB_BACAM_NUM];
+	/* TX Block Ack agreements: rtwsta->ampdu_map, ampdu_params */
+	uint16_t	ampdu_map;
+	uint16_t	ampdu_agg_num[IEEE80211_NUM_TID];
 	/* rtwvif_link->general_pkt_list: PS-Poll, null, QoS null */
 	uint8_t		general_pkt[3];
 	int		general_pkt_num;
@@ -1137,6 +1140,18 @@ struct rtwb_stats {
 	uint32_t	c2h_btc;
 	uint32_t	c2h_other;	/* events not acted on */
 	uint32_t	c2h_drop;	/* received while not running */
+	/*
+	 * Link statistics (rtw89 keeps similar ones for debugfs): data
+	 * frames addressed to us by rate (VHT/HE MCS of 1 or 2 streams,
+	 * HT, legacy), short GI, and MPDUs per received PPDU (log2 bins:
+	 * 1, 2-3, 4-7, ..., 64 and more).
+	 */
+	uint32_t	rx_vht[2][12];
+	uint32_t	rx_ht;
+	uint32_t	rx_legacy;
+	uint32_t	rx_sgi;
+	uint32_t	rx_ampdu_hist[8];
+	uint16_t	rx_ppdu_frames;	/* data frames of the current PPDU */
 };
 
 /*
@@ -1220,9 +1235,11 @@ struct rtwb_softc {
 	enum ieee80211_state	sc_ns_nstate;	/* for sc_newstate_task */
 	int			sc_ns_arg;
 	struct task		sc_conf_tx_task; /* EDCA and slot time changes */
-	struct task		sc_ba_task;	/* RX Block Ack sessions */
-	uint16_t		sc_ba_start_tidmask;
+	struct task		sc_ba_task;	/* Block Ack session changes */
+	uint16_t		sc_ba_start_tidmask;	/* RX */
 	uint16_t		sc_ba_stop_tidmask;
+	uint16_t		sc_txba_start_tidmask;
+	uint16_t		sc_txba_stop_tidmask;
 	uint16_t		sc_ba_ssn[IEEE80211_NUM_TID];
 	uint16_t		sc_ba_winsize[IEEE80211_NUM_TID];
 	char			sc_regd_hint[3];	/* country for regd_task */
@@ -1549,6 +1566,7 @@ void	rtwb_query_rxdesc(struct rtwb_rx_desc_info *, const uint8_t *,
 void	rtwb_rx(struct rtwb_softc *, struct rtwb_rx_desc_info *,
 	    struct mbuf *);
 void	rtwb_rx_attach(struct rtwb_softc *);
+void	rtwb_rx_input(struct rtwb_softc *);
 void	rtwb_rx_reset(struct rtwb_softc *);
 
 /* rtwb_fw.c */
@@ -1608,6 +1626,7 @@ int	rtwb_phy_init_rf_reg(struct rtwb_softc *);
 int	rtwb_phy_init_rf_nctl(struct rtwb_softc *);
 int	rtwb_sta_has_beamformer_cap(const struct rtwb_sta *);
 void	rtwb_phy_ra_assoc(struct rtwb_softc *);
+void	rtwb_phy_ra_recalc_agg_limit(struct rtwb_softc *);
 void	rtwb_phy_c2h_ra_rpt(struct rtwb_softc *, const uint8_t *, uint32_t);
 
 /* rtwb_dm.c */

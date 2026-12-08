@@ -1031,6 +1031,31 @@ rtwb_phy_ra_sta_update(struct rtwb_softc *sc, int csi)
 	ra->csi_mode = csi_mode;
 }
 
+/*
+ * rtw89_phy_ra_recalc_agg_limit: rate adaptation may aggregate up to the
+ * smallest TX Block Ack window in use, or 64 frames without any (one
+ * station, no DBCC).
+ */
+void
+rtwb_phy_ra_recalc_agg_limit(struct rtwb_softc *sc)
+{
+	struct rtwb_sta *sta = &sc->sc_sta;
+	uint16_t agg_num = UINT16_MAX;
+	int tid;
+
+	for (tid = 0; tid < IEEE80211_NUM_TID; tid++)
+		if (sta->ampdu_map & (1 << tid))
+			agg_num = MIN(agg_num, sta->ampdu_agg_num[tid]);
+
+	if (agg_num == UINT16_MAX)
+		agg_num = 0x3f;
+	else
+		agg_num = MIN(MAX(agg_num, 1), 256) - 1;
+
+	rtwb_write32_mask(sc, R_AX_AMPDU_AGG_LIMIT,
+	    B_AX_RA_TRY_RATE_AGG_LMT_MASK, agg_num);
+}
+
 /* rtw89_phy_ra_assoc */
 void
 rtwb_phy_ra_assoc(struct rtwb_softc *sc)

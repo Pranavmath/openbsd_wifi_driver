@@ -127,6 +127,9 @@ struct rtwb_rx_info {
 	int			rx_queue_len;
 	struct rtwb_rx_pending	rx_queue[RTWB_RX_PPDU_QLEN];
 
+	/* Frames for net80211, handed to the stack once per ring poll. */
+	struct mbuf_list	ml;
+
 	caddr_t			drvbpf;
 	struct rtwb_rx_radiotap_header rxtap;
 };
@@ -496,9 +499,11 @@ rtwb_rx_process_phy_ppdu_sta(struct rtwb_softc *sc,
 static void
 rtwb_rx_process_phy_sts(struct rtwb_softc *sc, struct rtwb_rx_phy_ppdu *phy)
 {
-	if (rtwb_rx_parse_phy_sts(sc, phy) != 0)
-		DPRINTF(("%s: parse phy sts failed\n", DEVNAME(sc)));
-	else
+	/*
+	 * Failure is routine (reports marked invalid in normal mode);
+	 * rtw89 logs it only under a debug mask, so stay quiet.
+	 */
+	if (rtwb_rx_parse_phy_sts(sc, phy) == 0)
 		phy->valid = 1;
 	rtwb_rx_process_phy_ppdu_sta(sc, phy);
 }
@@ -796,8 +801,22 @@ rtwb_rx_to_mac80211(struct rtwb_softc *sc, struct rtwb_rx_status *st,
 
 	wh = mtod(m, struct ieee80211_frame *);
 	ni = ieee80211_find_rxnode(ic, wh);
-	ieee80211_input(ifp, m, ni, &rxi);
+	ieee80211_inputm(ifp, m, ni, &rxi, &sc->sc_rxinfo->ml);
 	ieee80211_release_node(ic, ni);
+}
+
+/*
+ * After a poll of the RX ring: pass the frames net80211 has taken in to
+ * the network stack, in one go (as mac80211 does at the end of a NAPI
+ * poll).
+ */
+void
+rtwb_rx_input(struct rtwb_softc *sc)
+{
+	struct rtwb_rx_info *ri = sc->sc_rxinfo;
+
+	if (!ml_empty(&ri->ml))
+		if_input(&sc->sc_ic.ic_if, &ri->ml);
 }
 
 /* rtw89_core_flush_ppdu_rx_queue */
@@ -836,6 +855,48 @@ rtwb_rx_len_ok(struct mbuf *m)
 	return 1;
 }
 
+/* Link statistics: the MPDU count of the PPDU that just ended. */
+static void
+rtwb_rx_stats_ppdu_end(struct rtwb_softc *sc)
+{
+	struct rtwb_stats *ss = &sc->sc_stats;
+	int bin;
+
+	if (ss->rx_ppdu_frames == 0)
+		return;
+	bin = MIN(flsl(ss->rx_ppdu_frames) - 1, nitems(ss->rx_ampdu_hist) - 1);
+	ss->rx_ampdu_hist[bin]++;
+	ss->rx_ppdu_frames = 0;
+}
+
+/* Link statistics: a data frame addressed to us. */
+static void
+rtwb_rx_stats(struct rtwb_softc *sc, const struct rtwb_rx_desc_info *desc)
+{
+	struct rtwb_stats *ss = &sc->sc_stats;
+	uint8_t mode, nss, mcs;
+
+	if (!desc->addr1_match ||
+	    desc->frame_type != RTW89_RX_TYPE_DATA)
+		return;
+	ss->rx_ppdu_frames++;
+	mode = FIELD_GET(DATA_RATE_MODE_CTRL_MASK, desc->data_rate);
+	if (mode == DATA_RATE_MODE_NON_HT) {
+		ss->rx_legacy++;
+		return;
+	}
+	if (desc->gi_ltf != RTW89_GILTF_LGI_4XHE32)
+		ss->rx_sgi++;
+	if (mode == DATA_RATE_MODE_HT) {
+		ss->rx_ht++;
+		return;
+	}
+	nss = FIELD_GET(DATA_RATE_VHT_HE_NSS_MASK, desc->data_rate);
+	mcs = FIELD_GET(DATA_RATE_VHT_HE_IDX_MASK, desc->data_rate);
+	if (nss < 2 && mcs < 12)
+		ss->rx_vht[nss][mcs]++;
+}
+
 /*
  * rtw89_core_rx: a received packet, by type. Consumes the mbuf, which
  * holds the packet in one contiguous buffer.
@@ -856,6 +917,7 @@ rtwb_rx(struct rtwb_softc *sc, struct rtwb_rx_desc_info *desc,
 	if (ri->curr_rx_ppdu_cnt != desc->ppdu_cnt) {
 		rtwb_rx_flush_ppdu_rx_queue(sc);
 		ri->curr_rx_ppdu_cnt = desc->ppdu_cnt;
+		rtwb_rx_stats_ppdu_end(sc);
 	}
 
 	/*
@@ -869,6 +931,7 @@ rtwb_rx(struct rtwb_softc *sc, struct rtwb_rx_desc_info *desc,
 	}
 
 	rtwb_rx_update_rx_status(sc, desc, &st);
+	rtwb_rx_stats(sc, desc);
 
 	if (desc->long_rxdesc &&
 	    (BIT(desc->frame_type) & PPDU_FILTER_BITMAP)) {
@@ -897,6 +960,7 @@ rtwb_rx_reset(struct rtwb_softc *sc)
 	for (i = 0; i < ri->rx_queue_len; i++)
 		m_freem(ri->rx_queue[i].m);
 	ri->rx_queue_len = 0;
+	ml_purge(&ri->ml);
 	ri->curr_rx_ppdu_cnt = RTWB_PPDU_CNT_NONE;
 	splx(s);
 }
@@ -909,6 +973,7 @@ rtwb_rx_attach(struct rtwb_softc *sc)
 
 	sc->sc_rxinfo = malloc(sizeof(*sc->sc_rxinfo), M_DEVBUF,
 	    M_WAITOK | M_ZERO);
+	ml_init(&sc->sc_rxinfo->ml);
 	rtwb_rx_reset(sc);
 
 	ic->ic_max_rssi = MAX_RSSI;

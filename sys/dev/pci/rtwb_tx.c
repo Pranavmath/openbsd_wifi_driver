@@ -21,7 +21,8 @@
  * rtw89_core_tx_write and rtw89_core_fill_txdesc), and the interface's
  * output queue. Rates of data frames are chosen by the firmware's rate
  * adaptation; management frames go out at the lowest basic rate, as in
- * rtw89. There is no hardware encryption and no TX aggregation yet.
+ * rtw89. The hardware aggregates QoS data frames of TIDs with a TX Block
+ * Ack agreement (A-MPDU). There is no hardware encryption yet.
  */
 
 #include <sys/param.h>
@@ -225,9 +226,11 @@ rtwb_core_tx_update_mgmt_info(struct rtwb_softc *sc,
  * rtw89_core_tx_update_data_info, rtw89_core_tx_update_he_qos_htc,
  * rtw89_core_tx_update_ampdu_info and rtw89_core_tx_update_llc_hdr.
  * Without HE, rtw89 adds no HT control field and a_ctrl_bsr stays 0
- * (so does vif->last_a_ctrl, and bk is not set for it); without TX
- * Block Ack sessions no frame is aggregated. EAPOL frames (rtw89's
- * PACKET_EAPOL, from IEEE80211_TX_CTRL_PORT_CTRL_PROTO) set bk.
+ * (so does vif->last_a_ctrl, and bk is not set for it). QoS data frames
+ * of a TID with a TX Block Ack agreement are aggregated (mac80211's
+ * IEEE80211_TX_CTL_AMPDU; net80211 adds the QoS field only to those, and
+ * never to EAPOL frames). EAPOL frames (rtw89's PACKET_EAPOL, from
+ * IEEE80211_TX_CTRL_PORT_CTRL_PROTO) set bk.
  */
 static void
 rtwb_core_tx_update_data_info(struct rtwb_softc *sc,
@@ -252,6 +255,12 @@ rtwb_core_tx_update_data_info(struct rtwb_softc *sc,
 
 	/* enable wd_info for AMPDU */
 	desc->en_wd_info = 1;
+	if (ieee80211_has_qos(wh) && (sc->sc_sta.ampdu_map & (1 << tid))) {
+		desc->agg_en = 1;
+		desc->ampdu_density =
+		    (ni->ni_ampdu_param & IEEE80211_AMPDU_PARAM_SS) >> 2;
+		desc->ampdu_num = sc->sc_sta.ampdu_agg_num[tid] - 1;
+	}
 	desc->data_retry_lowest_rate = rtwb_core_get_lowest_rate(sc,
 	    rtwb_rate_bitmap(ic, ni, 0));
 
@@ -368,6 +377,32 @@ rtwb_tx(struct rtwb_softc *sc, struct mbuf *m, struct ieee80211_node *ni)
 }
 
 /*
+ * Deviation from net80211, approved for this driver: net80211 never
+ * starts TX Block Ack sessions on networks without RSN
+ * (ieee80211_can_use_ampdu, a defence against "aggr-inject" frame
+ * injection through buggy receivers). rtw89/mac80211 aggregate on open
+ * networks too, and without it every frame we send costs a channel
+ * access of its own, which caps throughput both ways. So on an open
+ * network, rtwb asks net80211 for the session it would otherwise
+ * request itself, for the best-effort TID (what ieee80211_classify
+ * gives unmarked traffic). Everything else is net80211's: the ADDBA
+ * exchange, retries, and QoS encapsulation once agreed.
+ */
+static void
+rtwb_tx_open_addba(struct ieee80211com *ic)
+{
+	struct ieee80211_node *ni = ic->ic_bss;
+
+	if (ic->ic_opmode != IEEE80211_M_STA ||
+	    (ic->ic_flags & IEEE80211_F_RSNON) ||
+	    !(ic->ic_flags & IEEE80211_F_QOS) ||
+	    !(ni->ni_flags & IEEE80211_NODE_QOS) ||
+	    !(ni->ni_flags & IEEE80211_NODE_HT))
+		return;
+	ieee80211_node_trigger_addba_req(ni, 0);
+}
+
+/*
  * Send what net80211 has queued, as mac80211 hands frames to
  * rtw89_ops_tx: management frames in any state, data frames once
  * associated.
@@ -414,6 +449,7 @@ rtwb_start(struct ifnet *ifp)
 		if (ifp->if_bpf != NULL)
 			bpf_mtap(ifp->if_bpf, m, BPF_DIRECTION_OUT);
 #endif
+		rtwb_tx_open_addba(ic);
 		if ((m = ieee80211_encap(ifp, m, &ni)) == NULL) {
 			ifp->if_oerrors++;
 			continue;
