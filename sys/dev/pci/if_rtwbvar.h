@@ -481,6 +481,7 @@ struct rtwb_sta {
 	uint32_t	avg_rssi;	/* ewma_rssi internal value, see rtwb_rx.c */
 	uint32_t	avg_snr;	/* ewma_snr internal value (statistics) */
 	uint32_t	avg_signal;	/* mac80211's average -dBm (statistics) */
+	unsigned long	prev_rssi;	/* avg_rssi at the last coex update */
 	uint16_t	rx_hw_rate;	/* data_rate of the last frame received */
 	struct rtwb_ra_info ra;
 	struct rtwb_ra_report ra_report;
@@ -564,6 +565,11 @@ struct rtwb_phy_stat {			/* struct rtw89_phy_stat */
 	uint8_t		last_thermal_max;
 };
 
+struct rtwb_phy_ch_info {		/* struct rtw89_phy_ch_info */
+	uint8_t		rssi_min;	/* raw RSSI (dBm + 110) << 1 */
+	uint8_t		rssi_min_macid;
+};
+
 struct rtwb_env_monitor_info {		/* struct rtw89_env_monitor_info */
 	int		ccx_manual_ctrl;
 	int		ccx_ongoing;
@@ -574,6 +580,11 @@ struct rtwb_env_monitor_info {		/* struct rtw89_env_monitor_info */
 	uint16_t	ifs_clm_mntr_time;
 	uint16_t	ifs_clm_th_l[RTW89_IFS_CLM_NUM];
 	uint16_t	ifs_clm_th_h[RTW89_IFS_CLM_NUM];
+	/* IFS-CLM results */
+	uint16_t	ifs_clm_cckfa;
+	uint16_t	ifs_clm_ofdmfa;
+	uint16_t	ifs_clm_cck_fa_permil;
+	uint16_t	ifs_clm_ofdm_fa_permil;
 };
 
 struct rtwb_agc_gaincode_set {		/* struct rtw89_agc_gaincode_set */
@@ -596,6 +607,9 @@ struct rtwb_dig_info {			/* struct rtw89_dig_info */
 	uint8_t		dyn_pd_max_cnt;
 	uint8_t		pd_low_th_ofst;
 	uint8_t		igi_rssi;
+	uint8_t		igi_fa_rssi;
+	uint8_t		fa_rssi_ofst;
+	int		noisy_lv;	/* RTW89_DIG_NOISY_LEVEL* */
 	uint8_t		igi_rssi_th[IGI_RSSI_TH_NUM];
 	uint16_t	fa_th[FA_TH_NUM];
 	uint32_t	bak_dig;
@@ -1330,6 +1344,7 @@ struct rtwb_softc {
 
 	/* Dynamic mechanisms (rtwb_dm.c) */
 	struct rtwb_phy_stat	sc_phystat;
+	struct rtwb_phy_ch_info	sc_ch_info;
 	struct rtwb_env_monitor_info sc_env_monitor;
 	struct rtwb_dig_info	sc_dig;
 	struct rtwb_edcca_bak	sc_edcca_bak;
@@ -1673,6 +1688,9 @@ void	rtwb_dm_bb_ctrl_rx_path(struct rtwb_softc *, uint8_t);
 void	rtwb_dm_set_txpwr_ref(struct rtwb_softc *, int16_t);
 void	rtwb_dm_dig_suspend(struct rtwb_softc *);
 void	rtwb_dm_dig_resume(struct rtwb_softc *, int);
+void	rtwb_dm_stat_track(struct rtwb_softc *);
+void	rtwb_dm_env_monitor_track(struct rtwb_softc *);
+void	rtwb_dm_dig(struct rtwb_softc *);
 void	rtwb_dm_config_edcca(struct rtwb_softc *, int);
 
 /* rtwb_coex.c */

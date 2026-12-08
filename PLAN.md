@@ -411,8 +411,15 @@ then a light `./t bench` (~5 min, one round of each driver). Also `--scan 2`/`sc
    The idle ping phase never changes the traffic level, so connectcmp
    cannot show it; Linux's extra DRV_INFO/CX_POLICY there all come from
    LPS enter/leave (radio-state notify). Checked under bench traffic with
-   a temporary print. Remaining, in
-   rtw89 order: 2 phy_stat_track/env_monitor/DIG, 3 RFK track (8852B DPK
+   a temporary print. Step 2 done: phy_stat_track (thermal, RSSI min
+   and the 3 dB coex trigger), env monitor (IFS-CLM false alarms, 1.9 s
+   windows) and DIG (PD threshold, CCK PD, SDAGC follow; no IGI on the
+   8852B). The IFS-CLM trigger writes match Linux's exactly. Linux
+   re-inits the env monitor on every LPS exit (rtw89_phy_dm_reinit),
+   which zeroes ccx_period, so its idle DIG sees a 0 false-alarm ratio;
+   ours sees the real one. The PD threshold is capped by the AP's RSSI
+   either way. Remaining, in
+   rtw89 order: 3 RFK track (8852B DPK
    thermal), 4 CFO track (XTAL SI writes are invisible to the MMIO
    allowlist: decode and compare against Linux exactly), 5 EDCCA, beacon
    track. Port each verbatim and check it against the Linux connect

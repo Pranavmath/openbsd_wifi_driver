@@ -116,6 +116,55 @@ rtwb_dm_stat_init(struct rtwb_softc *sc)
 	rtwb_dm_stat_thermal_update(sc);
 }
 
+/*
+ * rtw89_phy_stat_rssi_update: the weakest station's RSSI for DIG, and a
+ * coex update when the AP's RSSI has moved by more than 3 dB.
+ */
+static void
+rtwb_dm_stat_rssi_update(struct rtwb_softc *sc)
+{
+	struct rtwb_phy_ch_info *ch_info = &sc->sc_ch_info;
+	struct rtwb_sta *sta = &sc->sc_sta;
+	unsigned long rssi_curr;
+	int rssi_changed = 0;
+
+	ch_info->rssi_min = UINT8_MAX;
+
+	/* ieee80211_iterate_stations_atomic: the AP, from sta_add on */
+	if (sta->added) {
+		rssi_curr = sta->avg_rssi >> 10;	/* ewma_rssi_read */
+		if (rssi_curr < ch_info->rssi_min) {
+			ch_info->rssi_min = rssi_curr;
+			ch_info->rssi_min_macid = sta->mac_id;
+		}
+
+		if (sta->prev_rssi == 0) {
+			sta->prev_rssi = rssi_curr;
+		} else if (abs((int)sta->prev_rssi - (int)rssi_curr) >
+		    (3 << RSSI_FACTOR)) {
+			sta->prev_rssi = rssi_curr;
+			rssi_changed = 1;
+		}
+	}
+
+	if (rssi_changed)
+		rtwb_coex_ntfy_wl_sta(sc);
+}
+
+/*
+ * rtw89_phy_stat_track. Thermal protection needs a platform quirk the
+ * 8852BE does not have (hal.thermal_prot_th and thermal_prot_vmax stay
+ * 0), the BB statistics are enabled through debugfs only, and
+ * path_diff_update is NULL for this chip. The RX packet statistics are
+ * not kept (see rtwb_dm_stat_init).
+ */
+void
+rtwb_dm_stat_track(struct rtwb_softc *sc)
+{
+	rtwb_dm_stat_thermal_update(sc);
+	rtwb_dm_stat_rssi_update(sc);
+}
+
 /* rtw8852bx_bb_macid_ctrl_init (PHY_0) */
 static void
 rtwb_dm_bb_macid_ctrl_init(struct rtwb_softc *sc)
@@ -270,6 +319,166 @@ rtwb_dm_env_monitor_init(struct rtwb_softc *sc)
 	rtwb_dm_ifs_clm_setting_init(sc);
 }
 
+/* rtw89_phy_ccx_get_report */
+static uint16_t
+rtwb_dm_ccx_get_report(struct rtwb_softc *sc, uint16_t report,
+    uint16_t score)
+{
+	struct rtwb_env_monitor_info *env = &sc->sc_env_monitor;
+	uint32_t numer;
+	uint16_t ret = 0;
+
+	numer = report * score + (env->ccx_period >> 1);
+	if (env->ccx_period)
+		ret = numer / env->ccx_period;
+
+	return ret >= score ? score - 1 : ret;
+}
+
+/* rtw89_phy_ccx_ms_to_period_unit */
+static void
+rtwb_dm_ccx_ms_to_period_unit(uint16_t time_ms, uint32_t *period,
+    uint32_t *unit_idx)
+{
+	uint32_t idx;
+	uint8_t quotient;
+
+	if (time_ms >= CCX_MAX_PERIOD)
+		time_ms = CCX_MAX_PERIOD;
+
+	quotient = CCX_MAX_PERIOD_UNIT * time_ms / CCX_MAX_PERIOD;
+
+	if (quotient < 4)
+		idx = RTW89_CCX_4_US;
+	else if (quotient < 8)
+		idx = RTW89_CCX_8_US;
+	else if (quotient < 16)
+		idx = RTW89_CCX_16_US;
+	else
+		idx = RTW89_CCX_32_US;
+
+	*unit_idx = idx;
+	*period = (time_ms * MS_TO_4US_RATIO) >> idx;
+}
+
+/* rtw89_phy_ccx_racing_release */
+static void
+rtwb_dm_ccx_racing_release(struct rtwb_softc *sc)
+{
+	struct rtwb_env_monitor_info *env = &sc->sc_env_monitor;
+
+	env->ccx_ongoing = 0;
+	env->ccx_rac_lv = RTW89_RAC_RELEASE;
+	env->ifs_clm_app = RTW89_IFS_CLM_BACKGROUND;
+}
+
+/* rtw89_phy_ccx_racing_ctrl (only valid levels are passed) */
+static int
+rtwb_dm_ccx_racing_ctrl(struct rtwb_softc *sc, uint8_t level)
+{
+	struct rtwb_env_monitor_info *env = &sc->sc_env_monitor;
+
+	if (env->ccx_ongoing) {
+		if (level <= env->ccx_rac_lv)
+			return EINVAL;
+		env->ccx_ongoing = 0;
+	}
+
+	env->ccx_rac_lv = level;
+	return 0;
+}
+
+/*
+ * rtw89_phy_ccx_trigger (rtw89_ccx_regs_ax, PHY_0) for IFS-CLM; NHM is
+ * never triggered without the noise monitor (support_noise).
+ */
+static void
+rtwb_dm_ccx_trigger(struct rtwb_softc *sc)
+{
+	rtwb_phy_write32_mask(sc, R_IFS_COUNTER, B_IFS_COUNTER_CLR_MSK, 0);
+	rtwb_phy_write32_mask(sc, R_CCX, B_MEASUREMENT_TRIG_MSK, 0);
+	rtwb_phy_write32_mask(sc, R_IFS_COUNTER, B_IFS_COUNTER_CLR_MSK, 1);
+	rtwb_phy_write32_mask(sc, R_CCX, B_MEASUREMENT_TRIG_MSK, 1);
+
+	sc->sc_env_monitor.ccx_ongoing = 1;
+}
+
+/*
+ * rtw89_phy_ifs_clm_get_result and rtw89_phy_ifs_clm_get_utility, for
+ * the false alarm ratios DIG uses. rtw89 also reads the TX, CCA and
+ * interval histogram counters, which only its debug output, ACS and TAS
+ * (absent on the 8852B) consume.
+ */
+static int
+rtwb_dm_ifs_clm_get_result(struct rtwb_softc *sc)
+{
+	struct rtwb_env_monitor_info *env = &sc->sc_env_monitor;
+
+	if (rtwb_phy_read32_mask(sc, R_IFSCNT, B_IFSCNT_DONE_MSK) == 0)
+		return 0;
+
+	env->ifs_clm_cckfa = rtwb_phy_read32_mask(sc, R_IFS_CLM_FA,
+	    B_IFS_CLM_CCK_FA_MSK);
+	env->ifs_clm_ofdmfa = rtwb_phy_read32_mask(sc, R_IFS_CLM_FA,
+	    B_IFS_CLM_OFDM_FA_MSK);
+
+	env->ifs_clm_cck_fa_permil = rtwb_dm_ccx_get_report(sc,
+	    env->ifs_clm_cckfa, PERMIL);
+	env->ifs_clm_ofdm_fa_permil = rtwb_dm_ccx_get_report(sc,
+	    env->ifs_clm_ofdmfa, PERMIL);
+	return 1;
+}
+
+/* rtw89_phy_ifs_clm_set */
+static int
+rtwb_dm_ifs_clm_set(struct rtwb_softc *sc, uint16_t mntr_time,
+    uint8_t rac_lv, uint8_t ifs_clm_app)
+{
+	struct rtwb_env_monitor_info *env = &sc->sc_env_monitor;
+	uint32_t period = 0, unit_idx = 0;
+
+	if (rtwb_dm_ccx_racing_ctrl(sc, rac_lv))
+		return EINVAL;
+
+	if (mntr_time != env->ifs_clm_mntr_time) {
+		rtwb_dm_ccx_ms_to_period_unit(mntr_time, &period, &unit_idx);
+		rtwb_phy_write32_mask(sc, R_IFS_COUNTER, B_IFS_CLM_PERIOD_MSK,
+		    period);
+		rtwb_phy_write32_mask(sc, R_IFS_COUNTER,
+		    B_IFS_CLM_COUNTER_UNIT_MSK, unit_idx);
+
+		env->ifs_clm_mntr_time = mntr_time;
+		env->ccx_period = period;
+		env->ccx_unit_idx = unit_idx;
+	}
+
+	if (rtwb_dm_ifs_clm_th_update_check(sc, ifs_clm_app)) {
+		env->ifs_clm_app = ifs_clm_app;
+		rtwb_dm_ifs_clm_set_th_reg(sc);
+	}
+
+	return 0;
+}
+
+/*
+ * rtw89_phy_env_monitor_track (PHY_0): collect the last IFS-CLM
+ * measurement and start the next, 1.9 s long. rtw89 also reads the
+ * EDCCA CLM ratio, for its debug output only.
+ */
+void
+rtwb_dm_env_monitor_track(struct rtwb_softc *sc)
+{
+	if (sc->sc_env_monitor.ccx_manual_ctrl)
+		return;
+
+	rtwb_dm_ifs_clm_get_result(sc);
+
+	rtwb_dm_ccx_racing_release(sc);
+	if (rtwb_dm_ifs_clm_set(sc, 1900, RTW89_RAC_LV_1,
+	    RTW89_IFS_CLM_BACKGROUND) == 0)
+		rtwb_dm_ccx_trigger(sc);
+}
+
 /*
  * rtw89_physts_ie_page_valid + rtw89_phy_get_ie_bitmap_addr: AX chips
  * have no EHT page, and the pages after RSVD_9 move down by one.
@@ -345,6 +554,10 @@ rtwb_dm_physts_parsing_init(struct rtwb_softc *sc)
 	}
 }
 
+/* rssi_nolink, igi_max_performance_mode */
+#define RTWB_DIG_RSSI_NOLINK	22
+#define RTWB_DIG_IGI_MAX_PERF	0x5a
+
 /* rtw89_phy_dig_para_reset */
 static void
 rtwb_dm_dig_para_reset(struct rtwb_softc *sc)
@@ -358,7 +571,7 @@ rtwb_dm_dig_para_reset(struct rtwb_softc *sc)
 	dig->force_gaincode.tia_idx = TIA_IDX_MAX;
 	dig->force_gaincode.rxb_idx = RXB_IDX_MAX;
 
-	dig->dyn_igi_max = 0x5a;	/* igi_max_performance_mode */
+	dig->dyn_igi_max = RTWB_DIG_IGI_MAX_PERF;
 	dig->dyn_igi_min = 0x20;	/* dynamic_igi_min */
 	dig->dyn_pd_th_max = 0;		/* dynamic_pd_threshold_max */
 	dig->dyn_pd_max_cnt = 0;
@@ -476,7 +689,7 @@ rtwb_dm_dig_update_para(struct rtwb_softc *sc)
 	static const uint16_t fa_th_5g[FA_TH_NUM] = { 4, 8, 12, 16 };
 	static const uint16_t fa_th_nolink[FA_TH_NUM] = { 196, 352, 440, 528 };
 	struct rtwb_dig_info *dig = &sc->sc_dig;
-	int is_linked = 0;		/* rtwdev->total_sta_assoc > 0 */
+	int is_linked = sc->sc_sta.assoc;	/* total_sta_assoc > 0 */
 	const uint16_t *fa_th_src;
 
 	switch (sc->sc_chan.band_type) {
@@ -509,34 +722,37 @@ rtwb_dm_dig_init(struct rtwb_softc *sc)
 	/* rtw89_phy_dig_reset */
 	dig->bypass_dig = 0;
 	rtwb_dm_dig_para_reset(sc);
-	rtwb_dm_dig_dyn_pd_th(sc, 22 /* rssi_nolink */, 0);
+	rtwb_dm_dig_dyn_pd_th(sc, RTWB_DIG_RSSI_NOLINK, 0);
 	rtwb_dm_dig_sdagc_follow_pagc_config(sc, 0);
 	rtwb_dm_dig_update_para(sc);
 }
 
 /*
  * rtw89_phy_dig_ctrl (rtw8852b_dig_regs). The PD threshold can only be
- * fixed through debugfs (hal.disabled_dm_bitmap), and no station is
- * associated, so DIG stays disabled on resume.
+ * fixed through debugfs (hal.disabled_dm_bitmap).
  */
 static void
 rtwb_dm_dig_ctrl(struct rtwb_softc *sc, int pause_dig, int restore)
 {
 	struct rtwb_dig_info *dig = &sc->sc_dig;
 	uint32_t pd_val;
+	int en_dig;
 
 	if (dig->pause_dig == pause_dig)
 		return;
 
-	if (pause_dig)
+	if (pause_dig) {
+		en_dig = 0;
 		pd_val = 0;
-	else
+	} else {
+		en_dig = sc->sc_sta.assoc;	/* total_sta_assoc > 0 */
 		pd_val = restore ? dig->bak_dig : 0;
+	}
 
 	rtwb_phy_write32_mask(sc, R_SEG0R_PD_V1, B_SEG0R_PD_LOWER_BOUND_MSK,
 	    pd_val);
 	rtwb_phy_write32_mask(sc, R_SEG0R_PD_V1,
-	    B_SEG0R_PD_SPATIAL_REUSE_EN_MSK_V1, 0);
+	    B_SEG0R_PD_SPATIAL_REUSE_EN_MSK_V1, en_dig);
 
 	dig->pause_dig = pause_dig;
 }
@@ -553,6 +769,125 @@ void
 rtwb_dm_dig_resume(struct rtwb_softc *sc, int restore)
 {
 	rtwb_dm_dig_ctrl(sc, 0, restore);
+}
+
+/* rtw89_phy_dig_update_rssi_info */
+static void
+rtwb_dm_dig_update_rssi_info(struct rtwb_softc *sc)
+{
+	struct rtwb_dig_info *dig = &sc->sc_dig;
+
+	if (sc->sc_sta.assoc)	/* total_sta_assoc > 0 */
+		dig->igi_rssi = sc->sc_ch_info.rssi_min >> 1;
+	else
+		dig->igi_rssi = RTWB_DIG_RSSI_NOLINK;
+}
+
+#define IGI_OFFSET_MAX	25
+#define IGI_OFFSET_MUL	2
+
+/*
+ * rtw89_phy_dig_igi_offset_by_env. As in rtw89, the offset is a u8 and
+ * the lowest noise level is -1, so a quiet channel lowers it by 2.
+ */
+static void
+rtwb_dm_dig_igi_offset_by_env(struct rtwb_softc *sc)
+{
+	struct rtwb_dig_info *dig = &sc->sc_dig;
+	struct rtwb_env_monitor_info *env = &sc->sc_env_monitor;
+	uint8_t igi_offset = dig->fa_rssi_ofst;
+	uint16_t fa_ratio;
+	int noisy_lv;
+
+	fa_ratio = env->ifs_clm_cck_fa_permil + env->ifs_clm_ofdm_fa_permil;
+
+	if (fa_ratio < dig->fa_th[0])
+		noisy_lv = RTW89_DIG_NOISY_LEVEL0;
+	else if (fa_ratio < dig->fa_th[1])
+		noisy_lv = RTW89_DIG_NOISY_LEVEL1;
+	else if (fa_ratio < dig->fa_th[2])
+		noisy_lv = RTW89_DIG_NOISY_LEVEL2;
+	else if (fa_ratio < dig->fa_th[3])
+		noisy_lv = RTW89_DIG_NOISY_LEVEL3;
+	else
+		noisy_lv = RTW89_DIG_NOISY_LEVEL_MAX;
+
+	if (noisy_lv == RTW89_DIG_NOISY_LEVEL0 && igi_offset < 2)
+		igi_offset = 0;
+	else
+		igi_offset += noisy_lv * IGI_OFFSET_MUL;
+
+	igi_offset = MIN(igi_offset, IGI_OFFSET_MAX);
+	dig->fa_rssi_ofst = igi_offset;
+	dig->noisy_lv = noisy_lv;
+}
+
+#define IGI_RSSI_MIN	10
+#define ABS_IGI_MIN	0xc
+
+/*
+ * rtw89_phy_cal_igi_fa_rssi. rtw89_phy_dig_diag only feeds rtw89's
+ * diagnostics.
+ */
+static void
+rtwb_dm_cal_igi_fa_rssi(struct rtwb_softc *sc)
+{
+	struct rtwb_dig_info *dig = &sc->sc_dig;
+	uint8_t igi_min;
+
+	rtwb_dm_dig_igi_offset_by_env(sc);
+
+	igi_min = MAX((int)dig->igi_rssi - IGI_RSSI_MIN, 0);
+	dig->dyn_igi_max = MIN(igi_min + IGI_OFFSET_MAX,
+	    RTWB_DIG_IGI_MAX_PERF);
+	dig->dyn_igi_min = MAX(igi_min, ABS_IGI_MIN);
+
+	if (dig->dyn_igi_max >= dig->dyn_igi_min) {
+		dig->igi_fa_rssi += dig->fa_rssi_ofst;
+		dig->igi_fa_rssi = MIN(MAX(dig->igi_fa_rssi, dig->dyn_igi_min),
+		    dig->dyn_igi_max);
+	} else {
+		dig->igi_fa_rssi = dig->dyn_igi_max;
+	}
+}
+
+/*
+ * rtw89_phy_dig (__rtw89_phy_dig, PHY_0): the packet detection
+ * thresholds from the AP's RSSI and the false alarm ratio. Without IGI
+ * control (rtw89_phy_dig_config_igi), the gain codes stay as they are.
+ * rtwb has no MCC.
+ */
+void
+rtwb_dm_dig(struct rtwb_softc *sc)
+{
+	struct rtwb_dig_info *dig = &sc->sc_dig;
+	int is_linked = sc->sc_sta.assoc;	/* total_sta_assoc > 0 */
+
+	if (dig->bypass_dig) {
+		dig->bypass_dig = 0;
+		return;
+	}
+
+	rtwb_dm_dig_update_rssi_info(sc);
+
+	if (dig->pause_dig)
+		return;
+
+	if (dig->is_linked_pre != is_linked) {
+		/* first connected or disconnected */
+		rtwb_dm_dig_update_para(sc);
+		dig->igi_fa_rssi = dig->igi_rssi;
+	}
+	dig->is_linked_pre = is_linked;
+
+	rtwb_dm_cal_igi_fa_rssi(sc);
+
+	rtwb_dm_dig_dyn_pd_th(sc, dig->igi_fa_rssi, dig->dyn_pd_th_en);
+
+	if (dig->dyn_pd_th_en && dig->igi_fa_rssi > dig->dyn_pd_th_max)
+		rtwb_dm_dig_sdagc_follow_pagc_config(sc, 1);
+	else
+		rtwb_dm_dig_sdagc_follow_pagc_config(sc, 0);
 }
 
 /*
