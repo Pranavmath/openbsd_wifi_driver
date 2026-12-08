@@ -1171,7 +1171,8 @@ rtwb_print_link_stats(struct rtwb_softc *sc)
 {
 #ifdef RTWB_DEBUG
 	struct rtwb_stats *ss = &sc->sc_stats;
-	struct rtwb_ra_report *ra = &sc->sc_sta.ra_report;
+	struct rtwb_sta *sta = &sc->sc_sta;
+	struct rtwb_ra_report *ra = &sta->ra_report;
 	int i, nss;
 
 	printf("%s: rx data: %u legacy, %u HT, %u short GI; VHT", DEVNAME(sc),
@@ -1185,10 +1186,14 @@ rtwb_print_link_stats(struct rtwb_softc *sc)
 	for (i = 0; i < nitems(ss->rx_ampdu_hist); i++)
 		printf(" %u", ss->rx_ampdu_hist[i]);
 	printf("\n%s: tx: %u acked, %u retry limit, %u lifetime, %u dropped; "
-	    "last RA report: %s mode %u mcs %u nss %u gi %u\n", DEVNAME(sc),
-	    ss->tx_acked, ss->tx_retry_lmt, ss->tx_life_time,
+	    "last RA report: %s mode %u mcs %u nss %u gi %u bw %u\n",
+	    DEVNAME(sc), ss->tx_acked, ss->tx_retry_lmt, ss->tx_life_time,
 	    ss->tx_mac_id_drop, ra->valid ? "valid" : "none", ra->mode,
-	    ra->mcs, ra->nss, ra->gi_ltf);
+	    ra->mcs, ra->nss, ra->gi_ltf, ra->bw);
+	/* As `iw' prints them on Linux (signal avg), and rtw89's debugfs. */
+	printf("%s: signal avg %d dBm; rtw89 RSSI %d dBm, SNR %u\n",
+	    DEVNAME(sc), -(int)(sta->avg_signal >> 10),
+	    RTWB_RSSI_RAW_TO_DBM(sta->avg_rssi >> 10), sta->avg_snr >> 10);
 #endif
 }
 

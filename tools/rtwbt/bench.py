@@ -12,10 +12,20 @@ The host owns the timing, so both guests are measured the same way: it
 ends each connection after DURATION seconds and counts bytes in 100 ms
 bins. A phase's throughput is taken over its steady part, skipping the
 first WARMUP seconds (TCP slow start, rate adaptation settling).
+
+Latency is measured from the host too, with ping (5 per second, 84-byte
+packets: negligible traffic): first on the idle link (latency, jitter,
+loss), then during each phase's steady part (latency under load, i.e.
+how much the transfer queues up in front of other traffic).
+
+The link itself (signal, PHY rates) comes from each driver: see Link.
 """
 
+import re
 import socket
+import statistics
 import struct
+import subprocess
 import threading
 import time
 
@@ -24,6 +34,9 @@ WARMUP = 2.0
 BIN = 0.1
 CHUNK = 65536
 BASE_PORT = 5300
+
+IDLE_PING = 10          # seconds of pings on the idle link
+PING_INTERVAL = 0.2
 
 # The benchmark phases, in order: (direction as the guest sees it,
 # parallel connections). The campus network is shared, so the default
@@ -54,6 +67,90 @@ def listen_script(listen_down, listen_up):
     return "\n".join(cmds) + "\n"
 
 
+class Ping:
+    """Round-trip times of one ping run (ms), in order, and the number of
+    requests sent."""
+
+    def __init__(self, rtts, sent):
+        self.rtts = rtts
+        self.sent = sent
+
+    def loss(self):
+        return 100.0 * (self.sent - len(self.rtts)) / self.sent if self.sent else 100.0
+
+    def pct(self, q):
+        v = sorted(self.rtts)
+        return v[min(len(v) - 1, int(q * len(v)))] if v else float("nan")
+
+    def jitter(self):
+        """Mean difference between consecutive round trips (RFC 3550's
+        interarrival jitter, unsmoothed)."""
+        d = [abs(a - b) for a, b in zip(self.rtts, self.rtts[1:])]
+        return statistics.mean(d) if d else float("nan")
+
+    def summary(self):
+        return (f"rtt median {self.pct(0.5):.1f} p90 {self.pct(0.9):.1f} "
+                f"max {max(self.rtts, default=float('nan')):.1f} ms, "
+                f"jitter {self.jitter():.1f} ms, loss {self.loss():.0f}% "
+                f"of {self.sent}")
+
+
+def ping(ip, secs):
+    """Ping IP from the host for SECS seconds."""
+    out = subprocess.run(["ping", "-i", str(PING_INTERVAL), "-w", str(secs), ip],
+                         capture_output=True, text=True).stdout
+    rtts = [float(t) for t in re.findall(r"seq=\d+ .*time=([\d.]+) ms", out)]
+    m = re.search(r"(\d+) packets transmitted", out)
+    return Ping(rtts, int(m[1]) if m else 0)
+
+
+# Mbit/s per spatial stream at long GI, by MCS (VHT; HT uses MCS % 8),
+# for 20/40/80 MHz; short GI is 10/9 of it. Legacy rates by hw index.
+_MBPS = {20: [6.5, 13, 19.5, 26, 39, 52, 58.5, 65, 78, 86.7],
+         40: [13.5, 27, 40.5, 54, 81, 108, 121.5, 135, 162, 180],
+         80: [29.3, 58.5, 87.8, 117, 175.5, 234, 263.3, 292.5, 351, 390]}
+_LEGACY = [1, 2, 5.5, 11, 6, 9, 12, 18, 24, 36, 48, 54]
+
+
+def phy_rate(mode, mcs, nss, sgi, mhz):
+    """(Mbit/s, description) of a PHY rate; mode legacy/ht/vht."""
+    if mode == "legacy":
+        return (_LEGACY[mcs] if mcs < len(_LEGACY) else 0), f"legacy {mcs}"
+    if mode == "ht":
+        nss, mcs = mcs // 8 + 1, mcs % 8
+    r = _MBPS.get(mhz, _MBPS[20])[mcs] * nss * (10 / 9 if sgi else 1)
+    return r, f"{mode.upper()} MCS{mcs} {nss}SS{' SGI' if sgi else ''} {mhz}MHz"
+
+
+class Link:
+    """What a driver reports about the link at the end of a run: average
+    signal of frames from the AP (dBm, as mac80211 averages it for `iw'),
+    SNR (rtw89's average; Linux's rtw89 is built without the debugfs that
+    shows it, so ours only), and the last TX rate (rate adaptation's
+    report) and the RX rate (Linux: last frame; rtwb: most common)."""
+
+    def __init__(self):
+        self.signal = None
+        self.snr = None
+        self.tx = None          # (Mbit/s, description)
+        self.rx = None
+
+    def summary(self):
+        f = lambda r: f"{r[0]:.1f} Mbit/s ({r[1]})" if r else "?"
+        sig = f"{self.signal} dBm" if self.signal is not None else "?"
+        snr = f", SNR {self.snr}" if self.snr is not None else ""
+        return f"signal avg {sig}{snr}; tx {f(self.tx)}; rx {f(self.rx)}"
+
+
+class Result:
+    """One benchmark run: idle ping, the phases, and the driver's Link."""
+
+    def __init__(self, idle, phases):
+        self.idle = idle
+        self.phases = phases
+        self.link = Link()
+
+
 class Phase:
     def __init__(self, direction, conns):
         self.direction = direction
@@ -63,6 +160,7 @@ class Phase:
         self.lock = threading.Lock()
         self.t0 = None
         self.tcp = []                   # host-side TCP_INFO per connection
+        self.ping = None                # Ping during the steady part
 
     def add(self, now, n):
         i = int((now - self.t0) / BIN)
@@ -97,6 +195,8 @@ class Phase:
                      f", rtt {sum(t['rtt'] for t in self.tcp) / n / 1000:.1f} ms"
                      f", cwnd {sum(t['cwnd'] for t in self.tcp) / n:.0f} pkts"
                      f", mss {self.tcp[0]['mss']}")
+        if self.ping:
+            line += f"\n{'':12}ping under load: {self.ping.summary()}"
         return line
 
 
@@ -160,9 +260,20 @@ def _stream(ph, ip, port, start, deadline):
         conn.close()
 
 
+def _ping_loaded(ph):
+    time.sleep(WARMUP)
+    ph.ping = ping(ph.ip, int(DURATION - WARMUP))
+
+
 def run(ip):
-    """Run every phase against the guest's listeners at IP; returns the
-    Phase results in order."""
+    """Ping the idle link, then run every phase against the guest's
+    listeners at IP; returns a Result."""
+    # The first replies can take a while: the campus network may not
+    # route to a freshly associated client yet (see _connect).
+    end = time.monotonic() + 30
+    while ping(ip, 1).rtts == [] and time.monotonic() < end:
+        pass
+    idle = ping(ip, IDLE_PING)
     results = []
     for i, (direction, n) in enumerate(PHASES):
         ph = Phase(direction, n)
@@ -180,9 +291,13 @@ def run(ip):
             time.sleep(0.1)
         ph.t0 = time.monotonic()
         deadline[0] = ph.t0 + DURATION
+        ph.ip = ip
+        pinger = threading.Thread(target=_ping_loaded, args=(ph,))
         start.set()
+        pinger.start()
         for th in threads:
             th.join()
+        pinger.join()
         results.append(ph)
         time.sleep(2)
-    return results
+    return Result(idle, results)

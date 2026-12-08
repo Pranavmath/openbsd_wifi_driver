@@ -348,6 +348,19 @@ depends on them, not as a routine regression check. (The table below
 came from 3 `--full`-style rounds, ~4 GB; don't repeat that routinely.)
 For diagnosis prefer the link statistics and single short runs.
 
+Metrics (user's list, SOME_METRICS.md): besides throughput, each run
+pings the guest from the host, 5/s: 10 s idle (latency, jitter, loss)
+and during each phase's steady part (latency under load). The link line
+compares signal (mac80211's "signal avg" vs rtwb's same average of the
+same per-frame value), TX rate (RA report) and RX rate in Mbit/s; SNR is
+rtwb's only (Alpine's rtw89 has no debugfs). Coverage consistency needs
+the real laptop moved around (M6). First results: signal matches Linux
+(-57 vs -57 dBm); idle RTT 3 ms vs Linux 60 ms (mac80211 power save
+wakes per beacon; rtwb has no LPS), loaded RTT p50 ~20 ms vs ~70 ms
+(Linux queues more). Single-stream throughput varies a lot run to run
+on this network (same rtwb build: 65/68 then 87/80 Mbps down/up, an
+hour apart); judge throughput changes over several rounds, not one.
+
 | Mbps, median of 3 interleaved | down x1 | down x4 | up x1 | up x4 |
 |---|---|---|---|---|
 | rtwb before M4 | 42 | 43 | 35 | 38 |

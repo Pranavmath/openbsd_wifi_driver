@@ -239,7 +239,7 @@ def bench_obsd(verbose=False):
         t.sh("netstat -s -p tcp > /tmp/tcp.0; netstat -W rtwb0 > /tmp/w.0; "
              "(vmstat -w 1 -c 75 > /tmp/vmstat 2>&1 &) </dev/null >/dev/null 2>&1")
         time.sleep(1)
-        phases = bench.run(ip)
+        res = bench.run(ip)
         t.sh("netstat -W rtwb0 > /tmp/w.1; echo '   net80211 counters changed:'; "
              "diff /tmp/w.0 /tmp/w.1 | sed -n 's/^> /     /p'; "
              "netstat -s -p tcp > /tmp/tcp.1; echo '   guest TCP counters changed:'; "
@@ -258,9 +258,46 @@ def bench_obsd(verbose=False):
         time.sleep(1)
     log = open(t.vm.path("serial.log"), errors="replace").read()
     for l in log.splitlines():
-        if re.match(r"rtwb0: (rx data|rx MPDUs|tx: )", l):
+        if re.match(r"rtwb0: (rx data|rx MPDUs|tx: |signal avg)", l):
             print("   " + l.strip())
-    return phases
+    _obsd_link(log, res.link)
+    return res
+
+
+def _obsd_link(log, link):
+    """Fill a bench.Link from rtwb's link statistics (rtwb_print_link_stats),
+    the last ones printed (every interface down prints them)."""
+    i = log.rfind("rtwb0: rx data:")
+    log = log[i:] if i >= 0 else log
+    m = re.search(r"rtwb0: signal avg (-?\d+) dBm; rtw89 RSSI -?\d+ dBm, SNR (\d+)", log)
+    if m:
+        link.signal, link.snr = int(m[1]), int(m[2])
+    m = re.search(r"last RA report: valid mode (\d) mcs (\d+) nss (\d) gi (\d) bw (\d)", log)
+    if m:
+        mode, mcs, nss, gi, bw = map(int, m.groups())
+        if mode <= 2:
+            link.tx = bench.phy_rate(("legacy", "ht", "vht")[mode], mcs, nss,
+                                     gi != 0, (20, 40, 80)[min(bw, 2)])
+    m = re.search(r"rx data: (\d+) legacy, (\d+) HT, (\d+) short GI; VHT 1SS:((?: \d+){10}) 2SS:((?: \d+){10})", log)
+    if m:
+        vht = [[int(x) for x in m[4].split()], [int(x) for x in m[5].split()]]
+        total = sum(map(sum, vht))
+        if total:
+            nss, mcs = max(((n, i) for n in range(2) for i in range(10)),
+                           key=lambda k: vht[k[0]][k[1]])
+            # rtwb tunes 20 MHz only.
+            link.rx = bench.phy_rate("vht", mcs, nss + 1, int(m[3]) * 2 > total, 20)
+
+
+def _linux_link(log, link):
+    """Fill a bench.Link from `iw dev wlan0 station dump'."""
+    m = re.search(r"signal avg:\s*(-?\d+)", log)
+    if m:
+        link.signal = int(m[1])
+    for key, attr in (("tx", "tx"), ("rx", "rx")):
+        m = re.search(key + r" bitrate:\s*([\d.]+) MBit/s\s*(.*)", log)
+        if m:
+            setattr(link, attr, (float(m[1]), m[2].strip()))
 
 
 def bench_linux(verbose=False):
@@ -269,7 +306,7 @@ def bench_linux(verbose=False):
         "nc -l -p {port} </dev/null", "nc -l -p {port} </dev/zero"))
     img = linuxref.build_initramfs(script=script)
     card.to_vfio()
-    phases = None
+    res = None
     with Qemu("linuxref", kernel="/boot/vmlinuz-lts", initrd=img,
               append="console=ttyS0 loglevel=7", mem=1024, smp=2,
               vfio=config.WIFI_PCI, echo=verbose) as vm:
@@ -278,16 +315,18 @@ def bench_linux(verbose=False):
                            "RTWB-BENCH failed", "Kernel panic"], timeout=120)
         if i == 0:
             time.sleep(1)
-            phases = bench.run(m[1].decode())
+            res = bench.run(m[1].decode())
             con.sendline("done")
         con.expect(["RTWB-LINUX-DONE", "Kernel panic"], timeout=120)
         vm.wait(30)
     log = open(vm.path("serial.log"), errors="replace").read()
     for l in log.splitlines():
-        if re.search(r"tx bitrate|rx bitrate|signal:|tx retries|tx failed|"
-                     r"RTWB: best", l):
+        if re.search(r"tx bitrate|rx bitrate|signal:|signal avg|tx retries|"
+                     r"tx failed|RTWB: best", l):
             print("   " + l.strip())
-    return phases
+    if res:
+        _linux_link(log, res.link)
+    return res
 
 
 def cmd_bench(args):
@@ -301,21 +340,44 @@ def cmd_bench(args):
     for rnd in range(1, args.rounds + 1):
         for side in order:
             print(f"== round {rnd}: {side}")
-            phases = sides[side](args.verbose)
-            if phases is None:
+            res = sides[side](args.verbose)
+            if res is None:
                 print("   run FAILED")
                 continue
-            for ph in phases:
+            print(f"   idle ping: {res.idle.summary()}")
+            for ph in res.phases:
                 print(f"   {ph.summary()}")
                 total += ph.bytes()
-            results[side].append([ph.mbps() for ph in phases])
-    print("== median Mbps over rounds")
-    for k, (d, n) in enumerate(bench.PHASES):
+            print(f"   link: {res.link.summary()}")
+            results[side].append(res)
+
+    def median(v):
+        v = sorted(x for x in v if x is not None and x == x)
+        return v[len(v) // 2] if v else None
+
+    def row(label, get, fmt):
         cells = []
         for side in order:
-            v = sorted(r[k] for r in results[side])
-            cells.append(f"{side} {v[len(v) // 2]:6.1f}" if v else f"{side}    -")
-        print(f"   {d:>4} x{n}: " + "  ".join(cells))
+            v = median(get(r) for r in results[side])
+            cells.append(f"{side} {fmt.format(v) if v is not None else '-':>7}")
+        print(f"   {label:<26}" + "  ".join(cells))
+
+    print(f"== medians over {args.rounds} round(s)")
+    for k, (d, n) in enumerate(bench.PHASES):
+        row(f"{d} x{n} Mbps", lambda r: r.phases[k].mbps(), "{:.1f}")
+    row("idle rtt median ms", lambda r: r.idle.pct(0.5), "{:.1f}")
+    row("idle jitter ms", lambda r: r.idle.jitter(), "{:.1f}")
+    row("idle loss %", lambda r: r.idle.loss(), "{:.0f}")
+    for k, (d, n) in enumerate(bench.PHASES):
+        row(f"{d} x{n} loaded rtt p50 ms",
+            lambda r: r.phases[k].ping and r.phases[k].ping.pct(0.5), "{:.0f}")
+        row(f"{d} x{n} loaded rtt p90 ms",
+            lambda r: r.phases[k].ping and r.phases[k].ping.pct(0.9), "{:.0f}")
+        row(f"{d} x{n} loaded loss %",
+            lambda r: r.phases[k].ping and r.phases[k].ping.loss(), "{:.0f}")
+    row("signal avg dBm", lambda r: r.link.signal, "{:.0f}")
+    row("tx PHY rate Mbit/s", lambda r: r.link.tx and r.link.tx[0], "{:.1f}")
+    row("rx PHY rate Mbit/s", lambda r: r.link.rx and r.link.rx[0], "{:.1f}")
     print(f"== traffic moved: {total / 1e9:.2f} GB")
     return 0
 

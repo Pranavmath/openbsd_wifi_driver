@@ -170,6 +170,10 @@ struct rtwb_rx_phy_ppdu {
 	uint8_t		rssi[RF_PATH_NUM_8852BX];
 	uint8_t		rpl_avg;
 	uint8_t		chan_idx;
+	int		has_data;	/* first valid user's RXINFO flags */
+	int		has_bcn;
+	int		ofdm_has;	/* IE01 parsed: avg_snr is set */
+	uint8_t		avg_snr;
 };
 
 /* phy_def.physt_ie_len of rtw89_phy_gen_ax */
@@ -275,16 +279,18 @@ rtwb_rx_ppdu_match(struct rtwb_softc *sc,
 
 /*
  * rtw89_core_rx_process_mac_ppdu (AX): skip the MAC info in front of the
- * PHY status. The per-user has_data/has_bcn flags feed only statistics.
- * Unlike rtw89, the length is checked before the header is read.
+ * PHY status, taking the first valid user's has_data/has_bcn flags
+ * (they gate the SNR statistics). Unlike rtw89, the length is checked
+ * before the header is read.
  */
 static int
 rtwb_rx_process_mac_ppdu(struct rtwb_softc *sc, struct rtwb_rx_phy_ppdu *phy)
 {
 	const uint8_t *end = phy->buf + phy->len;
 	const uint8_t *phy_sts;
-	uint32_t w0, w1;
+	uint32_t w0, w1, u;
 	uint8_t usr_num;
+	int i;
 
 	if (phy->len < RTW89_PPDU_MAC_INFO_SIZE)
 		return EINVAL;
@@ -309,6 +315,16 @@ rtwb_rx_process_mac_ppdu(struct rtwb_softc *sc, struct rtwb_rx_phy_ppdu *phy)
 
 	if (phy_sts > end)
 		return EINVAL;
+
+	for (i = 0; i < usr_num; i++) {
+		u = lemtoh32(phy->buf + RTW89_PPDU_MAC_INFO_SIZE +
+		    i * RTW89_PPDU_MAC_INFO_USR_SIZE);
+		if (!(u & RTW89_RXINFO_USER_MAC_ID_VALID))
+			continue;
+		phy->has_data = (u & RTW89_RXINFO_USER_DATA) != 0;
+		phy->has_bcn = (u & RTW89_RXINFO_USER_BCN) != 0;
+		break;
+	}
 
 	phy->buf = phy_sts;
 	phy->len = end - phy_sts;
@@ -375,7 +391,7 @@ rtwb_rx_parse_phy_status_ie00(const uint8_t *ie, struct rtwb_rx_phy_ppdu *phy)
 	phy->rpl_avg = FIELD_GET(RTW89_PHY_STS_IE00_W0_RPL, w0) >> 1;
 }
 
-/* rtw89_core_parse_phy_status_ie01 (OFDM): channel and RPL only */
+/* rtw89_core_parse_phy_status_ie01 (OFDM): channel, RPL and SNR */
 static void
 rtwb_rx_parse_phy_status_ie01(const uint8_t *ie, struct rtwb_rx_phy_ppdu *phy)
 {
@@ -387,6 +403,9 @@ rtwb_rx_parse_phy_status_ie01(const uint8_t *ie, struct rtwb_rx_phy_ppdu *phy)
 	if (!phy->to_self)
 		return;
 	phy->rpl_avg = FIELD_GET(RTW89_PHY_STS_IE01_W0_RSSI_AVG_FD, w0);
+	phy->avg_snr = FIELD_GET(RTW89_PHY_STS_IE01_W2_AVG_SNR,
+	    lemtoh32(ie + 8));
+	phy->ofdm_has = 1;
 }
 
 /* rtw89_core_process_phy_status_ie */
@@ -469,8 +488,8 @@ rtwb_rx_parse_phy_sts(struct rtwb_softc *sc, struct rtwb_rx_phy_ppdu *phy)
 }
 
 /*
- * ewma_rssi_add of DECLARE_EWMA(rssi, 10, 16): the average keeps 10
- * fraction bits and each sample weighs 1/16.
+ * ewma_rssi_add of DECLARE_EWMA(rssi, 10, 16), also ewma_snr_add: the
+ * average keeps 10 fraction bits and each sample weighs 1/16.
  */
 static void
 rtwb_rx_ewma_rssi_add(uint32_t *avg, uint8_t val)
@@ -482,8 +501,9 @@ rtwb_rx_ewma_rssi_add(uint32_t *avg, uint8_t val)
 }
 
 /*
- * rtw89_core_rx_process_phy_ppdu_iter for the one station: only its
- * average RSSI is kept, which rate adaptation reads (rtwb_sta_rssi).
+ * rtw89_core_rx_process_phy_ppdu_iter for the one station: its average
+ * RSSI, which rate adaptation reads (rtwb_sta_rssi), and its average
+ * SNR (statistics only; per-path RSSI and EVM are not kept).
  */
 static void
 rtwb_rx_process_phy_ppdu_sta(struct rtwb_softc *sc,
@@ -494,6 +514,8 @@ rtwb_rx_process_phy_ppdu_sta(struct rtwb_softc *sc,
 	if (!sta->added || sta->mac_id != phy->mac_id || !phy->to_self)
 		return;
 	rtwb_rx_ewma_rssi_add(&sta->avg_rssi, phy->rssi_avg);
+	if (phy->ofdm_has && (phy->has_data || phy->has_bcn))
+		rtwb_rx_ewma_rssi_add(&sta->avg_snr, phy->avg_snr);
 }
 
 /* rtw89_core_rx_process_phy_sts */
@@ -763,6 +785,34 @@ rtwb_rx_update_rx_freq_from_ie(struct rtwb_softc *sc, struct mbuf *m,
 }
 
 /*
+ * The station's average signal as mac80211 keeps it for `iw' ("signal
+ * avg"), to compare with Linux: DECLARE_EWMA(signal, 10, 8) of -dBm,
+ * over the frames from our AP (ieee80211_rx_h_sta_process).
+ */
+static void
+rtwb_rx_avg_signal(struct rtwb_softc *sc, const struct rtwb_rx_status *st,
+    struct mbuf *m)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct rtwb_sta *sta = &sc->sc_sta;
+	const struct ieee80211_frame *wh;
+	uint32_t val;
+
+	if (!sta->assoc || m->m_len < sizeof(*wh))
+		return;
+	wh = mtod(m, const struct ieee80211_frame *);
+	if ((wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) == IEEE80211_FC0_TYPE_CTL ||
+	    !IEEE80211_ADDR_EQ(wh->i_addr2, ic->ic_bss->ni_macaddr))
+		return;
+	val = (uint32_t)-st->signal << 10;
+	if (sta->avg_signal == 0)
+		sta->avg_signal = val;
+	else
+		sta->avg_signal = ((sta->avg_signal << 3) - sta->avg_signal +
+		    val) >> 3;
+}
+
+/*
  * rtw89_core_rx_stats, the parts that act: count unicast data
  * (rtw89_traffic_stats_accu) and, in station mode, report the signal of
  * each beacon from our BSS to the firmware (rtw89_vif_rx_stats_iter).
@@ -820,8 +870,10 @@ rtwb_rx_to_mac80211(struct rtwb_softc *sc, const struct rtwb_rx_phy_ppdu *phy,
 	rtwb_rx_update_rx_freq_from_ie(sc, m, st);
 
 	memset(&rxi, 0, sizeof(rxi));
-	if (st->signal != 0)
+	if (st->signal != 0) {
 		rxi.rxi_rssi = MIN(st->signal + MAX_RSSI, ic->ic_max_rssi);
+		rtwb_rx_avg_signal(sc, st, m);
+	}
 	rxi.rxi_tstamp = st->mactime;
 	rxi.rxi_chan = st->chan;
 

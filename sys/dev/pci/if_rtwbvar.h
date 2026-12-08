@@ -478,6 +478,8 @@ struct rtwb_sta {
 	uint8_t		rx_nss;
 	uint16_t	supp_rates;	/* supp_rates[band] (rtwb_rate_bitmap) */
 	uint32_t	avg_rssi;	/* ewma_rssi internal value, see rtwb_rx.c */
+	uint32_t	avg_snr;	/* ewma_snr internal value (statistics) */
+	uint32_t	avg_signal;	/* mac80211's average -dBm (statistics) */
 	struct rtwb_ra_info ra;
 	struct rtwb_ra_report ra_report;
 	struct rtwb_ba_cam_entry ba_cam[RTWB_BACAM_NUM];
