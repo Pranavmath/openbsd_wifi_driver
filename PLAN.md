@@ -318,6 +318,53 @@ multi-line macros and implicitly numbered enums.
 - Next: TX data path, authentication/association with Stanford (open),
   DHCP, ping; then throughput (M4).
 
+### M3 status (2026-12-08): connects
+
+- `./t boot --trace --connect N`: N cycles of scan → auth → assoc (VHT,
+  2SS) → DHCP → 20 pings to 1.1.1.1 → down. Passes (0% loss, 6 ms avg).
+  `./t connectcmp` diffs the join/leave H2C and register sequences
+  against `linux-connect-h2c.log`; core join sequence is identical.
+- After association, TX power limits equal Linux with the SAR caps
+  (d2f0=0x1e001e, d318=0x1e1e001e, d344=d34c=0x1e).
+- Firmware RA picks VHT MCS6–8 NSS2; RSSI −58..−61 dBm (Linux −57..−59).
+- tracecheck has one source-cited exception (R_DPK_CFG3, a DPK branch
+  the Linux runs never hit). New exceptions need the same justification.
+
+## Handoff (2026-12-08)
+
+Start of a new session: read this file, `AGENTS.md`, and the memory
+notes. Hardware rules in §2 are absolute.
+
+**Verify the current state** (all should pass):
+`./t check && ./t build && ./t boot --trace --connect 2 && ./t tracecheck`,
+plus `--scan 2`/`scancmp`, `--monitor`/`chancmp`, `--updown 3`/`updowncmp`
+for regressions.
+
+**Next: M4 throughput.** Measure first, then port what the gap needs:
+1. Benchmark: iperf3 between the test VM and the host (or a LAN server)
+   and the same with the Linux reference VM, interleaved A/B. The VM
+   adds overhead; compare like with like.
+2. Likely needed: TX A-MPDU (net80211 ADDBA initiator + rtw89 TX BA
+   handling), RX reorder correctness under load, periodic RA/DM track
+   work (rtw89 `track_work`), TX ring depth/interrupt moderation,
+   40/80 MHz channel support (we advertise VHT80/SGI80 but tune 20 MHz;
+   fix either the advertisement or the tuning before testing wide APs).
+3. Then M5 (WPA2-PSK, hardware CCMP via rtw89 sec_cam) and M6 (install
+   on the laptop's real OpenBSD).
+
+**Not ported yet** (Linux does these, we don't): LPS/IPS power save,
+beacon filter + RSSI offload (FW_OFLD 0x1e/0x1f), TP offload, periodic
+RA updates, LED, mac80211 default-WMM EDCA at disconnect,
+USR_EDCA, HE (net80211 has no 11ax), cfg80211 beacon hints, HT/VHT IEs
+in probe requests. Coex runs; its BT-enabled state depends on how many
+BT scoreboard C2Hs arrive before radio-off (same logic as rtw89).
+
+**Known deviations, all conservative:** no probes on passive/DFS
+channels; channel flags stay world after a country switch; regdb
+country list frozen at port time; no deauth on interface down (as iwx).
+The interrupt handler always claims the interrupt (fine with MSI).
+"parse phy sts failed" floods the IFF_DEBUG console (faithful to rtw89).
+
 ## 7. Risks and open questions
 
 - **VFIO quirks**: some Realtek PCIe devices misbehave after reset in
