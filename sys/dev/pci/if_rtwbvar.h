@@ -1291,6 +1291,7 @@ struct rtwb_softc {
 	int			sc_ns_arg;
 	struct task		sc_conf_tx_task; /* EDCA and slot time changes */
 	struct task		sc_ba_task;	/* Block Ack session changes */
+	struct task		sc_chan_task;	/* the AP's width changed */
 	uint16_t		sc_ba_start_tidmask;	/* RX */
 	uint16_t		sc_ba_stop_tidmask;
 	uint16_t		sc_txba_start_tidmask;
@@ -1695,6 +1696,7 @@ int	rtwb_phy_init_rf_nctl(struct rtwb_softc *);
 int	rtwb_sta_has_beamformer_cap(const struct rtwb_sta *);
 void	rtwb_phy_ra_assoc(struct rtwb_softc *);
 void	rtwb_phy_ra_update(struct rtwb_softc *);
+void	rtwb_phy_ra_bw_changed(struct rtwb_softc *);
 void	rtwb_phy_ra_recalc_agg_limit(struct rtwb_softc *);
 void	rtwb_phy_c2h_ra_rpt(struct rtwb_softc *, const uint8_t *, uint32_t);
 

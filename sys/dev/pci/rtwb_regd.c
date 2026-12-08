@@ -124,26 +124,29 @@ static const char rtwb_regdb_alpha2[][3] = {
 #define RTWB_RRF_NO_OFDM	0x01	/* NL80211_RRF_NO_OFDM */
 #define RTWB_RRF_DFS		0x02	/* NL80211_RRF_DFS */
 #define RTWB_RRF_NO_IR		0x04	/* NL80211_RRF_NO_IR */
+#define RTWB_RRF_AUTO_BW	0x08	/* NL80211_RRF_AUTO_BW */
 
 static const struct rtwb_reg_rule {
 	uint16_t	start_freq;
 	uint16_t	end_freq;
+	uint16_t	max_bw;		/* MHz */
 	int		flags;
 } rtwb_world_regdom[] = {
 	/* IEEE 802.11b/g, channels 1..11 */
-	{ 2412 - 10, 2462 + 10, 0 },
+	{ 2412 - 10, 2462 + 10, 40, 0 },
 	/* IEEE 802.11b/g, channels 12..13 */
-	{ 2467 - 10, 2472 + 10, RTWB_RRF_NO_IR },
+	{ 2467 - 10, 2472 + 10, 20, RTWB_RRF_NO_IR | RTWB_RRF_AUTO_BW },
 	/* IEEE 802.11 channel 14 - Only JP enables this and for 802.11b only */
-	{ 2484 - 10, 2484 + 10, RTWB_RRF_NO_IR | RTWB_RRF_NO_OFDM },
+	{ 2484 - 10, 2484 + 10, 20, RTWB_RRF_NO_IR | RTWB_RRF_NO_OFDM },
 	/* IEEE 802.11a, channel 36..48 */
-	{ 5180 - 10, 5240 + 10, RTWB_RRF_NO_IR },
+	{ 5180 - 10, 5240 + 10, 80, RTWB_RRF_NO_IR | RTWB_RRF_AUTO_BW },
 	/* IEEE 802.11a, channel 52..64 - DFS required */
-	{ 5260 - 10, 5320 + 10, RTWB_RRF_NO_IR | RTWB_RRF_DFS },
+	{ 5260 - 10, 5320 + 10, 80,
+	    RTWB_RRF_NO_IR | RTWB_RRF_AUTO_BW | RTWB_RRF_DFS },
 	/* IEEE 802.11a, channel 100..144 - DFS required */
-	{ 5500 - 10, 5720 + 10, RTWB_RRF_NO_IR | RTWB_RRF_DFS },
+	{ 5500 - 10, 5720 + 10, 160, RTWB_RRF_NO_IR | RTWB_RRF_DFS },
 	/* IEEE 802.11a, channel 149..165 */
-	{ 5745 - 10, 5825 + 10, RTWB_RRF_NO_IR },
+	{ 5745 - 10, 5825 + 10, 80, RTWB_RRF_NO_IR },
 };
 
 /* The channels rtw89 registers (rtw89_channels_2ghz, rtw89_channels_5ghz). */
@@ -339,6 +342,29 @@ rtwb_regd_hint_disconnect(struct rtwb_softc *sc)
 }
 
 /*
+ * reg_get_max_bandwidth for an AUTO_BW rule: the span of the rules that
+ * overlap or adjoin it, in either direction, whatever their flags.
+ */
+static u_int
+rtwb_regd_max_bw(const struct rtwb_reg_rule *rule)
+{
+	u_int idx = rule - rtwb_world_regdom, no, start, end;
+
+	if (!(rule->flags & RTWB_RRF_AUTO_BW))
+		return rule->max_bw;
+
+	start = rule->start_freq;
+	for (no = idx; no > 0 &&
+	    rtwb_world_regdom[no - 1].end_freq >= start; no--)
+		start = rtwb_world_regdom[no - 1].start_freq;
+	end = rule->end_freq;
+	for (no = idx; no + 1 < nitems(rtwb_world_regdom) &&
+	    rtwb_world_regdom[no + 1].start_freq <= end; no++)
+		end = rtwb_world_regdom[no + 1].end_freq;
+	return end - start;
+}
+
+/*
  * The channel list: rtw89's channels as cfg80211 enables them in the
  * world domain (handle_channel: a 20 MHz channel needs a rule that holds
  * all of it, the first such rule applies, a channel without one is
@@ -349,6 +375,14 @@ rtwb_regd_hint_disconnect(struct rtwb_softc *sc)
  * NO-IR channels (no initiating radiation, so passive scanning only) and
  * DFS channels, which are NO-IR here as well, become passive channels;
  * NO-OFDM leaves only CCK. HT needs OFDM, and VHT is for 5 GHz.
+ *
+ * The rule's maximum bandwidth allows 40 MHz (HT40) and, on 5 GHz, 80 MHz
+ * channels (handle_channel's NO_HT40 and NO_80MHZ flags). Which secondary
+ * channel a 40 MHz channel may use, and which 80 MHz channels exist,
+ * net80211 checks against the 802.11 operating classes
+ * (ieee80211_setup_htop, ieee80211_setup_vhtop); rtwb_bss_chan
+ * (if_rtwb.c) checks that each of their 20 MHz channels is enabled and
+ * allows the width, as cfg80211_chandef_usable does.
  */
 void
 rtwb_regd_setup_channels(struct rtwb_softc *sc)
@@ -357,7 +391,7 @@ rtwb_regd_setup_channels(struct rtwb_softc *sc)
 	const struct rtwb_reg_rule *rule;
 	struct ieee80211_channel *c;
 	uint8_t chans[RTWB_CHANNELS_2GHZ_NUM + nitems(rtwb_channels_5ghz)];
-	u_int i, j, chan, flags, freq;
+	u_int i, j, chan, flags, freq, max_bw;
 
 	for (i = 0; i < RTWB_CHANNELS_2GHZ_NUM; i++)
 		chans[i] = i + 1;
@@ -388,9 +422,15 @@ rtwb_regd_setup_channels(struct rtwb_softc *sc)
 			    IEEE80211_CHAN_HT;
 		if (rule->flags & (RTWB_RRF_NO_IR | RTWB_RRF_DFS))
 			flags |= IEEE80211_CHAN_PASSIVE;
+		max_bw = rtwb_regd_max_bw(rule);
+		if ((flags & IEEE80211_CHAN_HT) && max_bw >= 40)
+			flags |= IEEE80211_CHAN_40MHZ;
 
 		c = &ic->ic_channels[chan];
 		c->ic_freq = freq;
 		c->ic_flags = flags;
+		c->ic_xflags = 0;
+		if ((flags & IEEE80211_CHAN_VHT) && max_bw >= 80)
+			c->ic_xflags |= IEEE80211_CHANX_80MHZ;
 	}
 }

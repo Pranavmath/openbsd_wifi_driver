@@ -33,7 +33,7 @@ def cmd_boot(args):
                      "ifconfig rtwb0 down && sleep 1", timeout=60)
             t.sh("dmesg | diff /tmp/dmesg.boot - | sed -n 's/^> //p'")
         if args.monitor:
-            monitor_test(t)
+            monitor_test(t, args.wide)
         if args.scan:
             scan_test(t, args.scan)
         if args.connect:
@@ -47,6 +47,11 @@ def cmd_boot(args):
 
 # Same channel order as linuxref.MONITOR_SCRIPT, so traces line up.
 MONITOR_CHANNELS = [36, 6, 36, 1]
+# linuxref.WIDE_SCRIPT's: the interface flags select the width of the next
+# channel in RTWB_DEBUG kernels (rtwb_monitor_width): link0 40 MHz, link1
+# 80 MHz.
+WIDE_STEPS = [("link0", 36), ("-link0 link1", 44), ("-link1 link0", 6),
+              ("-link0", 1)]
 # Frames to capture per channel, and how long to wait for them.
 MONITOR_FRAMES, MONITOR_SECS = 50, 20
 
@@ -66,7 +71,7 @@ def _capture(t, chan):
     return out
 
 
-def monitor_test(t):
+def monitor_test(t, wide=False):
     """Monitor mode, receive only: tune, capture beacons, retune, capture."""
     t.sh("dmesg > /tmp/dmesg.boot")
     log = []
@@ -76,17 +81,22 @@ def monitor_test(t):
     t.sh("ifconfig rtwb0 mediaopt monitor && ifconfig rtwb0 chan 1 up && "
          "sleep 2", timeout=60)
     log.append(_capture(t, 1))
-    for c in MONITOR_CHANNELS:
-        print(f"== monitor: channel {c}")
+    steps = WIDE_STEPS if wide else [("", c) for c in MONITOR_CHANNELS]
+    for flags, c in steps:
+        print(f"== monitor: channel {c} {flags}")
+        if flags:
+            t.sh(f"ifconfig rtwb0 {flags}", timeout=60)
         t.sh(f"ifconfig rtwb0 chan {c} && ifconfig rtwb0 | grep -E 'media|chan'",
              timeout=60)
         log.append(_capture(t, c))
     t.sh("ifconfig rtwb0 down && sleep 1", timeout=60)
-    print("== monitor: up directly on channel 36")
-    t.sh("ifconfig rtwb0 mediaopt monitor && ifconfig rtwb0 chan 36 up && "
-         "sleep 2", timeout=60)
-    log.append(_capture(t, 36))
-    t.sh("ifconfig rtwb0 down -mediaopt monitor", timeout=60)
+    if not wide:
+        print("== monitor: up directly on channel 36")
+        t.sh("ifconfig rtwb0 mediaopt monitor && ifconfig rtwb0 chan 36 up && "
+             "sleep 2", timeout=60)
+        log.append(_capture(t, 36))
+        t.sh("ifconfig rtwb0 down", timeout=60)
+    t.sh("ifconfig rtwb0 -mediaopt monitor", timeout=60)
     with open(os.path.join(config.RUN, "test", "monitor.log"), "w") as f:
         f.write("\n".join(log))
     t.sh("dmesg | diff /tmp/dmesg.boot - | sed -n 's/^> //p'")
@@ -388,6 +398,8 @@ def cmd_trace_linux(args):
         script = ""
     elif args.updown:
         script = linuxref.UPDOWN_SCRIPT
+    elif args.wide:
+        script = linuxref.WIDE_SCRIPT
     elif args.monitor:
         script = linuxref.MONITOR_SCRIPT
     elif args.scan:
@@ -476,8 +488,10 @@ def cmd_chancmp(args):
     """Compare our last monitor trace with Linux's, write by write."""
     from rtwbt import chancmp
     ours = args.trace or os.path.join(config.RUN, "test", "qemu.log")
-    linux = os.path.join(config.VM, "ref", "traces", "linux-monitor.log")
-    chancmp.compare(linux, ours, args.segment, verbose=args.segment is not None)
+    name = "linux-wide.log" if args.wide else "linux-monitor.log"
+    linux = os.path.join(config.VM, "ref", "traces", name)
+    chancmp.compare(linux, ours, args.segment, verbose=args.segment is not None,
+                    labels=chancmp.WIDE_LABELS if args.wide else chancmp.LABELS)
     return 0
 
 
@@ -522,6 +536,8 @@ def main():
     b.add_argument("--monitor", action="store_true",
                    help="monitor mode on channels 1, 36, 6, 36, 1, capturing "
                         "beacons (receive only)")
+    b.add_argument("--wide", action="store_true",
+                   help="with --monitor: 36 HT40+, 44 VHT80, 6 HT40+, 1 instead")
     b.add_argument("--shell", action="store_true", help="interactive ssh before shutdown")
     b.add_argument("--updown", type=int, metavar="N", default=0,
                    help="run N scripted `ifconfig rtwb0 up/down` cycles")
@@ -545,6 +561,9 @@ def main():
                     help="interface up/down cycles only (no scan, no connect)")
     tl.add_argument("--monitor", action="store_true",
                     help="monitor mode on channels 36, 6, 36, 1 (nothing transmitted)")
+    tl.add_argument("--wide", action="store_true",
+                    help="monitor mode on 40/80 MHz channels: 36 HT40+, 44 VHT80, "
+                         "6 HT40+, then 1 (nothing transmitted)")
     tl.add_argument("--scan", action="store_true",
                     help="up, scan, scan, down, up, scan, down; records H2C/C2H "
                          "contents (probe requests are transmitted)")
@@ -561,6 +580,9 @@ def main():
                              "with Linux's (vif setup, set_channel)")
     cc.add_argument("--segment", help="list the differences of one segment "
                     "(vif, or 0-4 for set_channel up/36/6/36/1)")
+    cc.add_argument("--wide", action="store_true",
+                    help="compare `boot --trace --monitor --wide` with "
+                         "`trace-linux --wide`")
     cc.add_argument("trace", nargs="?")
     sc = sub.add_parser("scancmp",
                         help="compare last `boot --trace --scan N` with Linux's "

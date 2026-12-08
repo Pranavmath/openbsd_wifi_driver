@@ -437,10 +437,37 @@ then a light `./t bench` (~5 min, one round of each driver). Also `--scan 2`/`sc
    control, a no-op without HE trigger frames; rfkill, chanctx and MLO)
    is listed at rtwb_track_task. Light bench after step 5: 104/105 Mbps,
    0% loss, CFO's 250 ms mode active during the upload.
-2. 40/80 MHz: rtwb advertises VHT (80 MHz implied) and SGI80 but tunes
-   20 MHz and marks no channel 40/80-capable, so net80211 negotiates
-   20 MHz. That is safe, but wide home networks run at 20 MHz. Port the
-   bandwidth paths of set_channel and mark channels, or drop SGI80.
+2. 40/80 MHz: done (2026-12-08), except an on-air station test. The
+   set_channel bandwidth paths were already faithful ports; what was
+   missing was the glue. Channels get net80211's 40/80 MHz flags from
+   the world rules' maximum bandwidth. The HT capabilities gain
+   rtw89's 20/40 MHz, SGI40 and DSSS/CCK40 (MCS 32 is left out).
+   rtwb_bss_chan picks the BSS channel the way mac80211 does: the AP's
+   HT/VHT operation, both sides' capabilities, every subchannel
+   enabled. It does this at join, from the beacon, as mac80211 does
+   before auth; at association it rechecks against what net80211
+   negotiated. ic_updatechan retunes when the AP changes its HT width
+   and pushes the new bandwidth to RA (IEEE80211_RC_BW_CHANGED). RA
+   uses the channel width: MCS9 VHT mask, SGI40/SGI80, csi_bw.
+   Verification: `./t trace-linux --wide` (Linux monitor on 36 HT40+,
+   44 VHT80, 6 HT40+, then 1; vm/ref/traces/linux-wide.log) against
+   `./t boot --trace --monitor --wide`, which uses a RTWB_DEBUG-only
+   hook (link0 = 40 MHz, link1 = 80 MHz monitor; rtwb_monitor_width).
+   `./t chancmp --wide` shows the same kinds of difference as the
+   20 MHz chancmp (interrupt/ring bookkeeping, H2C counters, indirect
+   RF reads, Linux's periodic track writes, TSSI/thermal measurements).
+   With addresses that also differ at 20 MHz filtered out, nothing is
+   left except TSSI alignment noise, so the 40/80 MHz BB/RF/MAC/TX
+   power programming is Linux's write for write. Frames are received
+   on all three wide channels. Stanford is 20 MHz only, and the one
+   40 MHz AP nearby (GL-SFT1200-3af-5G, 36 HT40+) is WPA2. So the
+   station path (rtwb_bss_chan, RA at 40/80) is untested on air
+   until M5. Stanford connect, tracecheck and bench are unchanged
+   (103/103 Mbps, RA bw 20).
+   Observation (pre-existing, any width): in monitor mode we capture
+   ~1-2 frames/s on channel 36, while Linux counts ~100/s there
+   (2.4 GHz is fine, and so is station mode at 5 GHz). Worth a look
+   some time (monitor RX filter? FCS-error frames?).
 3. M5 (WPA2-PSK, hardware CCMP via rtw89 sec_cam), then M6.
 
 **Beacon loss:** the firmware reports 60 missed beacons (BCNFLTR_RPT);

@@ -59,6 +59,14 @@ int	rtwb_media_change(struct ifnet *);
 int	rtwb_init(struct ifnet *);
 void	rtwb_stop(struct ifnet *);
 void	rtwb_set_ieee_channel(struct rtwb_softc *, struct ieee80211_channel *);
+#ifdef RTWB_DEBUG
+void	rtwb_monitor_width(struct rtwb_softc *, struct rtwb_chan *);
+#endif
+void	rtwb_bss_chan(struct rtwb_softc *, struct ieee80211_node *, int,
+	    struct rtwb_chan *);
+int	rtwb_bss_rechan(struct rtwb_softc *);
+void	rtwb_updatechan(struct ieee80211com *);
+void	rtwb_chan_task(void *);
 int	rtwb_newstate(struct ieee80211com *, enum ieee80211_state, int);
 void	rtwb_newstate_task(void *);
 void	rtwb_scan(struct rtwb_softc *);
@@ -128,6 +136,7 @@ rtwb_attach(struct device *parent, struct device *self, void *aux)
 	task_set(&sc->sc_newstate_task, rtwb_newstate_task, sc);
 	task_set(&sc->sc_conf_tx_task, rtwb_conf_tx_task, sc);
 	task_set(&sc->sc_ba_task, rtwb_ba_task, sc);
+	task_set(&sc->sc_chan_task, rtwb_chan_task, sc);
 
 	/* Registers live in BAR 2 (rtw89_pci_setup_mapping). */
 	memtype = pci_mapreg_type(pa->pa_pc, pa->pa_tag, PCI_MAPREG_START + 0x08);
@@ -244,9 +253,9 @@ out:
  * receives only.
  *
  * The HT and VHT capabilities are rtw89's (rtw89_init_ht_cap,
- * rtw89_init_vht_cap) as far as net80211 has them, without HE. rtwb
- * tunes 20 MHz channels only, so the 40 MHz HT capabilities (20/40 MHz,
- * SGI 40, DSSS/CCK in 40 MHz, MCS 32) are left out.
+ * rtw89_init_vht_cap) as far as net80211 has them, without HE, and
+ * without MCS 32 (40 MHz duplicate), which net80211 would offer as a
+ * fixed media rate.
  */
 void
 rtwb_ifattach(struct rtwb_softc *sc)
@@ -272,7 +281,8 @@ rtwb_ifattach(struct rtwb_softc *sc)
 	 * the AP to sending one spatial stream.
 	 */
 	ic->ic_htcaps = IEEE80211_HTCAP_LDPC | IEEE80211_HTCAP_SGI20 |
-	    IEEE80211_HTCAP_TXSTBC | (1 << IEEE80211_HTCAP_RXSTBC_SHIFT) |
+	    IEEE80211_HTCAP_CBW20_40 | IEEE80211_HTCAP_DSSSCCK40 |
+	    IEEE80211_HTCAP_SGI40 | IEEE80211_HTCAP_TXSTBC | (1 << IEEE80211_HTCAP_RXSTBC_SHIFT) |
 	    IEEE80211_HTCAP_AMSDU7935 |
 	    (IEEE80211_HTCAP_SMPS_DIS << IEEE80211_HTCAP_SMPS_SHIFT);
 	ic->ic_htxcaps = 0;
@@ -326,6 +336,7 @@ rtwb_ifattach(struct rtwb_softc *sc)
 	ic->ic_recv_mgmt = rtwb_recv_mgmt;
 	ic->ic_updateedca = rtwb_updateedca;
 	ic->ic_updateslot = rtwb_updateslot;
+	ic->ic_updatechan = rtwb_updatechan;
 	ic->ic_ampdu_rx_start = rtwb_ampdu_rx_start;
 	ic->ic_ampdu_rx_stop = rtwb_ampdu_rx_stop;
 	ic->ic_ampdu_tx_start = rtwb_ampdu_tx_start;
@@ -433,8 +444,166 @@ rtwb_set_ieee_channel(struct rtwb_softc *sc, struct ieee80211_channel *c)
 	ch = ieee80211_chan2ieee(ic, c);
 	band = IEEE80211_IS_CHAN_2GHZ(c) ? RTW89_BAND_2G : RTW89_BAND_5G;
 	rtwb_chan_create(&chan, ch, ch, band, RTW89_CHANNEL_WIDTH_20);
+#ifdef RTWB_DEBUG
+	if (ic->ic_opmode == IEEE80211_M_MONITOR)
+		rtwb_monitor_width(sc, &chan);
+#endif
 	rtwb_set_channel(sc, &chan);
 	ic->ic_bss->ni_chan = c;
+}
+
+#ifdef RTWB_DEBUG
+/*
+ * Test hook for the wide channel paths, which mac80211 reaches with
+ * `iw set channel N HT40+' or `iw set freq F 80 C' in monitor mode and
+ * net80211 has no request for: with link0, monitor mode tunes 40 MHz
+ * channels (secondary channel above where that exists); with link1,
+ * 80 MHz channels. The flags take effect at the next channel change.
+ */
+void
+rtwb_monitor_width(struct rtwb_softc *sc, struct rtwb_chan *chan)
+{
+	struct ifnet *ifp = &sc->sc_ic.ic_if;
+	uint8_t pri = chan->primary_channel, center;
+
+	if ((ifp->if_flags & IFF_LINK1) && chan->band_type == RTW89_BAND_5G &&
+	    pri >= 36 && pri <= 161 && (pri < 64 || pri >= 100)) {
+		center = pri >= 149 ? 155 : (pri - 36) / 16 * 16 + 42;
+		rtwb_chan_create(chan, center, pri, chan->band_type,
+		    RTW89_CHANNEL_WIDTH_80);
+	} else if (ifp->if_flags & IFF_LINK0) {
+		if (chan->band_type == RTW89_BAND_2G)
+			center = pri <= 9 ? pri + 2 : pri - 2;
+		else
+			center = (pri / 4) % 2 ? pri + 2 : pri - 2;
+		rtwb_chan_create(chan, center, pri, chan->band_type,
+		    RTW89_CHANNEL_WIDTH_40);
+	}
+}
+#endif
+
+/* All 20 MHz channels of [lo, hi] (IEEE numbers) are enabled for width. */
+static int
+rtwb_chans_usable(struct ieee80211com *ic, u_int lo, u_int hi, int width)
+{
+	struct ieee80211_channel *c;
+	u_int ch;
+
+	if (lo < 1 || hi > IEEE80211_CHAN_MAX)
+		return 0;
+	for (ch = lo; ch <= hi; ch += 4) {
+		c = &ic->ic_channels[ch];
+		if (c->ic_flags == 0 ||
+		    (width >= 40 && !IEEE80211_CHAN_40MHZ_ALLOWED(c)) ||
+		    (width >= 80 && !IEEE80211_CHAN_80MHZ_ALLOWED(c)))
+			return 0;
+	}
+	return 1;
+}
+
+/*
+ * The BSS's channel as mac80211 chooses it (ieee80211_determine_chan_mode,
+ * downgraded until cfg80211_chandef_usable): the AP's operating width
+ * (HT and VHT Operation elements), as far as both sides support it and
+ * the channel list allows it. mac80211 tunes it before authentication;
+ * net80211 negotiates HT and VHT only on the association response, so
+ * before that (negotiated 0) HT and VHT are expected wherever the AP
+ * offers them and net80211 has them enabled, and rtwb_bss_assoc checks
+ * the outcome.
+ */
+void
+rtwb_bss_chan(struct rtwb_softc *sc, struct ieee80211_node *ni,
+    int negotiated, struct rtwb_chan *chan)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct ieee80211_channel *c = ni->ni_chan;
+	uint8_t pri, center, band, bw = RTW89_CHANNEL_WIDTH_20;
+	uint8_t sco;
+	int ht, vht;
+
+	pri = center = ieee80211_chan2ieee(ic, c);
+	band = IEEE80211_IS_CHAN_2GHZ(c) ? RTW89_BAND_2G : RTW89_BAND_5G;
+	if (negotiated) {
+		ht = (ni->ni_flags & IEEE80211_NODE_HT) != 0;
+		vht = (ni->ni_flags & IEEE80211_NODE_VHT) != 0;
+	} else {
+		ht = (ic->ic_flags & IEEE80211_F_HTON) &&
+		    ieee80211_node_supports_ht(ni);
+		vht = ht && (ic->ic_flags & IEEE80211_F_VHTON) &&
+		    IEEE80211_IS_CHAN_5GHZ(c) &&
+		    ieee80211_node_supports_vht(ni);
+	}
+
+	sco = ni->ni_htop0 & IEEE80211_HTOP0_SCO_MASK;
+	if (ht && IEEE80211_CHAN_40MHZ_ALLOWED(c) &&
+	    ieee80211_node_supports_ht_chan40(ni) &&
+	    (sco == IEEE80211_HTOP0_SCO_SCA || sco == IEEE80211_HTOP0_SCO_SCB)) {
+		center = sco == IEEE80211_HTOP0_SCO_SCA ? pri + 2 : pri - 2;
+		if (rtwb_chans_usable(ic, center - 2, center + 2, 40))
+			bw = RTW89_CHANNEL_WIDTH_40;
+		else
+			center = pri;
+	}
+	if (bw == RTW89_CHANNEL_WIDTH_40 && vht &&
+	    IEEE80211_CHAN_80MHZ_ALLOWED(c) &&
+	    ieee80211_node_supports_vht_chan80(ni)) {
+		uint8_t c80 = ni->ni_vht_chan_center_freq_idx0;
+
+		/* The primary channel must be one of the four. */
+		if ((pri + 2 == c80 || pri + 6 == c80 || pri == c80 + 2 ||
+		    pri == c80 + 6) &&
+		    rtwb_chans_usable(ic, c80 - 6, c80 + 6, 80)) {
+			center = c80;
+			bw = RTW89_CHANNEL_WIDTH_80;
+		}
+	}
+
+	rtwb_chan_create(chan, center, pri, band, bw);
+}
+
+/*
+ * The AP changed its HT operating width (net80211 compares each beacon's
+ * HT Operation element): mac80211 retunes the channel context (rtw89
+ * chanctx_ops_change: rtw89_set_channel) and updates the station's
+ * bandwidth for rate adaptation (IEEE80211_RC_BW_CHANGED).
+ */
+void
+rtwb_updatechan(struct ieee80211com *ic)
+{
+	struct rtwb_softc *sc = ic->ic_if.if_softc;
+
+	task_add(sc->sc_taskq, &sc->sc_chan_task);
+}
+
+void
+rtwb_chan_task(void *arg)
+{
+	struct rtwb_softc *sc = arg;
+	struct ieee80211com *ic = &sc->sc_ic;
+
+	rw_enter_write(&sc->sc_ioctl_rwl);
+	if ((ic->ic_if.if_flags & IFF_RUNNING) &&
+	    ic->ic_opmode == IEEE80211_M_STA &&
+	    ic->ic_state == IEEE80211_S_RUN && rtwb_bss_rechan(sc))
+		rtwb_phy_ra_bw_changed(sc);
+	rw_exit_write(&sc->sc_ioctl_rwl);
+}
+
+/* Retune if the BSS's channel changed; return whether it did. */
+int
+rtwb_bss_rechan(struct rtwb_softc *sc)
+{
+	struct rtwb_chan chan;
+
+	rtwb_bss_chan(sc, sc->sc_ic.ic_bss, 1, &chan);
+	if (chan.channel == sc->sc_chan.channel &&
+	    chan.band_width == sc->sc_chan.band_width)
+		return 0;
+	DPRINTF(("%s: BSS channel %u: center %u, bandwidth %u\n",
+	    DEVNAME(sc), chan.primary_channel, chan.channel,
+	    chan.band_width));
+	rtwb_set_channel(sc, &chan);
+	return 1;
 }
 
 /*
@@ -507,6 +676,7 @@ rtwb_stop(struct ifnet *ifp)
 	task_del(sc->sc_taskq, &sc->sc_newstate_task);
 	task_del(sc->sc_taskq, &sc->sc_conf_tx_task);
 	task_del(sc->sc_taskq, &sc->sc_ba_task);
+	task_del(sc->sc_taskq, &sc->sc_chan_task);
 	sc->sc_ba_start_tidmask = sc->sc_ba_stop_tidmask = 0;
 	sc->sc_txba_start_tidmask = sc->sc_txba_stop_tidmask = 0;
 	/* ieee80211_do_stop cancels a scan (rtw89_ops_cancel_hw_scan). */
@@ -542,6 +712,7 @@ rtwb_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg)
 	if (ic->ic_state == IEEE80211_S_RUN) {
 		task_del(sc->sc_taskq, &sc->sc_conf_tx_task);
 		task_del(sc->sc_taskq, &sc->sc_ba_task);
+		task_del(sc->sc_taskq, &sc->sc_chan_task);
 		sc->sc_ba_start_tidmask = sc->sc_ba_stop_tidmask = 0;
 		sc->sc_txba_start_tidmask = sc->sc_txba_stop_tidmask = 0;
 	}
@@ -634,7 +805,7 @@ rtwb_scan(struct rtwb_softc *sc)
 /*
  * Joining the chosen BSS (net80211 AUTH), what mac80211 has rtw89 do
  * before the authentication frame goes out: the channel context gets
- * the BSS channel (rtw89_set_channel, at 20 MHz here), the BSSID
+ * the BSS channel (rtw89_set_channel; rtwb_bss_chan), the BSSID
  * changes (rtw89_ops_link_info_changed, BSS_CHANGED_BSSID) and the AP
  * becomes a station (rtw89_ops_sta_add: rtw89_init_sta,
  * rtw89_core_sta_link_add). rtw89_reg_6ghz_recalc changes nothing
@@ -647,8 +818,10 @@ rtwb_bss_join(struct rtwb_softc *sc)
 	struct ieee80211_node *ni = ic->ic_bss;
 	struct rtwb_vif *vif = &sc->sc_vif;
 	struct rtwb_sta *sta = &sc->sc_sta;
+	struct rtwb_chan chan;
 
-	rtwb_set_ieee_channel(sc, ni->ni_chan);
+	rtwb_bss_chan(sc, ni, 0, &chan);
+	rtwb_set_channel(sc, &chan);
 
 	IEEE80211_ADDR_COPY(vif->bssid, ni->ni_bssid);
 	IEEE80211_ADDR_COPY(vif->bssid_cam.bssid, vif->bssid);
@@ -702,7 +875,8 @@ rtwb_sta_set_caps(struct rtwb_softc *sc, struct ieee80211_node *ni)
 	sta->vht = (ni->ni_flags & IEEE80211_NODE_VHT) != 0;
 	if (sta->vht) {
 		own = ic->ic_vhtcaps;
-		sta->vht_cap = ni->ni_vhtcaps & IEEE80211_VHTCAP_RX_LDPC;
+		sta->vht_cap = ni->ni_vhtcaps & (IEEE80211_VHTCAP_RX_LDPC |
+		    (own & IEEE80211_VHTCAP_SGI80));
 		if (own & IEEE80211_VHTCAP_SU_BEAMFORMEE)
 			sta->vht_cap |= ni->ni_vhtcaps &
 			    (IEEE80211_VHTCAP_SU_BEAMFORMER |
@@ -779,6 +953,7 @@ rtwb_bss_assoc(struct rtwb_softc *sc)
 	int error;
 
 	rtwb_sta_set_caps(sc, ni);
+	rtwb_bss_rechan(sc);	/* as negotiated; rtwb_bss_join expected */
 	vif->aid = ni->ni_associd & 0x7ff;	/* as mac80211 keeps it */
 	vif->dtim_period = ni->ni_dtimperiod;
 

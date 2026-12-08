@@ -2,7 +2,8 @@
 
 Both traces come from the same channel sequence: `./t boot --trace
 --monitor` and `./t trace-linux --monitor` (up, then channels 36, 6, 36, 1,
-down). Segments:
+down), or with --wide on both, 40 and 80 MHz channels (up, then 36 HT40+,
+44 at 80 MHz, 6 HT40+, 1). Segments:
 
     vif   = [first R_AX_PORT_CFG_P0 write after the interface's power-on,
              start of the first set_channel)
@@ -28,6 +29,7 @@ R_PWR = 0xaf
 # Linux segment index for each of ours: up (ch1), 36, 6, 36, 1.
 LINUX_FOR_OURS = [0, 2, 4, 6, 8]
 LABELS = ["up ch1", "ch36", "ch6", "ch36 again", "ch1"]
+WIDE_LABELS = ["up ch1", "ch36 HT40+", "ch44 VHT80", "ch6 HT40+", "ch1"]
 
 
 def _is_w(op, off, val=None):
@@ -59,7 +61,7 @@ def vif_segment(ops, chan_start):
     return (s, chan_start)
 
 
-def compare(linux, ours, which, verbose):
+def compare(linux, ours, which, verbose, labels=LABELS):
     names = regnames.load()
     lops = list(trace.parse(linux))
     oops = list(trace.parse(ours))
@@ -72,5 +74,5 @@ def compare(linux, ours, which, verbose):
     for k, lk in enumerate(LINUX_FOR_OURS):
         if which not in (None, str(k)) or k >= len(osegs):
             continue
-        _compare(names, f"set_channel {k} ({LABELS[k]})", lops, lsegs[lk],
+        _compare(names, f"set_channel {k} ({labels[k]})", lops, lsegs[lk],
                  oops, osegs[k], verbose)

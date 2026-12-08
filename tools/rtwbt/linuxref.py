@@ -75,6 +75,32 @@ ip link set wlan0 down
 sleep 1
 """
 
+# Monitor mode on 40 and 80 MHz channels, nothing transmitted: the
+# bandwidth paths of set_channel. `./t boot --monitor --wide` runs the same
+# sequence: 36 HT40+, 44 at 80 MHz (center 42), 6 HT40+, then 1 at 20 MHz.
+WIDE_SCRIPT = r"""
+mark() {
+	echo "RTWB-STAGE $1"
+	dd if=/sys/bus/pci/devices/0000:01:00.0/config of=/dev/null bs=1 skip=3 \
+	    count=1 2>/dev/null
+}
+rx() { echo "RTWB: rx_packets $(cat /sys/class/net/wlan0/statistics/rx_packets)"; }
+iw dev wlan0 set type monitor
+mark up
+ip link set wlan0 up
+sleep 2
+for c in "channel 36 HT40+" "freq 5220 80 5210" "channel 6 HT40+" "channel 1"; do
+	mark "$c"
+	iw dev wlan0 set $c
+	rx
+	sleep 5
+	rx
+done
+mark down
+ip link set wlan0 down
+sleep 1
+"""
+
 # Kernel probes recording the contents of every H2C rtw89 sends (firmware
 # download excluded) and every C2H it receives, in order, in the ftrace
 # buffer; stage markers go there too. The buffer is printed to the console

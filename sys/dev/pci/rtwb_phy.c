@@ -926,7 +926,8 @@ rtwb_sta_has_beamformer_cap(const struct rtwb_sta *sta)
 /*
  * rtw89_phy_ra_sta_update for a station without HE or EHT. No bitrate
  * mask is ever configured (use_cfg_mask, rate_pattern), there is no P2P,
- * and the station uses the channel's bandwidth: 20 MHz.
+ * and the station's bandwidth is the channel's: rtwb_bss_chan chooses
+ * it from what both sides support, which mac80211 keeps per station.
  */
 static void
 rtwb_phy_ra_sta_update(struct rtwb_softc *sc, int csi)
@@ -943,6 +944,7 @@ rtwb_phy_ra_sta_update(struct rtwb_softc *sc, int csi)
 	struct rtwb_ra_info *ra = &sta->ra;
 	const uint64_t *high_rate_masks = rtwb_ra_mask_ht_rates;
 	uint8_t rssi = sta->avg_rssi >> 10;	/* ewma_rssi_read */
+	uint8_t bw = sc->sc_chan.band_width;
 	uint64_t ra_mask = 0, ra_mask_bak, mask;
 	uint8_t mode = 0, csi_mode = RTW89_RA_RPT_MODE_LEGACY;
 	uint8_t stbc_en = 0, ldpc_en = 0;
@@ -954,7 +956,12 @@ rtwb_phy_ra_sta_update(struct rtwb_softc *sc, int csi)
 		mode |= RTW89_RA_MODE_VHT;
 		csi_mode = RTW89_RA_RPT_MODE_VHT;
 		/* MCS9 (non-20MHz), MCS8, MCS7 */
-		ra_mask |= rtwb_phy_get_mcs_ra_mask(sta->vht_rx_mcs_map, 8, 1);
+		if (bw == RTW89_CHANNEL_WIDTH_20)
+			ra_mask |= rtwb_phy_get_mcs_ra_mask(sta->vht_rx_mcs_map,
+			    8, 1);
+		else
+			ra_mask |= rtwb_phy_get_mcs_ra_mask(sta->vht_rx_mcs_map,
+			    9, 1);
 		high_rate_masks = rtwb_ra_mask_vht_rates;
 		if (sta->vht_cap & IEEE80211_VHTCAP_RX_STBC_SS_MASK)
 			stbc_en = 1;
@@ -1005,10 +1012,20 @@ rtwb_phy_ra_sta_update(struct rtwb_softc *sc, int csi)
 
 	ra_mask = rtwb_phy_ra_mask_recover(ra_mask, ra_mask_bak);
 
-	/* IEEE80211_STA_RX_BW_20 */
-	sgi = sta->ht && (sta->ht_cap & IEEE80211_HTCAP_SGI20);
+	switch (bw) {
+	case RTW89_CHANNEL_WIDTH_80:
+		sgi = sta->vht && (sta->vht_cap & IEEE80211_VHTCAP_SGI80);
+		break;
+	case RTW89_CHANNEL_WIDTH_40:
+		sgi = sta->ht && (sta->ht_cap & IEEE80211_HTCAP_SGI40);
+		break;
+	default:
+		bw = RTW89_CHANNEL_WIDTH_20;
+		sgi = sta->ht && (sta->ht_cap & IEEE80211_HTCAP_SGI20);
+		break;
+	}
 
-	ra->bw_cap = RTW89_CHANNEL_WIDTH_20;
+	ra->bw_cap = bw;
 	ra->mode_ctrl = mode;
 	ra->macid = sta->mac_id;
 	ra->stbc_cap = stbc_en;
@@ -1025,7 +1042,7 @@ rtwb_phy_ra_sta_update(struct rtwb_softc *sc, int csi)
 	ra->ra_csi_rate_en = 1;
 	ra->cr_tbl_sel = 0;
 	ra->band_num = sc->sc_vif.phy_idx;
-	ra->csi_bw = RTW89_CHANNEL_WIDTH_20;
+	ra->csi_bw = bw;
 	ra->csi_gi_ltf = RTW89_GILTF_LGI_4XHE32;
 	ra->csi_mcs_ss_idx = 5;
 	ra->csi_mode = csi_mode;
@@ -1074,6 +1091,24 @@ rtwb_phy_ra_update(struct rtwb_softc *sc)
 
 	rtwb_phy_ra_sta_update(sc, 0);
 	ra->upd_mask = 1;
+	rtwb_fw_h2c_ra(sc, ra, 0);
+}
+
+/*
+ * rtw89_phy_ra_update_sta with IEEE80211_RC_BW_CHANGED: the station's
+ * bandwidth changed with the channel's.
+ */
+void
+rtwb_phy_ra_bw_changed(struct rtwb_softc *sc)
+{
+	struct rtwb_sta *sta = &sc->sc_sta;
+	struct rtwb_ra_info *ra = &sta->ra;
+
+	if (!sta->assoc)
+		return;
+
+	rtwb_phy_ra_sta_update(sc, 0);
+	ra->upd_bw_nss_mask = 1;
 	rtwb_fw_h2c_ra(sc, ra, 0);
 }
 
