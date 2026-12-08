@@ -17,16 +17,14 @@
  */
 
 /*
- * TX power: tables from the firmware file's TXPWR elements, regulatory
- * selection and the per-channel TX power registers (rtw89 fw.c
- * rtw89_load_rfe_data_from_fw, regd.c, phy.c rtw89_phy_set_txpwr_*,
- * rtw8852b_common.c __rtw8852bx_set_txpwr).
+ * TX power: tables from the firmware file's TXPWR elements and the
+ * per-channel TX power registers (rtw89 fw.c rtw89_load_rfe_data_from_fw,
+ * phy.c rtw89_phy_set_txpwr_*, rtw8852b_common.c __rtw8852bx_set_txpwr).
  *
  * Every value programmed is the minimum of the regulatory limit for the
  * channel, the SAR limit and the TPE constraint, exactly as rtw89
- * computes it. rtwb has no regulatory stack and no SAR source: the
- * regulation comes from the country programmed in the efuse, else the
- * worldwide (WW) one, which is what rtw89 uses until a country is set.
+ * computes it. The regulation comes from rtwb_regd.c, the SAR limit from
+ * rtwb_sar.c.
  */
 
 #include <sys/param.h>
@@ -55,8 +53,6 @@
 #define RTWB_TXPWR_FACTOR_BB	3
 #define RTWB_TXPWR_FACTOR_RF	2
 #define RTWB_TXPWR_FACTOR_MAC	1
-
-#define RTWB_SAR_TXPWR_MAC_MAX	63	/* RTW89_SAR_TXPWR_MAC_MAX */
 
 /* Firmware TXPWR element entries (fw.h), little-endian, packed. */
 struct rtwb_fw_txpwr_byrate_entry {
@@ -124,18 +120,6 @@ struct rtwb_rate_desc {			/* struct rtw89_rate_desc */
 	uint8_t		rs;
 	uint8_t		ofdma;
 	uint8_t		idx;
-};
-
-struct rtwb_sar_parm {			/* struct rtw89_sar_parm */
-	uint32_t	center_freq;
-	uint8_t		ntx;
-	int		force_path;
-	int		path;
-};
-
-/* rtw89_ww_regd */
-static const struct rtwb_regd rtwb_ww_regd = {
-	"00", { RTW89_WW, RTW89_WW, RTW89_WW }
 };
 
 /* rtw89_rs_idx_num_ax / rtw89_rs_nss_num_ax */
@@ -400,35 +384,15 @@ rtwb_txpwr_load_tx_shape_lmt(struct rtwb_txpwr_info *txp)
 	}
 }
 
-/* rtw89_regd_find_reg_by_name */
-static const struct rtwb_regd *
-rtwb_regd_find_reg_by_name(struct rtwb_txpwr_info *txp, const char *alpha2)
-{
-	u_int i;
-
-	for (i = 0; i < txp->regd_nr; i++) {
-		if (memcmp(txp->regd_map[i].alpha2, alpha2, 2) == 0)
-			return &txp->regd_map[i];
-	}
-	return &rtwb_ww_regd;
-}
-
 /*
- * rtw89_core_setup_rfe_parms (rtw89_load_rfe_data_from_fw) and the
- * regulatory setup (rtw89_regd_setup, rtw89_regd_init_hint).
- *
- * rtw89 takes a country programmed in the efuse; otherwise it follows
- * the wireless stack, which starts at the world domain "00" and maps to
- * rtw89_ww_regd. rtwb has no stack country, so it stays there.
- *
- * The TX shape RU limits are not expanded: only the 8852C/BE chips read
- * them. DA limits are never taken (see rtwb_fw_elm_handle).
+ * rtw89_core_setup_rfe_parms (rtw89_load_rfe_data_from_fw). The TX shape
+ * RU limits are not expanded: only the 8852C/BE chips read them. DA
+ * limits are never taken (see rtwb_fw_elm_handle).
  */
 int
 rtwb_txpwr_init(struct rtwb_softc *sc)
 {
 	struct rtwb_txpwr_info *txp = sc->sc_txpwr;
-	const uint8_t *cc = sc->sc_efuse.country_code;
 
 	rtwb_txpwr_load_byrate(txp);
 	rtwb_txpwr_load_lmt_2ghz(txp);
@@ -436,49 +400,7 @@ rtwb_txpwr_init(struct rtwb_softc *sc)
 	rtwb_txpwr_load_lmt_ru_2ghz(txp);
 	rtwb_txpwr_load_lmt_ru_5ghz(txp);
 	rtwb_txpwr_load_tx_shape_lmt(txp);
-
-	/*
-	 * rtw89_regd_setup_reg_rules: a PCIe device follows ETSI limits for
-	 * the UK unless the ACPI DSM REG_RULES_EN function says otherwise;
-	 * rtwb evaluates no ACPI methods.
-	 */
-	txp->txpwr_uk_follow_etsi = 1;
-	txp->regd = rtwb_regd_find_reg_by_name(txp, (const char *)cc);
-
-	DPRINTF(("%s: efuse country %02x%02x, regulatory %s: 2G %u, 5G %u\n",
-	    DEVNAME(sc), cc[0], cc[1], txp->regd->alpha2,
-	    txp->regd->txpwr_regd[RTW89_BAND_2G],
-	    txp->regd->txpwr_regd[RTW89_BAND_5G]));
 	return 0;
-}
-
-/* rtw89_regd_get */
-static uint8_t
-rtwb_regd_get(struct rtwb_softc *sc, uint8_t band)
-{
-	struct rtwb_txpwr_info *txp = sc->sc_txpwr;
-	uint8_t txpwr_regd = txp->regd->txpwr_regd[band];
-
-	if (txp->txpwr_uk_follow_etsi && txpwr_regd == RTW89_UK)
-		return RTW89_ETSI;
-
-	return txpwr_regd;
-}
-
-/*
- * rtw89_query_sar. rtwb has no SAR source (RTW89_SAR_SOURCE_NONE), so
- * nothing is limited here. This is where a platform SAR limit plugs in:
- * on bare metal rtw89 reads the ACPI RWRD/RWSI/RWGS methods of the
- * card's node (rtw89_sar_cfg_acpi; see tools/rtwbt/sarssdt.py) and
- * returns, in MAC units, the per-subband limit of the selected table and
- * regulation for sar_parm->center_freq (per path with support_sar_by_ant,
- * with the 2TX downgrade for sar_parm->ntx).
- */
-static int8_t
-rtwb_txpwr_query_sar(struct rtwb_softc *sc,
-    const struct rtwb_sar_parm *sar_parm)
-{
-	return RTWB_SAR_TXPWR_MAC_MAX;
 }
 
 /*
@@ -562,7 +484,7 @@ rtwb_txpwr_read_limit(struct rtwb_softc *sc, uint8_t band, uint8_t bw,
 	}
 
 	lmt = rtwb_txpwr_rf_to_mac(lmt);
-	sar = rtwb_txpwr_query_sar(sc, &sar_parm);
+	sar = rtwb_sar_query(sc, &sar_parm);
 	cstr = rtwb_txpwr_tpe_constraint(band);
 
 	return MIN(MIN(lmt, sar), cstr);
@@ -712,7 +634,7 @@ rtwb_txpwr_read_limit_ru(struct rtwb_softc *sc, uint8_t band, uint8_t ru,
 	}
 
 	lmt_ru = rtwb_txpwr_rf_to_mac(lmt_ru);
-	sar = rtwb_txpwr_query_sar(sc, &sar_parm);
+	sar = rtwb_sar_query(sc, &sar_parm);
 	cstr = rtwb_txpwr_tpe_constraint(band);
 
 	return MIN(MIN(lmt_ru, sar), cstr);
@@ -959,10 +881,10 @@ rtwb_txpwr_get_sar_diff(struct rtwb_softc *sc, const struct rtwb_chan *chan)
 	int16_t sar_bb_a, sar_bb_b;
 
 	sar_parm.path = RF_PATH_A;
-	sar_bb_a = rtwb_txpwr_mac_to_bb(rtwb_txpwr_query_sar(sc, &sar_parm));
+	sar_bb_a = rtwb_txpwr_mac_to_bb(rtwb_sar_query(sc, &sar_parm));
 
 	sar_parm.path = RF_PATH_B;
-	sar_bb_b = rtwb_txpwr_mac_to_bb(rtwb_txpwr_query_sar(sc, &sar_parm));
+	sar_bb_b = rtwb_txpwr_mac_to_bb(rtwb_sar_query(sc, &sar_parm));
 
 	return sar_bb_a - sar_bb_b;
 }
@@ -987,4 +909,18 @@ rtwb_txpwr_set(struct rtwb_softc *sc, const struct rtwb_chan *chan)
 	rtwb_txpwr_set_limit(sc, chan);
 	rtwb_txpwr_set_limit_ru(sc, chan);
 	rtwb_txpwr_set_diff(sc, chan);
+}
+
+/*
+ * rtw89_core_set_chip_txpwr: set the TX power again for the current
+ * channel after the regulation or the SAR limit changed, if the channel
+ * is in use (rtw89_get_entity_state).
+ */
+void
+rtwb_core_set_chip_txpwr(struct rtwb_softc *sc)
+{
+	if (!(sc->sc_flags & RTWB_F_RUNNING) || !sc->sc_entity_active)
+		return;
+
+	rtwb_txpwr_set(sc, &sc->sc_chan);
 }

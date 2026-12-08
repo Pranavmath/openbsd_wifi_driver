@@ -16,7 +16,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, "vm", "ref", "linux", "drivers", "net", "wireless",
                    "realtek", "rtw89")
 HEADERS = ["reg.h", "pci.h", "mac.h", "txrx.h", "fw.h", "core.h", "phy.h",
-           "efuse.h", "cam.h", "rtw8852b_common.h", "rtw8852b.h", "coex.h", "coex.c"]
+           "efuse.h", "cam.h", "rtw8852b_common.h", "rtw8852b.h", "coex.h", "coex.c",
+           "acpi.h", "sar.h"]
 DRV = os.path.join(ROOT, "sys", "dev", "pci")
 OUT = os.path.join(DRV, "if_rtwbreg.h")
 
@@ -26,7 +27,8 @@ DEFINE = re.compile(r"^#define\s+((?:__)?[A-Z][A-Z0-9_]+)\s+(.+?)\s*$")
 ENUMVAL = re.compile(r"^\s+((?:__)?[A-Z][A-Z0-9_]+)\s*=\s*([^,/]+?)\s*(?:,|/|$)")
 ENUMIMPL = re.compile(r"^\s+((?:__)?[A-Z][A-Z0-9_]+)\s*(?:,|/|$)")
 # Function-like macros and things we provide ourselves.
-PROVIDED = {"BIT", "GENMASK", "BIT_ULL", "GENMASK_ULL"}
+PROVIDED = {"BIT", "GENMASK", "BIT_ULL", "GENMASK_ULL", "S16_MAX", "S16_MIN",
+            "U8_MAX"}
 
 HEADER = """\
 /*	$OpenBSD$	*/
@@ -70,6 +72,9 @@ HEADER = """\
 
 #define BIT(n)			(1U << (n))
 #define GENMASK(h, l)		(((~0U) >> (31 - (h))) & ((~0U) << (l)))
+#define S16_MAX			INT16_MAX
+#define S16_MIN			INT16_MIN
+#define U8_MAX			UINT8_MAX
 
 """
 

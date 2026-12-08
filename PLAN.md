@@ -289,14 +289,15 @@ multi-line macros and implicitly numbered enums.
 - TX power registers (byrate, limits, RU limits, txpwr_diff) are
   identical to Linux's on every channel compared (regulatory domain WW,
   same as Linux in the VM).
+- Done since: ACPI SAR (rtwb_sar.c: RWRD/RWSI/RWGS of the card's node,
+  injected into the test VMs by tools/rtwbt/sarssdt.py; 19/15 dBm caps
+  as on bare metal), regulatory selection (rtwb_regd.c: efuse country,
+  else the AP's Country element after association via an
+  ic_recv_mgmt hook, back to world on disconnect) and the channel list
+  derived from cfg80211's world domain. With regd forced to US on ch36
+  (temporary hook), the limit registers equal Linux's post-association
+  values, with SAR (0x1e) and without (0x27).
 - Before anything transmits:
-  1. ACPI SAR. The laptop's ACPI (\_SB_.PC00.RP03.PXSX RWRD/RWSI/RWGS)
-     caps TX at 19 dBm (2.4 GHz) / 15 dBm (5 GHz) under bare-metal
-     Linux. Port rtw89's ACPI SAR path. Inject the same methods into the
-     test VMs (tools/rtwbt/sarssdt.py) so the Linux reference applies
-     them too.
-  2. Channel list and passive flags derived from the source
-     (cfg80211/rtw89 regulatory), not from memory.
   3. TSSI alignment (`_tssi_alimentk`): rtw89 runs it on every channel
      switch and it sends PMAC test packets, so it was deferred while
      the driver was receive-only.

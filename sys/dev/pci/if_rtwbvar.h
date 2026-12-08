@@ -749,8 +749,9 @@ enum rtwb_txpwr_conf_idx {
 
 /*
  * Regulatory mapping of a country (struct rtw89_regd). The TAS/DAG
- * function bits are only consulted by ACPI-driven policies, which rtwb
- * does not evaluate, so they are not kept.
+ * function bits are only consulted by the TAS and antenna gain policies,
+ * neither of which applies to the 8852B here (see rtwb_regd.c), so they
+ * are not kept.
  */
 struct rtwb_regd {
 	char		alpha2[3];
@@ -782,6 +783,7 @@ struct rtwb_txpwr_info {
 
 	/* struct rtw89_regulatory_info */
 	const struct rtwb_regd *regd;
+	int		programmed;	/* country from the efuse */
 	int		txpwr_uk_follow_etsi;
 
 	struct rtwb_txpwr_byrate byr[RTW89_BAND_NUM][RTW89_BYR_BW_NUM];
@@ -816,6 +818,44 @@ struct rtwb_stats {
 	uint32_t	c2h_drop;	/* received while not running */
 };
 
+/*
+ * SAR limits from the platform's ACPI tables (struct rtw89_sar_cfg_acpi
+ * and its parts), in units of 1/8 dBm (TXPWR_FACTOR_OF_RTW89_ACPI_SAR).
+ */
+struct rtwb_sar_entry {			/* rtw89_sar_entry_from_acpi */
+	int16_t		v[NUM_OF_RTW89_ACPI_SAR_SUBBAND]
+			    [NUM_OF_RTW89_ACPI_SAR_RF_PATH];
+};
+
+struct rtwb_sar_table {			/* rtw89_sar_table_from_acpi */
+	struct rtwb_sar_entry entries[RTW89_REGD_NUM];
+};
+
+struct rtwb_sar_indicator {		/* rtw89_sar_indicator_from_acpi */
+	int		enable_sync;
+	u_int		fields;
+	uint8_t		(*rfpath_to_antidx)(uint8_t);
+	uint8_t		tblsel[NUM_OF_RTW89_ACPI_SAR_RF_PATH];
+};
+
+struct rtwb_sar_cfg_acpi {
+	uint8_t		downgrade_2tx;
+	u_int		valid_num;
+	struct rtwb_sar_table tables[MAX_NUM_OF_RTW89_ACPI_SAR_TBL];
+	struct rtwb_sar_indicator indicator;
+};
+
+struct rtwb_sar_parm {			/* struct rtw89_sar_parm */
+	uint32_t	center_freq;
+	uint8_t		ntx;
+	int		force_path;
+	int		path;
+};
+
+struct aml_node;
+
+#define RTWB_TRACK_WORK_PERIOD	2	/* seconds, RTW89_TRACK_WORK_PERIOD */
+
 struct rtwb_softc {
 	struct device		sc_dev;
 	struct ieee80211com	sc_ic;
@@ -846,6 +886,21 @@ struct rtwb_softc {
 	/* C2H events handled in process context (rtwdev->c2h_work). */
 	struct mbuf_queue	sc_c2h_queue;
 	struct task		sc_c2h_task;
+
+	/*
+	 * Work that takes sc_ioctl_rwl runs on its own task queue, so that
+	 * waiting for the lock never stalls systq (rtwb_core_stop waits for
+	 * sc_c2h_task there with the lock held).
+	 */
+	struct taskq		*sc_taskq;
+	struct timeout		sc_track_to;
+	struct task		sc_track_task;	/* rtwdev->track_work */
+	struct task		sc_regd_task;	/* cfg80211 regulatory hints */
+	char			sc_regd_hint[3];	/* country for regd_task */
+	int			sc_bss_country_done;	/* country IE looked at */
+	void			(*sc_recv_mgmt)(struct ieee80211com *,
+				    struct mbuf *, struct ieee80211_node *,
+				    struct ieee80211_rxinfo *, int);
 
 	struct rtwb_stats	sc_stats;
 
@@ -881,6 +936,8 @@ struct rtwb_softc {
 	struct rtwb_chan_rcd	sc_chan_rcd;
 	int			sc_entity_active;	/* PHY_0 entity state */
 	struct rtwb_txpwr_info	*sc_txpwr;	/* rtwb_txpwr.c */
+	struct aml_node		*sc_acpi_node;	/* ACPI_HANDLE(rtwdev->dev) */
+	struct rtwb_sar_cfg_acpi *sc_sar;	/* NULL: RTW89_SAR_SOURCE_NONE */
 	struct rtwb_rx_info	*sc_rxinfo;	/* rtwb_rx.c */
 
 	/* Efuse-derived PHY calibration (rtwb_efuse.c) */
@@ -1200,6 +1257,21 @@ void	rtwb_set_channel(struct rtwb_softc *, const struct rtwb_chan *);
 int	rtwb_txpwr_init(struct rtwb_softc *);
 void	rtwb_txpwr_free(struct rtwb_softc *);
 void	rtwb_txpwr_set(struct rtwb_softc *, const struct rtwb_chan *);
+void	rtwb_core_set_chip_txpwr(struct rtwb_softc *);
+
+/* rtwb_regd.c */
+void	rtwb_regd_init(struct rtwb_softc *);
+uint8_t	rtwb_regd_get(struct rtwb_softc *, uint8_t);
+const char *rtwb_regd_get_string(uint8_t);
+void	rtwb_regd_setup_channels(struct rtwb_softc *);
+void	rtwb_regd_hint_country_ie(struct rtwb_softc *, const uint8_t *);
+void	rtwb_regd_hint_disconnect(struct rtwb_softc *);
+void	rtwb_regd_task(void *);
+
+/* rtwb_sar.c */
+void	rtwb_sar_init(struct rtwb_softc *);
+int8_t	rtwb_sar_query(struct rtwb_softc *, const struct rtwb_sar_parm *);
+int	rtwb_sar_track(struct rtwb_softc *);
 
 /* rtwb_efuse.c */
 int	rtwb_efuse_read_fw_secure(struct rtwb_softc *);

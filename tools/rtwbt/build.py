@@ -55,9 +55,11 @@ def check():
     if not os.path.islink(machine):
         os.makedirs(inc, exist_ok=True)
         os.symlink(os.path.join(obsd, "arch", "amd64", "include"), machine)
-    # config(8) generates the pseudo-device counts; GENERIC has bpfilter.
-    with open(os.path.join(inc, "bpfilter.h"), "w") as f:
-        f.write("#define NBPFILTER 1\n")
+    # config(8) generates the device counts; GENERIC has all of these.
+    for name, count in (("bpfilter", "NBPFILTER"), ("acpi", "NACPI"),
+                        ("acpipwrres", "NACPIPWRRES")):
+        with open(os.path.join(inc, f"{name}.h"), "w") as f:
+            f.write(f"#define {count} 1\n")
     drv = os.path.join(config.ROOT, "sys", "dev", "pci")
     srcs = sorted(os.path.join(drv, f) for f in os.listdir(drv)
                   if f.endswith(".c") and "rtwb" in f)

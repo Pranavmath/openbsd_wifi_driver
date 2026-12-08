@@ -60,6 +60,10 @@ int	rtwb_init(struct ifnet *);
 void	rtwb_stop(struct ifnet *);
 void	rtwb_set_ieee_channel(struct rtwb_softc *, struct ieee80211_channel *);
 int	rtwb_newstate(struct ieee80211com *, enum ieee80211_state, int);
+void	rtwb_recv_mgmt(struct ieee80211com *, struct mbuf *,
+	    struct ieee80211_node *, struct ieee80211_rxinfo *, int);
+void	rtwb_track_timeout(void *);
+void	rtwb_track_task(void *);
 int	rtwb_core_start(struct rtwb_softc *);
 void	rtwb_core_stop(struct rtwb_softc *);
 
@@ -96,6 +100,9 @@ rtwb_attach(struct device *parent, struct device *self, void *aux)
 	rw_init(&sc->sc_ioctl_rwl, "rtwbioc");
 	mq_init(&sc->sc_c2h_queue, RTWB_RXBD_NUM, IPL_NET);
 	task_set(&sc->sc_c2h_task, rtwb_fw_c2h_work, sc);
+	timeout_set(&sc->sc_track_to, rtwb_track_timeout, sc);
+	task_set(&sc->sc_track_task, rtwb_track_task, sc);
+	task_set(&sc->sc_regd_task, rtwb_regd_task, sc);
 
 	/* Registers live in BAR 2 (rtw89_pci_setup_mapping). */
 	memtype = pci_mapreg_type(pa->pa_pc, pa->pa_tag, PCI_MAPREG_START + 0x08);
@@ -131,11 +138,18 @@ rtwb_attach(struct device *parent, struct device *self, void *aux)
 	printf(": %s\n", intrstr);
 	rtwb_pci_config_intr_mask(sc);
 
+	sc->sc_taskq = taskq_create(DEVNAME(sc), 1, IPL_NET, 0);
+	if (sc->sc_taskq == NULL) {
+		printf("%s: can't create task queue\n", DEVNAME(sc));
+		return;
+	}
+
 	/* rtw89_core_init */
 	sc->sc_rx_fltr = DEFAULT_AX_RX_FLTR;
 	/* rtw89_entity_init: rtw89_config_default_chandef */
 	rtwb_chan_create(&sc->sc_chan, 1, 1, RTW89_BAND_2G,
 	    RTW89_CHANNEL_WIDTH_20);
+	rtwb_sar_init(sc);
 
 	/* rtw89_pci_setup_resource: DMA rings are allocated once, here. */
 	if (rtwb_pci_alloc(sc) != 0)
@@ -178,6 +192,9 @@ rtwb_attachhook(struct device *self)
 		error = rtwb_fw_recognize_elements(sc);
 	if (error == 0)
 		error = rtwb_txpwr_init(sc);
+	/* rtw89_core_register_hw: rtw89_regd_setup, rtw89_regd_init_hint */
+	if (error == 0)
+		rtwb_regd_init(sc);
 
 out:
 	rtwb_mac_pwr_off(sc);
@@ -198,18 +215,6 @@ out:
 }
 
 /*
- * The 20 MHz channels of rtw89 (rtw89_channels_2ghz/5ghz, without 6 GHz)
- * that the world regulatory domain (cfg80211's "00", which rtw89 runs
- * with when no country is set) enables. All but 2.4 GHz channels 1-11
- * are passive there (NO-IR); channel 14 is not enabled for OFDM.
- */
-static const uint8_t rtwb_chans_5g[] = {
-	36, 40, 44, 48, 52, 56, 60, 64,
-	100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144,
-	149, 153, 157, 161, 165
-};
-
-/*
  * Network interface. Capabilities are kept minimal until transmission
  * exists: no HT/VHT, no crypto; monitor mode receives only.
  */
@@ -218,7 +223,6 @@ rtwb_ifattach(struct rtwb_softc *sc)
 {
 	struct ieee80211com *ic = &sc->sc_ic;
 	struct ifnet *ifp = &ic->ic_if;
-	int i, chan;
 
 	ic->ic_phytype = IEEE80211_T_OFDM;
 	ic->ic_opmode = IEEE80211_M_STA;
@@ -231,22 +235,7 @@ rtwb_ifattach(struct rtwb_softc *sc)
 	ic->ic_sup_rates[IEEE80211_MODE_11B] = ieee80211_std_rateset_11b;
 	ic->ic_sup_rates[IEEE80211_MODE_11G] = ieee80211_std_rateset_11g;
 
-	for (chan = 1; chan <= 13; chan++) {
-		ic->ic_channels[chan].ic_freq =
-		    ieee80211_ieee2mhz(chan, IEEE80211_CHAN_2GHZ);
-		ic->ic_channels[chan].ic_flags = IEEE80211_CHAN_B |
-		    IEEE80211_CHAN_G;
-		if (chan > 11)
-			ic->ic_channels[chan].ic_flags |=
-			    IEEE80211_CHAN_PASSIVE;
-	}
-	for (i = 0; i < nitems(rtwb_chans_5g); i++) {
-		chan = rtwb_chans_5g[i];
-		ic->ic_channels[chan].ic_freq =
-		    ieee80211_ieee2mhz(chan, IEEE80211_CHAN_5GHZ);
-		ic->ic_channels[chan].ic_flags = IEEE80211_CHAN_A |
-		    IEEE80211_CHAN_PASSIVE;
-	}
+	rtwb_regd_setup_channels(sc);
 
 	ifp->if_softc = sc;
 	ifp->if_flags = IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST;
@@ -259,6 +248,8 @@ rtwb_ifattach(struct rtwb_softc *sc)
 	rtwb_rx_attach(sc);
 	sc->sc_newstate = ic->ic_newstate;
 	ic->ic_newstate = rtwb_newstate;
+	sc->sc_recv_mgmt = ic->ic_recv_mgmt;
+	ic->ic_recv_mgmt = rtwb_recv_mgmt;
 	ieee80211_media_init(ifp, rtwb_media_change, ieee80211_media_status);
 	sc->sc_flags |= RTWB_F_ATTACHED;
 }
@@ -435,6 +426,9 @@ rtwb_stop(struct ifnet *ifp)
 
 	ifp->if_flags &= ~IFF_RUNNING;
 	ifq_clr_oactive(&ifp->if_snd);
+	if (ic->ic_opmode == IEEE80211_M_STA &&
+	    ic->ic_state == IEEE80211_S_RUN)
+		rtwb_regd_hint_disconnect(sc);
 	sc->sc_newstate(ic, IEEE80211_S_INIT, -1);
 
 	/* rtw89_ops_remove_interface, then rtw89_ops_stop */
@@ -462,7 +456,57 @@ rtwb_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg)
 		    ieee80211_state_name[nstate]));
 		return EOPNOTSUPP;
 	}
+
+	/* cfg80211: connected (connect result), disconnected */
+	if (ic->ic_opmode == IEEE80211_M_STA) {
+		if (nstate == IEEE80211_S_RUN && ic->ic_state != nstate)
+			sc->sc_bss_country_done = 0;
+		else if (ic->ic_state == IEEE80211_S_RUN &&
+		    nstate != ic->ic_state)
+			rtwb_regd_hint_disconnect(sc);
+	}
 	return sc->sc_newstate(ic, nstate, arg);
+}
+
+/*
+ * net80211's management frame input. When a station has connected,
+ * cfg80211 passes the Country element of the BSS to the regulatory code
+ * (__cfg80211_connect_result); here that is the first beacon or probe
+ * response from the BSS after association.
+ */
+void
+rtwb_recv_mgmt(struct ieee80211com *ic, struct mbuf *m,
+    struct ieee80211_node *ni, struct ieee80211_rxinfo *rxi, int subtype)
+{
+	struct rtwb_softc *sc = ic->ic_if.if_softc;
+	const struct ieee80211_frame *wh;
+	const uint8_t *frm, *efrm;
+
+	if (ic->ic_opmode != IEEE80211_M_STA ||
+	    ic->ic_state != IEEE80211_S_RUN || sc->sc_bss_country_done ||
+	    (subtype != IEEE80211_FC0_SUBTYPE_BEACON &&
+	    subtype != IEEE80211_FC0_SUBTYPE_PROBE_RESP))
+		goto input;
+
+	wh = mtod(m, const struct ieee80211_frame *);
+	if (m->m_len < sizeof(*wh) + 12 ||
+	    !IEEE80211_ADDR_EQ(wh->i_addr3, ic->ic_bss->ni_bssid))
+		goto input;
+	sc->sc_bss_country_done = 1;
+
+	/* Elements follow timestamp, beacon interval and capabilities. */
+	frm = (const uint8_t *)&wh[1] + 12;
+	efrm = mtod(m, const uint8_t *) + m->m_len;
+	while (frm + 2 <= efrm && frm + 2 + frm[1] <= efrm) {
+		if (frm[0] == IEEE80211_ELEMID_COUNTRY) {
+			rtwb_regd_hint_country_ie(sc, frm);
+			break;
+		}
+		frm += 2 + frm[1];
+	}
+
+input:
+	sc->sc_recv_mgmt(ic, m, ni, rxi, subtype);
 }
 
 /*
@@ -499,9 +543,10 @@ rtwb_core_start(struct rtwb_softc *sc)
 	rtwb_pci_start(sc);
 
 	/*
-	 * rtw89 now arms its periodic track works (dynamic mechanisms,
-	 * coex, power save); they are not ported yet.
+	 * rtw89 now arms its periodic track works; of the power save one
+	 * (track_ps_work) nothing is ported yet.
 	 */
+	timeout_add_sec(&sc->sc_track_to, RTWB_TRACK_WORK_PERIOD);
 	sc->sc_flags |= RTWB_F_RUNNING;
 
 	/* rtw89_chip_rfk_init_late is NULL for the 8852B. */
@@ -527,6 +572,9 @@ rtwb_core_stop(struct rtwb_softc *sc)
 
 	sc->sc_flags &= ~RTWB_F_RUNNING;
 	taskq_del_barrier(systq, &sc->sc_c2h_task);
+	/* With sc_ioctl_rwl held: a running track task will find us stopped. */
+	timeout_del(&sc->sc_track_to);
+	task_del(sc->sc_taskq, &sc->sc_track_task);
 	mq_purge(&sc->sc_c2h_queue);
 
 	rtwb_coex_ntfy_poweroff(sc);
@@ -545,6 +593,39 @@ rtwb_core_stop(struct rtwb_softc *sc)
 	    sc->sc_stats.c2h_btc, sc->sc_stats.c2h_other, sc->sc_stats.c2h_drop,
 	    sc->sc_stats.rx_ppdu_sts, sc->sc_stats.rx_wifi,
 	    sc->sc_stats.rx_other, sc->sc_stats.rx_err, sc->sc_stats.rpp));
+}
+
+void
+rtwb_track_timeout(void *arg)
+{
+	struct rtwb_softc *sc = arg;
+
+	task_add(sc->sc_taskq, &sc->sc_track_task);
+}
+
+/*
+ * rtw89_track_work, every RTW89_TRACK_WORK_PERIOD while the core runs.
+ * Of its steps only rtw89_sar_track is ported so far.
+ */
+void
+rtwb_track_task(void *arg)
+{
+	struct rtwb_softc *sc = arg;
+	struct ieee80211com *ic = &sc->sc_ic;
+
+	rw_enter_write(&sc->sc_ioctl_rwl);
+	if (!(sc->sc_flags & RTWB_F_RUNNING))
+		goto out;
+
+	timeout_add_sec(&sc->sc_track_to, RTWB_TRACK_WORK_PERIOD);
+
+	if (ic->ic_state == IEEE80211_S_SCAN)	/* rtwdev->scanning */
+		goto out;
+
+	if (rtwb_sar_track(sc))
+		rtwb_core_set_chip_txpwr(sc);
+out:
+	rw_exit_write(&sc->sc_ioctl_rwl);
 }
 
 /*
