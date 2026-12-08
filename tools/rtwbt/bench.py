@@ -19,15 +19,19 @@ import struct
 import threading
 import time
 
-DURATION = 12
+DURATION = 10
 WARMUP = 2.0
 BIN = 0.1
 CHUNK = 65536
 BASE_PORT = 5300
 
 # The benchmark phases, in order: (direction as the guest sees it,
-# parallel connections).
-PHASES = [("down", 1), ("down", 4), ("up", 1), ("up", 4)]
+# parallel connections). The campus network is shared, so the default
+# is light (one stream each way, ~300 MB per run at full speed); FULL
+# adds parallel streams, for when a decision depends on them.
+LIGHT = [("down", 1), ("up", 1)]
+FULL = [("down", 1), ("down", 4), ("up", 1), ("up", 4)]
+PHASES = LIGHT
 
 
 def _ports(i):
@@ -64,6 +68,9 @@ class Phase:
         i = int((now - self.t0) / BIN)
         with self.lock:
             self.bins[i] = self.bins.get(i, 0) + n
+
+    def bytes(self):
+        return sum(self.bins.values())
 
     def mbps(self):
         """Throughput over the steady part of the phase."""

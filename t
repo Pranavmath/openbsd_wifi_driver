@@ -245,8 +245,8 @@ def bench_obsd(verbose=False):
              "netstat -s -p tcp > /tmp/tcp.1; echo '   guest TCP counters changed:'; "
              "diff /tmp/tcp.0 /tmp/tcp.1 | sed -n 's/^> /     /p' | "
              "grep -iE 'order|dup|retrans|discard|window|after|bad|SACK'; "
-             "echo '   vmstat (1 s; phases at ~3-15 down x1, 17-29 down x4, "
-             "31-43 up x1, 45-57 up x4):'; sed 's/^/     /' /tmp/vmstat | "
+             "echo '   vmstat (1 s per line; the phases in order, "
+             f"{bench.DURATION} s each, ~2 s apart):'; sed 's/^/     /' /tmp/vmstat | "
              "cut -c1-140", timeout=30, check=False)
         t.sh("echo '   rtwb0 Ipkts Ifail Opkts Ofail before/after:'; "
              "for f in /tmp/pkts.0; do awk '{print \"    \", $5, $6, $7, $8}' $f; "
@@ -294,6 +294,8 @@ def cmd_bench(args):
     """Interleaved A/B throughput: OpenBSD/rtwb and Linux/rtw89, same card,
     same access point, same host-side measurement."""
     sides = {"obsd": bench_obsd, "linux": bench_linux}
+    bench.PHASES = bench.FULL if args.full else bench.LIGHT
+    total = 0
     order = [s for s in ("obsd", "linux") if args.only in (None, s)]
     results = {s: [] for s in order}
     for rnd in range(1, args.rounds + 1):
@@ -305,6 +307,7 @@ def cmd_bench(args):
                 continue
             for ph in phases:
                 print(f"   {ph.summary()}")
+                total += ph.bytes()
             results[side].append([ph.mbps() for ph in phases])
     print("== median Mbps over rounds")
     for k, (d, n) in enumerate(bench.PHASES):
@@ -313,6 +316,7 @@ def cmd_bench(args):
             v = sorted(r[k] for r in results[side])
             cells.append(f"{side} {v[len(v) // 2]:6.1f}" if v else f"{side}    -")
         print(f"   {d:>4} x{n}: " + "  ".join(cells))
+    print(f"== traffic moved: {total / 1e9:.2f} GB")
     return 0
 
 
@@ -467,7 +471,9 @@ def main():
                         "DHCP, ping 1.1.1.1 over the air, down")
     bn = sub.add_parser("bench", help="interleaved A/B throughput, rtwb vs "
                         "Linux rtw89, measured on the host's ethernet")
-    bn.add_argument("--rounds", type=int, default=2)
+    bn.add_argument("--rounds", type=int, default=1)
+    bn.add_argument("--full", action="store_true",
+                    help="also 4 parallel streams each way (twice the traffic)")
     bn.add_argument("--only", choices=["obsd", "linux"])
     tl = sub.add_parser("trace-linux", help="record Linux rtw89 reference trace")
     tl.add_argument("--no-trace", action="store_true")
