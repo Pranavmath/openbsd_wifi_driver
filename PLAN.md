@@ -405,9 +405,14 @@ then a light `./t bench` (~5 min, one round of each driver). Also `--scan 2`/`sc
    (FW_OFLD 0x1e at assoc/disassoc) and per-beacon RSSI offload (0x1f).
    The firmware rejects 0x1f/0x20 with ret 4 unless the beacon filter is
    on: check C2H done-ack return codes, not just H2C counts (Linux's
-   are in the connect-h2c console's c2h kprobe lines). Remaining, in
-   rtw89 order: 1b coex WL status (btc_ntfy_wl_sta, on traffic-level
-   change), 2 phy_stat_track/env_monitor/DIG, 3 RFK track (8852B DPK
+   are in the connect-h2c console's c2h kprobe lines). Step 1b done:
+   coex WL status (btc_ntfy_wl_sta on traffic-level change: busy,
+   direction, RSSI level, WLBUSY scoreboard, CXDRVINFO_ROLE, coex rerun).
+   The idle ping phase never changes the traffic level, so connectcmp
+   cannot show it; Linux's extra DRV_INFO/CX_POLICY there all come from
+   LPS enter/leave (radio-state notify). Checked under bench traffic with
+   a temporary print. Remaining, in
+   rtw89 order: 2 phy_stat_track/env_monitor/DIG, 3 RFK track (8852B DPK
    thermal), 4 CFO track (XTAL SI writes are invisible to the MMIO
    allowlist: decode and compare against Linux exactly), 5 EDCCA, beacon
    track. Port each verbatim and check it against the Linux connect

@@ -1146,6 +1146,8 @@ rtwb_phy_c2h_ra_rpt(struct rtwb_softc *sc, const uint8_t *buf, uint32_t len)
 		rpt.nss = FIELD_GET(RTW89_RA_RATE_MASK_NSS, rate) + 1;
 		break;
 	}
+	rpt.hw_rate = FIELD_PREP(RTW89_HW_RATE_MASK_MOD, rpt.mode) |
+	    FIELD_PREP(RTW89_HW_RATE_MASK_VAL, rate);
 	rpt.valid = 1;
 
 	if (memcmp(&rpt, &sta->ra_report, sizeof(rpt)) != 0 &&

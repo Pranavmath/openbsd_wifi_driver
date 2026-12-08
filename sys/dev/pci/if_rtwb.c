@@ -1293,7 +1293,7 @@ rtwb_track_timeout(void *arg)
 /*
  * rtw89_track_work, every RTW89_TRACK_WORK_PERIOD while the core runs.
  * Ported so far: traffic statistics and their offload, interrupt
- * mitigation, rate adaptation update, SAR. Not yet: coex WL status,
+ * mitigation, coex WL status, rate adaptation update, SAR. Not yet:
  * BF monitor, beacon tracking, PHY statistics, environment monitor,
  * DIG, RF calibration tracking, CFO, EDCCA. LPS is never enabled.
  */
@@ -1317,8 +1317,10 @@ rtwb_track_task(void *arg)
 	if (ic->ic_state == IEEE80211_S_SCAN)	/* rtwdev->scanning */
 		goto out;
 
-	if (tfc_changed)
+	if (tfc_changed) {
 		rtwb_pci_recalc_int_mit(sc);
+		rtwb_coex_ntfy_wl_sta(sc);
+	}
 	rtwb_phy_ra_update(sc);
 	if (rtwb_sar_track(sc))
 		rtwb_core_set_chip_txpwr(sc);

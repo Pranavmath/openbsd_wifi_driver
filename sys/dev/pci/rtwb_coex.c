@@ -27,9 +27,9 @@
  * The BT side is learned from the firmware's BT reports (scoreboard, BT
  * info and coex reports, rtw89_btc_c2h_handle), the Wi-Fi side from the
  * driver's notifications (init, radio state, calibrations, scans, roles
- * and station connection). Wi-Fi traffic and RSSI (rtw89_btc_ntfy_wl_sta)
- * and the packet notifications (DHCP, EAPOL, ...) are not tracked yet, so
- * the busy, traffic direction, 4-way handshake and DHCP states stay clear.
+ * and station connection, traffic and RSSI). The packet notifications
+ * (DHCP, EAPOL, ...) are not tracked yet, so the 4-way handshake and DHCP
+ * states stay clear.
  *
  * H2C formats depend on the firmware's coex version. They are those of
  * the rtw89 btc_ver entry for firmware 0.29.29.0 up to (not including)
@@ -3162,6 +3162,7 @@ rtwb_coex_init(struct rtwb_softc *sc)
 	btc->dm.wl_tx_limit.tx_time = BTC_MAX_TX_TIME_DEF;
 	btc->dm.wl_tx_limit.tx_retry = BTC_MAX_TX_RETRY_DEF;
 	btc->dm.wl_pre_agc_rb = BTC_PREAGC_NOTFOUND;
+	btc->dm.wl_btg_rx_rb = BTC_BTGCTRL_BB_GNT_NOTFOUND;
 	btc->mdinfo.ant.isolation = RTW89_BTC_DEFAULT_ANISO;
 
 	btc->dm.run_reason = BTC_RSN_NONE;
@@ -3522,8 +3523,8 @@ rtwb_coex_search_reg_index(int reg_num, uint32_t addr)
 
 /*
  * The fcxmreg 2 report (struct rtw89_btc_fbtc_mreg_val_v2): the pre-AGC
- * state as the firmware read it, _get_reg_status(BTC_CSTATUS_BB_PRE_AGC_MON).
- * rtw89 also derives the BTG RX state the same way, for debugging only.
+ * BTG RX and pre-AGC states as the firmware read them,
+ * _get_reg_status(BTC_CSTATUS_BB_GNT_MUX_MON and BTC_CSTATUS_BB_PRE_AGC_MON).
  */
 static void
 rtwb_coex_update_mreg(struct rtwb_softc *sc, const uint8_t *p)
@@ -3532,13 +3533,24 @@ rtwb_coex_update_mreg(struct rtwb_softc *sc, const uint8_t *p)
 	struct rtwb_btc_dm *dm = &btc->dm;
 	uint32_t addr = btc->btg_pos == RF_PATH_A ? R_BTC_BB_PRE_AGC_S0 :
 	    R_BTC_BB_PRE_AGC_S1;
-	uint8_t val = 0;
+	uint8_t val;
 	int i, idx;
 
 	btc->mreg_num = p[1];
 	for (i = 0; i < CXMREG_MAX_V2; i++)
 		btc->mreg_val[i] = lemtoh32((const uint32_t *)&p[4 + 4 * i]);
 	btc->mreg_valid = 1;
+
+	idx = rtwb_coex_search_reg_index(btc->mreg_num, R_BTC_BB_BTG_RX);
+	if (idx < 0)
+		val = BTC_BTGCTRL_BB_GNT_NOTFOUND;
+	else
+		val = !(btc->mreg_val[idx] & B_BTC_BB_GNT_MUX);
+
+	if (dm->wl_btg_rx == BTC_BTGCTRL_BB_GNT_FWCTRL)
+		dm->wl_btg_rx_rb = BTC_BTGCTRL_BB_GNT_FWCTRL;
+	else
+		dm->wl_btg_rx_rb = val;
 
 	idx = rtwb_coex_search_reg_index(btc->mreg_num, addr);
 	if (idx < 0)
@@ -3986,6 +3998,119 @@ void
 rtwb_coex_ntfy_conn_rfk(struct rtwb_softc *sc, int state)
 {
 	sc->sc_btc.wl.rfk_info.con_rfk = state;
+}
+
+struct rtwb_btc_wl_sta_iter_data {	/* struct rtw89_btc_wl_sta_iter_data */
+	uint8_t		busy_all;
+	uint8_t		dir_all;
+	uint8_t		rssi_map_all;
+	int		is_sta_change;
+	int		is_traffic_change;
+};
+
+/*
+ * __rtw89_btc_ntfy_wl_sta_iter for the station's link.
+ *
+ * rtw89 copies the vif's traffic statistics over the link's before it
+ * reads the link's previous rates and levels. The vif's rates are never
+ * set, so the previous rates read 0 and the previous levels are the
+ * current ones: any known TX or RX rate counts as a traffic change, and
+ * the RX rate drop count (used by BT FDD, not ported) never grows. rtwb
+ * keeps that behaviour. The rates and levels rtw89 also copies to the
+ * role and TRX information only reach the firmware in CXDRVINFO_TRX,
+ * which this coex version lacks, so they are not kept.
+ */
+static void
+rtwb_coex_ntfy_wl_sta_iter(struct rtwb_softc *sc,
+    struct rtwb_btc_wl_sta_iter_data *d)
+{
+	/* rtw89_btc_8852b_wl_rssi_thres */
+	static const uint8_t thres[BTC_WL_RSSI_THMAX] = { 70, 60, 50, 40 };
+	struct rtwb_btc *btc = &sc->sc_btc;
+	struct rtwb_btc_dm *dm = &btc->dm;
+	const struct rtwb_traffic_stats *stats = &sc->sc_tfc;
+	const struct rtwb_sta *sta = &sc->sc_sta;
+	struct rtwb_btc_wl_link_info *link;
+	uint8_t busy, dir, rssi_map = 0, *st;
+	int i;
+
+	if (sc->sc_vif.port >= nitems(btc->wl.rlink_info))
+		return;
+	link = &btc->wl.rlink_info[sc->sc_vif.port];
+	if (link->connected == MLME_NO_LINK)
+		return;
+
+	link->rssi = (sta->avg_rssi >> 10) >> RSSI_FACTOR;
+	for (i = 0; i < BTC_WL_RSSI_THMAX; i++) {
+		st = &link->rssi_state[i];
+		*st = rtwb_coex_update_rssi_state(*st, link->rssi, thres[i]);
+		if (*st == BTC_RSSI_ST_LOW || *st == BTC_RSSI_ST_STAY_LOW)
+			rssi_map |= BIT(i);
+		if (btc->ant_type == BTC_ANT_DEDICATED &&
+		    (*st == BTC_RSSI_ST_LOW || *st == BTC_RSSI_ST_HIGH))
+			d->is_sta_change = 1;
+	}
+	d->rssi_map_all |= rssi_map;
+
+	busy = stats->tx_tfc_lv != RTW89_TFC_IDLE ||
+	    stats->rx_tfc_lv != RTW89_TFC_IDLE;
+	dir = stats->tx_tfc_lv > stats->rx_tfc_lv ? RTW89_TFC_UL :
+	    RTW89_TFC_DL;
+	if (link->busy != busy || link->dir != dir) {
+		d->is_sta_change = 1;
+		link->busy = busy;
+		link->dir = dir;
+	}
+	d->busy_all |= busy;
+	d->dir_all |= BIT(dir);
+
+	if (sta->ra_report.hw_rate != 0 || sta->rx_hw_rate != 0)
+		d->is_traffic_change = 1;
+
+	/* Rerun coex if the firmware read back other BB settings. */
+	if ((dm->wl_btg_rx_rb != dm->wl_btg_rx &&
+	    dm->wl_btg_rx_rb != BTC_BTGCTRL_BB_GNT_NOTFOUND) ||
+	    (dm->wl_pre_agc_rb != dm->wl_pre_agc &&
+	    dm->wl_pre_agc_rb != BTC_PREAGC_NOTFOUND))
+		d->is_sta_change = 1;
+}
+
+/*
+ * rtw89_btc_ntfy_wl_sta: Wi-Fi traffic and RSSI, from the track task
+ * when the traffic level changes. As in rtw89, the busy scoreboard bit
+ * is the state before this update. The notify counters rtw89 keeps are
+ * only read by its debugfs.
+ */
+void
+rtwb_coex_ntfy_wl_sta(struct rtwb_softc *sc)
+{
+	struct rtwb_btc_wl_info *wl = &sc->sc_btc.wl;
+	struct rtwb_btc_wl_sta_iter_data d;
+	int i;
+
+	memset(&d, 0, sizeof(d));
+	/* ieee80211_iterate_stations_atomic: the AP, from sta_add on */
+	if (sc->sc_sta.added)
+		rtwb_coex_ntfy_wl_sta_iter(sc, &d);
+
+	/* set RSSI level 4 ~ 0 if rssi bit map match */
+	wl->rssi_level = 0;
+	for (i = BTC_WL_RSSI_THMAX; i > 0; i--) {
+		if (d.rssi_map_all & BIT(i - 1)) {
+			wl->rssi_level = i;
+			break;
+		}
+	}
+
+	rtwb_coex_write_scbd(sc, BTC_WSCB_WLBUSY, wl->busy);
+
+	if (d.is_traffic_change)
+		rtwb_coex_fw_set_drv_info(sc, CXDRVINFO_ROLE);
+	if (d.is_sta_change) {
+		wl->busy = d.busy_all;
+		wl->traffic_dir = d.dir_all;
+		rtwb_coex_run(sc, BTC_RSN_NTFY_WL_STA);
+	}
 }
 
 /*

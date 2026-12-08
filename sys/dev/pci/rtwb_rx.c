@@ -263,6 +263,22 @@ rtwb_rx_update_rx_status(struct rtwb_softc *sc,
 	st->mactime = desc->free_run_cnt;
 }
 
+/*
+ * rtw89_core_stats_sta_rx_status: the last RX rate from the AP, for coex.
+ * mac80211's copy of the RX status has no use here. Unlike in rtw89,
+ * frames with ICV or CRC errors (whose MAC ID is not to be trusted) have
+ * already been dropped.
+ */
+static void
+rtwb_rx_stats_sta_rx_status(struct rtwb_softc *sc,
+    const struct rtwb_rx_desc_info *desc)
+{
+	struct rtwb_sta *sta = &sc->sc_sta;
+
+	if (sta->added && desc->mac_id == sta->mac_id)
+		sta->rx_hw_rate = desc->data_rate;
+}
+
 /* rtw89_core_rx_ppdu_match */
 static int
 rtwb_rx_ppdu_match(struct rtwb_softc *sc,
@@ -1014,6 +1030,7 @@ rtwb_rx(struct rtwb_softc *sc, struct rtwb_rx_desc_info *desc,
 	}
 
 	rtwb_rx_update_rx_status(sc, desc, &st);
+	rtwb_rx_stats_sta_rx_status(sc, desc);
 	rtwb_rx_stats(sc, desc);
 
 	if (desc->long_rxdesc &&

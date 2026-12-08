@@ -447,6 +447,7 @@ struct rtwb_ra_report {
 	uint8_t		nss;		/* 1..4, HT/VHT/HE */
 	uint8_t		bw;		/* enum rtw89_bandwidth */
 	uint8_t		gi_ltf;		/* RTW89_GILTF_* (SGI when nonzero) */
+	uint16_t	hw_rate;	/* RTW89_HW_RATE_MASK_MOD/VAL */
 };
 
 /* An RX BA CAM entry (struct rtw89_ba_cam_entry); bacam_num of them. */
@@ -480,6 +481,7 @@ struct rtwb_sta {
 	uint32_t	avg_rssi;	/* ewma_rssi internal value, see rtwb_rx.c */
 	uint32_t	avg_snr;	/* ewma_snr internal value (statistics) */
 	uint32_t	avg_signal;	/* mac80211's average -dBm (statistics) */
+	uint16_t	rx_hw_rate;	/* data_rate of the last frame received */
 	struct rtwb_ra_info ra;
 	struct rtwb_ra_report ra_report;
 	struct rtwb_ba_cam_entry ba_cam[RTWB_BACAM_NUM];
@@ -825,6 +827,11 @@ struct rtwb_btc_wl_link_info {
 	uint8_t		bw;
 	uint32_t	tx_time;	/* backed up while the TX limit is on */
 	uint8_t		tx_retry;
+	/* rtw89_btc_ntfy_wl_sta */
+	uint8_t		rssi;		/* stat.rssi: dBm + 110 */
+	uint8_t		rssi_state[BTC_WL_RSSI_THMAX];	/* BTC_RSSI_ST_* */
+	uint8_t		busy;
+	uint8_t		dir;		/* RTW89_TFC_UL/DL */
 };
 
 struct rtwb_btc_wl_afh_info {		/* struct rtw89_btc_wl_afh_info */
@@ -851,6 +858,7 @@ struct rtwb_btc_wl_info {		/* struct rtw89_btc_wl_info */
 	uint8_t		busy;
 	uint8_t		scan;
 	uint8_t		traffic_dir;	/* BIT(RTW89_TFC_UL/DL) */
+	uint8_t		rssi_level;	/* 0..BTC_WL_RSSI_THMAX */
 	uint8_t		_4way;
 	uint8_t		transacting;	/* (dis)connecting */
 	uint8_t		bg_mode;
@@ -997,6 +1005,7 @@ struct rtwb_btc_dm {			/* struct rtw89_btc_dm */
 	uint8_t		tdma_no_sync;	/* error.map.tdma_no_sync */
 	uint8_t		tdma_nonsync_cnt; /* cnt_dm[BTC_DCNT_TDMA_NONSYNC] */
 	uint8_t		wl_btg_rx;
+	uint8_t		wl_btg_rx_rb;
 	uint8_t		wl_stb_chg;
 	uint8_t		wl_pre_agc;
 	uint8_t		wl_pre_agc_rb;
@@ -1675,6 +1684,7 @@ void	rtwb_coex_ntfy_poweroff(struct rtwb_softc *);
 void	rtwb_coex_ntfy_switch_band(struct rtwb_softc *, uint8_t);
 void	rtwb_coex_ntfy_role_info(struct rtwb_softc *, uint8_t);
 void	rtwb_coex_ntfy_conn_rfk(struct rtwb_softc *, int);
+void	rtwb_coex_ntfy_wl_sta(struct rtwb_softc *);
 void	rtwb_coex_ntfy_preserve_bt_time(struct rtwb_softc *, uint32_t);
 void	rtwb_coex_bt_devinfo_timeout(void *);
 void	rtwb_coex_bt_devinfo_task(void *);
