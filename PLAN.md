@@ -332,13 +332,21 @@ multi-line macros and implicitly numbered enums.
 
 ### M4 progress (2026-12-08): near Linux on Stanford
 
-Benchmark: `./t bench [--rounds N] [--only obsd|linux]`. The host
+Benchmark: `./t bench [--rounds N] [--full] [--only obsd|linux]`. The host
 connects to `nc -l` listeners in the guest (the campus network drops TCP
 from WiFi clients to wired hosts, but passes host to WiFi) and measures
 on its own side. The OpenBSD test VM and the Linux reference VM
 (untraced) alternate. It also prints the sender's TCP_INFO, net80211/TCP
 counters, vmstat, and rtwb's link statistics (RX MCS/NSS/GI histogram,
 MPDUs per PPDU, TX status; printed on `down` with RTWB_DEBUG).
+
+Traffic budget: the campus network is shared, so the default run is light:
+one stream down and one up, 10 s each, 1 round (~300 MB per driver at
+full speed), and each run reports the traffic it moved. `--full` adds 4
+parallel streams each way; use it and more rounds only when a decision
+depends on them, not as a routine regression check. (The table below
+came from 3 `--full`-style rounds, ~4 GB; don't repeat that routinely.)
+For diagnosis prefer the link statistics and single short runs.
 
 | Mbps, median of 3 interleaved | down x1 | down x4 | up x1 | up x4 |
 |---|---|---|---|---|
@@ -374,7 +382,7 @@ notes. Hardware rules in §2 are absolute.
 
 **Verify the current state:**
 `./t check && ./t build && ./t boot --trace --connect 2 && ./t tracecheck`,
-then `./t bench --rounds 3` (~25 min). Also `--scan 2`/`scancmp`,
+then a light `./t bench` (~5 min, one round of each driver). Also `--scan 2`/`scancmp`,
 `--monitor`/`chancmp`, `--updown 3`/`updowncmp` for regressions.
 
 **Next:**
