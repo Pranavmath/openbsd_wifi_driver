@@ -348,7 +348,7 @@ rtwb_regd_hint_disconnect(struct rtwb_softc *sc)
  *
  * NO-IR channels (no initiating radiation, so passive scanning only) and
  * DFS channels, which are NO-IR here as well, become passive channels;
- * NO-OFDM leaves only CCK.
+ * NO-OFDM leaves only CCK. HT needs OFDM, and VHT is for 5 GHz.
  */
 void
 rtwb_regd_setup_channels(struct rtwb_softc *sc)
@@ -379,11 +379,13 @@ rtwb_regd_setup_channels(struct rtwb_softc *sc)
 			continue;
 
 		if (chan > 14)
-			flags = IEEE80211_CHAN_A;
+			flags = IEEE80211_CHAN_A | IEEE80211_CHAN_HT |
+			    IEEE80211_CHAN_VHT;
 		else if (rule->flags & RTWB_RRF_NO_OFDM)
 			flags = IEEE80211_CHAN_B;
 		else
-			flags = IEEE80211_CHAN_B | IEEE80211_CHAN_G;
+			flags = IEEE80211_CHAN_B | IEEE80211_CHAN_G |
+			    IEEE80211_CHAN_HT;
 		if (rule->flags & (RTWB_RRF_NO_IR | RTWB_RRF_DFS))
 			flags |= IEEE80211_CHAN_PASSIVE;
 

@@ -1416,8 +1416,9 @@ rtwb_mac_c2h_handle(struct rtwb_softc *sc, const uint8_t *buf, uint32_t len,
 }
 
 /*
- * rtw89_fw_c2h_cmd_handle. PHY events (rate adaptation and calibration
- * reports, rtw89_phy_c2h_handle) are not handled yet.
+ * rtw89_fw_c2h_cmd_handle. Of the PHY events (rtw89_phy_c2h_handle) only
+ * the rate adaptation status report is handled; the TX history and the
+ * calibration and DM reports are not used.
  */
 static void
 rtwb_fw_c2h_cmd_handle(struct rtwb_softc *sc, struct mbuf *m,
@@ -1443,6 +1444,12 @@ rtwb_fw_c2h_cmd_handle(struct rtwb_softc *sc, struct mbuf *m,
 			sc->sc_stats.c2h_btc++;
 			rtwb_coex_c2h_handle(sc, buf, attr->len, attr->class,
 			    attr->func);
+		} else if (attr->class == RTW89_PHY_C2H_CLASS_RA &&
+		    attr->func == RTW89_PHY_C2H_FUNC_STS_RPT) {
+			rtwb_phy_c2h_ra_rpt(sc, buf, attr->len);
+		} else if (attr->class == RTW89_PHY_C2H_CLASS_DM &&
+		    attr->func == RTW89_PHY_C2H_DM_FUNC_LOWRT_RTY) {
+			/* rtw89_phy_c2h_lowrt_rty does nothing. */
 		} else {
 			sc->sc_stats.c2h_other++;
 			DPRINTF(("%s: PHY c2h class %u func %u not "
@@ -1579,8 +1586,9 @@ rtwb_fw_h2c_role_maintain(struct rtwb_softc *sc, uint8_t upd_mode)
 }
 
 /*
- * rtw89_fw_h2c_join_info (AX format), for the vif itself. The WMM index,
- * trigger and HE fields are 0: rtwb has one vif and no association.
+ * rtw89_fw_h2c_join_info (AX format). A station's link has the vif's MAC
+ * ID; the WMM index is 0 with one vif, and the trigger and HE fields are
+ * 0 without HE.
  */
 int
 rtwb_fw_h2c_join_info(struct rtwb_softc *sc, int dis_conn)
@@ -1615,10 +1623,11 @@ rtwb_cam_addr_hash(uint8_t start, const uint8_t *addr)
 
 /*
  * rtw89_fw_h2c_cam (struct rtw89_h2c_addr_cam_v0, as on all AX chips) with
- * rtw89_cam_fill_addr_cam_info and rtw89_cam_fill_bssid_cam_info, for the
- * vif itself: the transmitter address is the BSSID. The address mask,
- * beacon hit rules, wake-on-LAN and security entries are all 0 for a vif
- * without association or keys, and so are the AID and BSS color.
+ * rtw89_cam_fill_addr_cam_info and rtw89_cam_fill_bssid_cam_info. The
+ * transmitter address is the BSSID, which is also the address of the AP
+ * once it is a station (link_sta->addr), and the MAC ID is the vif's in
+ * both cases. The address mask, beacon hit rules, wake-on-LAN and security
+ * entries are 0 without keys, and so is the BSS color without HE.
  */
 int
 rtwb_fw_h2c_cam(struct rtwb_softc *sc)
@@ -1655,8 +1664,11 @@ rtwb_fw_h2c_cam(struct rtwb_softc *sc)
 	    FIELD_PREP(ADDR_CAM_W6_TMA5, tma[5]);
 	h2c[8] = FIELD_PREP(ADDR_CAM_W8_PORT_INT, vif->port) |
 	    FIELD_PREP(ADDR_CAM_W8_TSF_SYNC, vif->port) |
+	    FIELD_PREP(ADDR_CAM_W8_TF_TRS, vif->trigger) |
 	    FIELD_PREP(ADDR_CAM_W8_MACID, vif->mac_id);
-	h2c[9] = FIELD_PREP(ADDR_CAM_W9_SEC_ENT_MODE, addr_cam->sec_ent_mode);
+	if (vif->net_type == RTW89_NET_TYPE_INFRA)
+		h2c[9] = FIELD_PREP(ADDR_CAM_W9_AID12, vif->aid & 0xfff);
+	h2c[9] |= FIELD_PREP(ADDR_CAM_W9_SEC_ENT_MODE, addr_cam->sec_ent_mode);
 
 	/* rtw89_cam_fill_bssid_cam_info: not a nontransmitted BSSID */
 	h2c[12] = FIELD_PREP(ADDR_CAM_W12_BSSID_IDX, bssid_cam->bssid_cam_idx) |
@@ -1744,4 +1756,282 @@ rtwb_fw_h2c_rf_ntfy_mcc(struct rtwb_softc *sc)
 
 	return rtwb_fw_h2c_send(sc, H2C_CAT_OUTSRC, H2C_CL_OUTSRC_RF_FW_NOTIFY,
 	    H2C_FUNC_OUTSRC_RF_GET_MCCCH, 0, 0, h2c, sizeof(h2c));
+}
+
+/*
+ * rtw89_fw_h2c_assoc_cmac_tbl (H2C_FUNC_MAC_CCTLINFO_UD) for the AP of a
+ * station, at association and at disconnection. Without HE the nominal
+ * packet paddings and the BSR queue size format are 0; without P2P the
+ * lowest RTS retry rate is the band's lowest rate.
+ */
+int
+rtwb_fw_h2c_assoc_cmac_tbl(struct rtwb_softc *sc)
+{
+	uint32_t tbl[H2C_CMC_TBL_LEN / 4] = { 0 };
+	uint16_t lowest_rate;
+	int i;
+
+	if (sc->sc_chan.band_type == RTW89_BAND_2G)
+		lowest_rate = RTW89_HW_RATE_CCK1;
+	else
+		lowest_rate = RTW89_HW_RATE_OFDM6;
+
+	tbl[0] = FIELD_PREP(GENMASK(6, 0), sc->sc_sta.mac_id) | BIT(7);
+	CMC_TBL_SET(tbl, 1, BIT(25), 1);		/* DISRTSFB */
+	CMC_TBL_SET(tbl, 1, BIT(26), 1);		/* DISDATAFB */
+	CMC_TBL_SET(tbl, 2, GENMASK(31, 28), lowest_rate); /* RTS_RTY_LOWEST_RATE */
+	CMC_TBL_SET(tbl, 2, BIT(11), 0);		/* RTS_TXCNT_LMT_SEL */
+	CMC_TBL_SET(tbl, 3, BIT(6), 0);			/* DATA_TXCNT_LMT_SEL */
+	CMC_TBL_SET(tbl, 7, BIT(17), 1);		/* ULDL: station */
+	CMC_TBL_SET(tbl, 5, GENMASK(2, 0), sc->sc_vif.port); /* MULTI_PORT_ID */
+	CMC_TBL_SET(tbl, 7, GENMASK(21, 20), 0);	/* NOMINAL_PKT_PADDING */
+	CMC_TBL_SET(tbl, 7, GENMASK(23, 22), 0);	/* NOMINAL_PKT_PADDING40 */
+	CMC_TBL_SET(tbl, 7, GENMASK(31, 30), 0);	/* NOMINAL_PKT_PADDING80 */
+	CMC_TBL_SET(tbl, 8, GENMASK(29, 28), 0);	/* NOMINAL_PKT_PADDING160 */
+	CMC_TBL_SET(tbl, 6, BIT(13), 0);		/* BSR_QUEUE_SIZE_FORMAT */
+
+	for (i = 0; i < nitems(tbl); i++)
+		tbl[i] = htole32(tbl[i]);
+
+	return rtwb_fw_h2c_send(sc, H2C_CAT_MAC, H2C_CL_MAC_FR_EXCHG,
+	    H2C_FUNC_MAC_CCTLINFO_UD, 0, 1, tbl, sizeof(tbl));
+}
+
+/* rtw89_fw_h2c_ra (struct rtw89_h2c_ra, the AX format) */
+int
+rtwb_fw_h2c_ra(struct rtwb_softc *sc, const struct rtwb_ra_info *ra, int csi)
+{
+	uint32_t h2c[4];
+
+	h2c[0] = FIELD_PREP(RTW89_H2C_RA_W0_MODE, ra->mode_ctrl) |
+	    FIELD_PREP(RTW89_H2C_RA_W0_BW_CAP, ra->bw_cap) |
+	    FIELD_PREP(RTW89_H2C_RA_W0_MACID, ra->macid) |
+	    FIELD_PREP(RTW89_H2C_RA_W0_DCM, ra->dcm_cap) |
+	    FIELD_PREP(RTW89_H2C_RA_W0_ER, ra->er_cap) |
+	    FIELD_PREP(RTW89_H2C_RA_W0_INIT_RATE_LV, ra->init_rate_lv) |
+	    FIELD_PREP(RTW89_H2C_RA_W0_UPD_ALL, ra->upd_all) |
+	    FIELD_PREP(RTW89_H2C_RA_W0_SGI, ra->en_sgi) |
+	    FIELD_PREP(RTW89_H2C_RA_W0_LDPC, ra->ldpc_cap) |
+	    FIELD_PREP(RTW89_H2C_RA_W0_STBC, ra->stbc_cap) |
+	    FIELD_PREP(RTW89_H2C_RA_W0_SS_NUM, ra->ss_num) |
+	    FIELD_PREP(RTW89_H2C_RA_W0_GILTF, ra->giltf) |
+	    FIELD_PREP(RTW89_H2C_RA_W0_UPD_BW_NSS_MASK, ra->upd_bw_nss_mask) |
+	    FIELD_PREP(RTW89_H2C_RA_W0_UPD_MASK, ra->upd_mask);
+	h2c[1] = FIELD_PREP(RTW89_H2C_RA_W1_RAMASK_LO32,
+	    (uint32_t)ra->ra_mask);
+	h2c[2] = FIELD_PREP(RTW89_H2C_RA_W2_RAMASK_HI32,
+	    (uint32_t)(ra->ra_mask >> 32));
+	h2c[3] = FIELD_PREP(RTW89_H2C_RA_W3_FIX_GILTF_EN, ra->fix_giltf_en) |
+	    FIELD_PREP(RTW89_H2C_RA_W3_FIX_GILTF, ra->fix_giltf);
+
+	if (csi) {
+		h2c[2] |= FIELD_PREP(RTW89_H2C_RA_W2_BFEE_CSI_CTL, 1);
+		h2c[3] |= FIELD_PREP(RTW89_H2C_RA_W3_BAND_NUM, ra->band_num) |
+		    FIELD_PREP(RTW89_H2C_RA_W3_CR_TBL_SEL, ra->cr_tbl_sel) |
+		    FIELD_PREP(RTW89_H2C_RA_W3_FIXED_CSI_RATE_EN,
+		    ra->fixed_csi_rate_en) |
+		    FIELD_PREP(RTW89_H2C_RA_W3_RA_CSI_RATE_EN,
+		    ra->ra_csi_rate_en) |
+		    FIELD_PREP(RTW89_H2C_RA_W3_FIXED_CSI_MCS_SS_IDX,
+		    ra->csi_mcs_ss_idx) |
+		    FIELD_PREP(RTW89_H2C_RA_W3_FIXED_CSI_MODE, ra->csi_mode) |
+		    FIELD_PREP(RTW89_H2C_RA_W3_FIXED_CSI_GI_LTF,
+		    ra->csi_gi_ltf) |
+		    FIELD_PREP(RTW89_H2C_RA_W3_FIXED_CSI_BW, ra->csi_bw);
+	}
+
+	h2c[0] = htole32(h2c[0]);
+	h2c[1] = htole32(h2c[1]);
+	h2c[2] = htole32(h2c[2]);
+	h2c[3] = htole32(h2c[3]);
+
+	return rtwb_fw_h2c_send(sc, H2C_CAT_OUTSRC, H2C_CL_OUTSRC_RA,
+	    H2C_FUNC_OUTSRC_RA_MACIDCFG, 0, 0, h2c, sizeof(h2c));
+}
+
+/* rtw89_fw_h2c_set_edca: one access category's parameters (USR_EDCA). */
+int
+rtwb_fw_h2c_set_edca(struct rtwb_softc *sc, uint8_t ac, uint32_t val)
+{
+	uint32_t h2c[3] = { 0 };	/* H2C_EDCA_LEN */
+
+	h2c[0] = htole32(FIELD_PREP(GENMASK(1, 0), 0) |	/* SEL */
+	    FIELD_PREP(BIT(3), sc->sc_vif.mac_idx) |		/* BAND */
+	    FIELD_PREP(BIT(4), 0) |				/* WMM */
+	    FIELD_PREP(GENMASK(6, 5), ac));			/* AC */
+	h2c[1] = htole32(val);					/* PARAM */
+
+	return rtwb_fw_h2c_send(sc, H2C_CAT_MAC, H2C_CL_MAC_FW_OFLD,
+	    H2C_FUNC_USR_EDCA, 0, 1, h2c, sizeof(h2c));
+}
+
+/*
+ * rtw89_fw_h2c_ba_cam (RTW89_BACAM_V0) with
+ * rtw89_core_acquire_sta_ba_entry and rtw89_core_release_sta_ba_entry.
+ * Without a static entry the hardware still creates a dynamic one, so
+ * running out of entries is not an error.
+ */
+int
+rtwb_fw_h2c_ba_cam(struct rtwb_softc *sc, int valid, uint8_t tid,
+    uint16_t ssn, uint16_t buf_size)
+{
+	struct rtwb_sta *sta = &sc->sc_sta;
+	struct rtwb_ba_cam_entry *entry;
+	uint32_t h2c[2] = { 0 };	/* struct rtw89_h2c_ba_cam */
+	int idx;
+
+	if (valid) {
+		for (idx = 0; idx < RTWB_BACAM_NUM; idx++)
+			if (!sta->ba_cam[idx].used)
+				break;
+		/*
+		 * Allocate a static BA CAM to tid=0/5, so replace the
+		 * existing one if BA CAM is full. Hardware will process
+		 * the original tid automatically.
+		 */
+		if (idx == RTWB_BACAM_NUM) {
+			if (tid != 0 && tid != 5)
+				return 0;
+			for (idx = 0; idx < RTWB_BACAM_NUM; idx++)
+				if (sta->ba_cam[idx].tid != 0 &&
+				    sta->ba_cam[idx].tid != 5)
+					break;
+			if (idx == RTWB_BACAM_NUM)
+				return 0;
+		}
+		sta->ba_cam[idx].used = 1;
+		sta->ba_cam[idx].tid = tid;
+	} else {
+		for (idx = 0; idx < RTWB_BACAM_NUM; idx++)
+			if (sta->ba_cam[idx].used && sta->ba_cam[idx].tid == tid)
+				break;
+		if (idx == RTWB_BACAM_NUM)
+			return 0;
+		sta->ba_cam[idx].used = 0;
+	}
+	entry = &sta->ba_cam[idx];
+
+	h2c[0] = FIELD_PREP(RTW89_H2C_BA_CAM_W0_MACID, sta->mac_id) |
+	    FIELD_PREP(RTW89_H2C_BA_CAM_W0_ENTRY_IDX, idx);
+	if (valid) {
+		h2c[0] |= FIELD_PREP(RTW89_H2C_BA_CAM_W0_VALID, 1) |
+		    FIELD_PREP(RTW89_H2C_BA_CAM_W0_TID, entry->tid) |
+		    FIELD_PREP(RTW89_H2C_BA_CAM_W0_BMAP_SIZE,
+		    buf_size > 64 ? 4 : 0) |
+		    /* If init req is set, hw will set the ssn */
+		    FIELD_PREP(RTW89_H2C_BA_CAM_W0_INIT_REQ, 1) |
+		    FIELD_PREP(RTW89_H2C_BA_CAM_W0_SSN, ssn);
+	}
+	h2c[0] = htole32(h2c[0]);
+
+	return rtwb_fw_h2c_send(sc, H2C_CAT_MAC, H2C_CL_BA_CAM,
+	    H2C_FUNC_MAC_BA_CAM, 0, 1, h2c, sizeof(h2c));
+}
+
+/*
+ * rtw89_fw_h2c_general_pkt with rtw89_fw_h2c_add_general_pkt: hand the
+ * firmware the PS-Poll, null and QoS null frames mac80211 would build
+ * (ieee80211_pspoll_get, ieee80211_nullfunc_get), for its own use.
+ */
+int
+rtwb_fw_h2c_general_pkt(struct rtwb_softc *sc, struct ieee80211_node *ni)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct rtwb_sta *sta = &sc->sc_sta;
+	uint8_t ids[3] = { 0xff, 0xff, 0xff };	/* H2C_GENERAL_PKT_ID_UND */
+	uint8_t pkt[sizeof(struct ieee80211_qosframe)];
+	struct ieee80211_frame *wh = (struct ieee80211_frame *)pkt;
+	uint32_t h2c[2];
+	size_t len;
+	int i;
+
+	for (i = 0; i < nitems(ids); i++) {
+		memset(pkt, 0, sizeof(pkt));
+		switch (i) {
+		case 0:		/* ieee80211_pspoll_get */
+			wh->i_fc[0] = IEEE80211_FC0_VERSION_0 |
+			    IEEE80211_FC0_TYPE_CTL |
+			    IEEE80211_FC0_SUBTYPE_PS_POLL;
+			/* AID with the two MSBs set to 1 */
+			htolem16((uint16_t *)wh->i_dur, sc->sc_vif.aid | 0xc000);
+			IEEE80211_ADDR_COPY(wh->i_addr1, ni->ni_bssid);
+			IEEE80211_ADDR_COPY(wh->i_addr2, ic->ic_myaddr);
+			len = sizeof(struct ieee80211_frame_pspoll);
+			break;
+		case 1:		/* ieee80211_nullfunc_get, !qos */
+		case 2:		/* ieee80211_nullfunc_get, qos */
+			wh->i_fc[0] = IEEE80211_FC0_VERSION_0 |
+			    IEEE80211_FC0_TYPE_DATA | (i == 1 ?
+			    IEEE80211_FC0_SUBTYPE_NODATA :
+			    (IEEE80211_FC0_SUBTYPE_QOS |
+			    IEEE80211_FC0_SUBTYPE_NODATA));
+			wh->i_fc[1] = IEEE80211_FC1_DIR_TODS;
+			IEEE80211_ADDR_COPY(wh->i_addr1, ni->ni_bssid);
+			IEEE80211_ADDR_COPY(wh->i_addr2, ic->ic_myaddr);
+			IEEE80211_ADDR_COPY(wh->i_addr3, ni->ni_bssid);
+			len = sizeof(struct ieee80211_frame);
+			if (i == 2) {
+				/* TID 7 (IEEE80211_AC_VO) */
+				((struct ieee80211_qosframe *)wh)->i_qos[0] = 7;
+				len = sizeof(struct ieee80211_qosframe);
+			}
+			break;
+		}
+		if (rtwb_fw_h2c_add_pkt_offload(sc, &ids[i], pkt, len) == 0)
+			sta->general_pkt[sta->general_pkt_num++] = ids[i];
+		else
+			ids[i] = 0xff;
+	}
+
+	h2c[0] = htole32(FIELD_PREP(GENMASK(7, 0), sta->mac_id) |	/* MACID */
+	    FIELD_PREP(GENMASK(15, 8), 0xff) |		/* PROBRSP_ID */
+	    FIELD_PREP(GENMASK(23, 16), ids[0]) |	/* PSPOLL_ID */
+	    FIELD_PREP(GENMASK(31, 24), ids[1]));	/* NULL_ID */
+	h2c[1] = htole32(FIELD_PREP(GENMASK(7, 0), ids[2]) | /* QOS_NULL_ID */
+	    FIELD_PREP(GENMASK(15, 8), 0xff));		/* CTS2SELF_ID */
+
+	return rtwb_fw_h2c_send(sc, H2C_CAT_MAC, H2C_CL_FW_INFO,
+	    H2C_FUNC_MAC_GENERAL_PKT, 0, 1, h2c, 6);	/* H2C_GENERAL_PKT_LEN */
+}
+
+/* rtw89_fw_release_general_pkt_list_vif, notifying the firmware */
+void
+rtwb_fw_release_general_pkt_list(struct rtwb_softc *sc)
+{
+	struct rtwb_sta *sta = &sc->sc_sta;
+	int i;
+
+	for (i = 0; i < sta->general_pkt_num; i++)
+		rtwb_fw_h2c_del_pkt_offload(sc, sta->general_pkt[i]);
+	sta->general_pkt_num = 0;
+}
+
+/*
+ * rtw89_mac_pkt_drop_sta with rtw89_fw_h2c_pkt_drop: drop what the
+ * station's MAC ID still has queued, per access category.
+ */
+void
+rtwb_fw_pkt_drop_sta(struct rtwb_softc *sc)
+{
+	static const uint8_t sels[] = {
+		RTW89_PKT_DROP_SEL_MACID_BE_ONCE,
+		RTW89_PKT_DROP_SEL_MACID_BK_ONCE,
+		RTW89_PKT_DROP_SEL_MACID_VI_ONCE,
+		RTW89_PKT_DROP_SEL_MACID_VO_ONCE,
+	};
+	const struct rtwb_vif *vif = &sc->sc_vif;
+	uint32_t h2c[6];		/* H2C_PKT_DROP_LEN */
+	int i;
+
+	for (i = 0; i < nitems(sels); i++) {
+		memset(h2c, 0, sizeof(h2c));
+		h2c[0] = htole32(FIELD_PREP(GENMASK(7, 0), sels[i]) |	/* SEL */
+		    FIELD_PREP(GENMASK(15, 8), sc->sc_sta.mac_id) |	/* MACID */
+		    FIELD_PREP(GENMASK(23, 16), vif->mac_idx) |		/* BAND */
+		    FIELD_PREP(GENMASK(31, 24), vif->port));		/* PORT */
+		/* MBSSID 0; ROLE_A_INFO_TF_TRS */
+		h2c[1] = htole32(FIELD_PREP(GENMASK(15, 8), vif->trigger));
+		rtwb_fw_h2c_send(sc, H2C_CAT_MAC, H2C_CL_MAC_FW_OFLD,
+		    H2C_FUNC_PKT_DROP, 0, 0, h2c, sizeof(h2c));
+	}
 }

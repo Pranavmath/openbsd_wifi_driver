@@ -131,9 +131,6 @@ struct rtwb_rx_info {
 	struct rtwb_rx_radiotap_header rxtap;
 };
 
-/* rtw89 core.h, RTW89_RSSI_RAW_TO_DBM */
-#define RTWB_RSSI_RAW_TO_DBM(rssi)	((int8_t)((rssi) >> RSSI_FACTOR) - MAX_RSSI)
-
 /* rtw89 phy.c, for rtw89_decode_chan_idx */
 #define RTW89_CH_BASE_IDX_2G		0
 #define RTW89_CH_BASE_IDX_5G_FIRST	2
@@ -162,6 +159,7 @@ struct rtwb_rx_phy_ppdu {
 	uint32_t	len;
 	uint16_t	rate;		/* desc data_rate */
 	int		to_self;	/* desc addr1_match */
+	uint8_t		mac_id;		/* desc mac_id */
 	int		valid;
 	int		hdr_2_en;
 	uint8_t		ie;
@@ -416,10 +414,7 @@ rtwb_rx_process_phy_status_ie(struct rtwb_softc *sc, const uint8_t *iehdr,
 	}
 }
 
-/*
- * __rtw8852bx_convert_rpl_to_rssi. rtw89 also sets rssi_avg to rpl_avg,
- * but only the station averages read it afterwards.
- */
+/* __rtw8852bx_convert_rpl_to_rssi */
 static void
 rtwb_rx_convert_rpl_to_rssi(struct rtwb_rx_phy_ppdu *phy)
 {
@@ -428,6 +423,7 @@ rtwb_rx_convert_rpl_to_rssi(struct rtwb_rx_phy_ppdu *phy)
 
 	for (i = 0; i < RF_PATH_NUM_8852BX; i++)
 		phy->rssi[i] += delta;
+	phy->rssi_avg = phy->rpl_avg;
 }
 
 /* rtw89_core_rx_parse_phy_sts */
@@ -468,7 +464,35 @@ rtwb_rx_parse_phy_sts(struct rtwb_softc *sc, struct rtwb_rx_phy_ppdu *phy)
 	return 0;
 }
 
-/* rtw89_core_rx_process_phy_sts, without the station iteration */
+/*
+ * ewma_rssi_add of DECLARE_EWMA(rssi, 10, 16): the average keeps 10
+ * fraction bits and each sample weighs 1/16.
+ */
+static void
+rtwb_rx_ewma_rssi_add(uint32_t *avg, uint8_t val)
+{
+	if (*avg == 0)
+		*avg = (uint32_t)val << 10;
+	else
+		*avg = ((*avg << 4) - *avg + ((uint32_t)val << 10)) >> 4;
+}
+
+/*
+ * rtw89_core_rx_process_phy_ppdu_iter for the one station: only its
+ * average RSSI is kept, which rate adaptation reads (rtwb_sta_rssi).
+ */
+static void
+rtwb_rx_process_phy_ppdu_sta(struct rtwb_softc *sc,
+    const struct rtwb_rx_phy_ppdu *phy)
+{
+	struct rtwb_sta *sta = &sc->sc_sta;
+
+	if (!sta->added || sta->mac_id != phy->mac_id || !phy->to_self)
+		return;
+	rtwb_rx_ewma_rssi_add(&sta->avg_rssi, phy->rssi_avg);
+}
+
+/* rtw89_core_rx_process_phy_sts */
 static void
 rtwb_rx_process_phy_sts(struct rtwb_softc *sc, struct rtwb_rx_phy_ppdu *phy)
 {
@@ -476,6 +500,7 @@ rtwb_rx_process_phy_sts(struct rtwb_softc *sc, struct rtwb_rx_phy_ppdu *phy)
 		DPRINTF(("%s: parse phy sts failed\n", DEVNAME(sc)));
 	else
 		phy->valid = 1;
+	rtwb_rx_process_phy_ppdu_sta(sc, phy);
 }
 
 /*
@@ -570,6 +595,7 @@ rtwb_rx_process_ppdu_sts(struct rtwb_softc *sc,
 	phy.buf = mtod(m, const uint8_t *);
 	phy.len = m->m_len;
 	phy.to_self = desc->addr1_match;
+	phy.mac_id = desc->mac_id;
 	phy.rate = desc->data_rate;
 
 	if (desc->mac_info_valid && rtwb_rx_process_mac_ppdu(sc, &phy) != 0)

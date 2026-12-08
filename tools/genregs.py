@@ -72,6 +72,7 @@ HEADER = """\
 
 #define BIT(n)			(1U << (n))
 #define GENMASK(h, l)		(((~0U) >> (31 - (h))) & ((~0U) << (l)))
+#define GENMASK_ULL(h, l)	(((~0ULL) >> (63 - (h))) & ((~0ULL) << (l)))
 #define S16_MAX			INT16_MAX
 #define S16_MIN			INT16_MIN
 #define U8_MAX			UINT8_MAX

@@ -14,6 +14,7 @@ from rtwbt.vm import Qemu  # noqa: E402
 
 def cmd_boot(args):
     """Boot the test VM, run `pcidump`/dmesg checks, then shut it down."""
+    ok = True
     with testvm.TestVM(stock=args.stock, with_card=not args.no_card,
                        echo=args.verbose, trace=args.trace) as t:
         if t.panicked:
@@ -34,11 +35,13 @@ def cmd_boot(args):
             monitor_test(t)
         if args.scan:
             scan_test(t, args.scan)
+        if args.connect:
+            ok = connect_test(t, args.connect)
         if args.shell:
             os.system(f"ssh -i {config.SSH_KEY} -p {config.TEST_SSH_PORT} "
                       "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "
                       "-o LogLevel=ERROR root@127.0.0.1")
-    return 0
+    return 0 if ok else 1
 
 
 # Same channel order as linuxref.MONITOR_SCRIPT, so traces line up.
@@ -125,6 +128,83 @@ def scan_test(t, cycles):
          "grep -vE '^rtwb0: (h2c|c2h) ' | grep -vE 'hw scan: band' | tail -60")
 
 
+CONNECT_SSID = "Stanford"
+
+
+def _wait(t, cond, secs):
+    """Poll a guest shell condition once a second; True once it holds."""
+    r = t.sh(f"i=0; until {cond}; do i=$((i+1)); [ $i -ge {secs} ] && "
+             "exit 1; sleep 1; done", check=False, timeout=secs + 30)
+    return r.returncode == 0
+
+
+def connect_test(t, cycles):
+    """Station mode: connect to the campus network's strongest 5 GHz BSS
+    (as linuxref.SCRIPT picks it), get an address by DHCP and ping
+    through it, then disconnect (`down'); N times. rtwb0 lives in routing
+    domain 1, which has no other interface, so the ping can only go over
+    the air (the test VM's own NIC is in domain 0)."""
+    t.sh("dmesg > /tmp/dmesg.boot")
+    r = t.sh("echo RTWB-STAGE scan > /dev/console; "
+             "ifconfig rtwb0 rdomain 1 nwid rtwb-no-such-network up && "
+             "sleep 8 && ifconfig rtwb0 scan; ifconfig rtwb0 down -nwid",
+             capture=True, timeout=90)
+    best = None
+    for l in r.stdout.decode(errors="replace").splitlines():
+        m = re.search(r"nwid (\S+) chan (\d+) bssid (\S+) (-?\d+)(dBm|%)", l)
+        if m and m[1] == CONNECT_SSID and int(m[2]) > 14 and \
+                (best is None or int(m[4]) > best[2]):
+            best = (m[3], int(m[2]), int(m[4]), m[5])
+    if best is None:
+        print(r.stdout.decode(errors="replace"))
+        print(f"connect: FAILED (no 5 GHz BSS of {CONNECT_SSID} found)")
+        return False
+    print(f"== {CONNECT_SSID}: strongest 5 GHz BSS {best[0]}, "
+          f"chan {best[1]}, signal {best[2]}{best[3]}")
+    ok = True
+    for i in range(1, cycles + 1):
+        print(f"== connect {i}")
+        t.sh(f"echo RTWB-STAGE connect {i} > /dev/console; "
+             f"ifconfig rtwb0 nwid {CONNECT_SSID} bssid {best[0]} debug up",
+             timeout=60)
+        if not _wait(t, "ifconfig rtwb0 | grep -q 'status: active'", 40):
+            print("   FAIL: not associated after 40s")
+            ok = False
+        else:
+            t.sh(f"echo RTWB-STAGE dhcp {i} > /dev/console; "
+                 "ifconfig rtwb0 inet autoconf", timeout=30)
+            if not _wait(t, "ifconfig rtwb0 | grep -q 'inet '", 40):
+                print("   FAIL: no DHCP lease after 40s")
+                ok = False
+            else:
+                t.sh("ifconfig rtwb0 | grep -E 'inet |media|status|ieee80211'; "
+                     "route -T 1 -n get 1.1.1.1 | grep -E 'gateway|interface'; "
+                     "netstat -I rtwb0 -n | sed -n 2p > /tmp/pkts.0",
+                     timeout=30)
+                r = t.sh(f"echo RTWB-STAGE ping {i} > /dev/console; "
+                         "ping -V 1 -c 20 -w 2 1.1.1.1", check=False,
+                         capture=True, timeout=90)
+                out = r.stdout.decode(errors="replace")
+                print("   " + "\n   ".join(l for l in out.splitlines()
+                                            if "packets" in l or "round-trip" in l))
+                if r.returncode != 0:
+                    print("   FAIL: ping")
+                    ok = False
+                t.sh("echo '   rtwb0 counters (Ipkts Ierrs Opkts Oerrs), "
+                     "before/after:'; for f in /tmp/pkts.0; do "
+                     "awk '{print \"    \", $5, $6, $7, $8}' $f; done; "
+                     "netstat -I rtwb0 -n | sed -n 2p | "
+                     "awk '{print \"    \", $5, $6, $7, $8}'", timeout=30)
+        t.sh(f"echo RTWB-STAGE down {i} > /dev/console; "
+             "ifconfig rtwb0 down -inet && ifconfig rtwb0 -debug && "
+             "sleep 1", timeout=60)
+    t.sh("ifconfig rtwb0 -nwid -bssid rdomain 0")
+    t.sh("dmesg | diff /tmp/dmesg.boot - | sed -n 's/^> //p' | "
+         "grep -vE '^rtwb0: (h2c|c2h) ' | grep -vE 'hw scan: band' | tail -80")
+    print("connect: " + ("OK" if ok else "FAILED"))
+    return ok
+
+
 def cmd_trace_linux(args):
     """Run stock Linux rtw89 against the card, recording all MMIO."""
     if args.probe_only:
@@ -156,8 +236,15 @@ def cmd_tracecheck(args):
     ours = args.trace or os.path.join(config.RUN, "test", "qemu.log")
     refs = [os.path.join(config.VM, "ref", "traces", f)
             for f in ("linux-probe.log", "linux-connect.log",
-                      "linux-connect-2.log", "linux-updown.log")]
-    allowed = set()
+                      "linux-connect-2.log", "linux-connect-h2c.log",
+                      "linux-updown.log")]
+    # Registers rtw89 writes only on data-dependent branches the reference
+    # runs never took. Each entry must cite the rtw89 code that writes it.
+    allowed = {
+        # R_DPK_CFG3 (BB 0x80c0): _dpk_pas_read(), reached from _dpk_agc()
+        # only when the measured gain-loss index is 0. DPK report select.
+        (2, 0x180c0),
+    }
     for r in refs:
         allowed |= trace.written_regs(r)
     names = regnames.load()
@@ -217,6 +304,19 @@ def cmd_chancmp(args):
     return 0
 
 
+def cmd_connectcmp(args):
+    """Compare our last connect test with Linux's (messages, registers)."""
+    from rtwbt import connectcmp
+    ref = os.path.join(config.VM, "ref", "traces")
+    run = os.path.join(config.RUN, "test")
+    connectcmp.compare(os.path.join(ref, "linux-connect-h2c.log"),
+                       os.path.join(ref, "linux-connect-h2c.console"),
+                       os.path.join(run, "qemu.log"),
+                       os.path.join(run, "serial.log"),
+                       args.cycle, args.verbose)
+    return 0
+
+
 def cmd_scancmp(args):
     """Compare our last scan test with Linux's (registers, firmware messages)."""
     from rtwbt import scancmp
@@ -251,6 +351,9 @@ def main():
     b.add_argument("--scan", type=int, metavar="N", default=0,
                    help="station mode: N up/scan/down cycles, then continuous "
                         "scanning (probe requests are transmitted)")
+    b.add_argument("--connect", type=int, metavar="N", default=0,
+                   help=f"station mode: N times connect to {CONNECT_SSID}, "
+                        "DHCP, ping 1.1.1.1 over the air, down")
     tl = sub.add_parser("trace-linux", help="record Linux rtw89 reference trace")
     tl.add_argument("--no-trace", action="store_true")
     tl.add_argument("--probe-only", action="store_true",
@@ -280,6 +383,12 @@ def main():
                         help="compare last `boot --trace --scan N` with Linux's "
                              "`trace-linux --scan`")
     sc.add_argument("--scan", type=int, help="list the differences of one scan")
+    nc = sub.add_parser("connectcmp",
+                        help="compare last `boot --trace --connect N` with "
+                             "Linux's `trace-linux`")
+    nc.add_argument("--cycle", type=int, default=1)
+    nc.add_argument("--verbose", action="store_true",
+                    help="list the differences")
     args = p.parse_args()
 
     if args.cmd == "make-base":
@@ -300,6 +409,8 @@ def main():
         return cmd_updowncmp(args)
     elif args.cmd == "chancmp":
         return cmd_chancmp(args)
+    elif args.cmd == "connectcmp":
+        return cmd_connectcmp(args)
     elif args.cmd == "scancmp":
         return cmd_scancmp(args)
     elif args.cmd == "host-restore":

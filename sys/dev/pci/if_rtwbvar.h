@@ -144,6 +144,16 @@ struct rtwb_tx_bd {			/* struct rtw89_pci_tx_bd_32 */
 	uint32_t	dma;
 } __packed;
 
+struct rtwb_tx_addr_info {		/* struct rtw89_pci_tx_addr_info_32 */
+	uint16_t	length;
+	uint16_t	option;
+	uint32_t	dma;
+} __packed;
+
+#define RTWB_TXWD_BODY_SIZE	24	/* struct rtw89_txwd_body */
+#define RTWB_TXWD_INFO_SIZE	24	/* struct rtw89_txwd_info */
+#define RTWB_TXWP_INFO_SIZE	8	/* struct rtw89_pci_tx_wp_info */
+
 struct rtwb_rx_bd {			/* struct rtw89_pci_rx_bd_32 */
 	uint16_t	buf_size;
 	uint16_t	opt;
@@ -166,6 +176,29 @@ struct rtwb_ch_regs {
 	uint32_t	desa_l;		/* ring base address, low (+4: high) */
 };
 
+/*
+ * TX WD page (struct rtw89_pci_tx_wd): the WD body, WD info, WP info and
+ * address info of one frame, RTW89_PCI_TXWD_PAGE_SIZE bytes in the ring's
+ * WD pool. A page goes back to the free list once its BD has been
+ * reclaimed (it is no longer `busy') and the firmware has released the
+ * frame with a release report (m is NULL).
+ */
+#define RTWB_TXWD_PAGE_SIZE	128	/* RTW89_PCI_TXWD_PAGE_SIZE */
+#define RTWB_TX_MAXSIZE		RTWB_RX_BUF_SIZE
+
+struct rtwb_tx_wd {
+	struct mbuf		*m;
+	struct ieee80211_node	*ni;
+	bus_dmamap_t		map;
+	uint16_t		len;
+	int			busy;	/* on rtw89's busy_pages list */
+};
+
+/*
+ * TX ring (struct rtw89_pci_tx_ring). Data rings carry WD pages; the WD
+ * of the frame in BD i is bd_wd[i]. The firmware command ring (CH12)
+ * uses fixed buffer slots instead (sc_h2c_buf).
+ */
 struct rtwb_tx_ring {
 	const struct rtwb_ch_regs *regs;
 	uint32_t	bdram_val;
@@ -174,6 +207,43 @@ struct rtwb_tx_ring {
 	bus_size_t	bd_off;		/* offset in the TX BD pool */
 	int		wp;		/* next BD the host fills */
 	int		rp;		/* next BD the hardware completes */
+
+	struct rtwb_dmamem wd_pool;
+	struct rtwb_tx_wd *wd;		/* RTW89_PCI_TXWD_NUM_MAX pages */
+	uint16_t	*free_wd;	/* FIFO of free pages */
+	int		free_head;
+	int		free_num;	/* wd_ring->curr_num */
+	uint16_t	bd_wd[RTWB_TXBD_NUM];
+};
+
+/*
+ * TX descriptor information (struct rtw89_tx_desc_info), the fields
+ * rtw89_core_fill_txdesc uses for frames without hardware encryption.
+ */
+struct rtwb_tx_desc_info {
+	uint16_t	pkt_size;
+	uint8_t		mac_id;
+	uint8_t		qsel;
+	uint8_t		ch_dma;
+	uint8_t		hdr_llc_len;
+	uint8_t		is_bmc;
+	uint8_t		en_wd_info;
+	uint8_t		wd_page;
+	uint8_t		use_rate;
+	uint8_t		dis_data_fb;
+	uint8_t		tid_indicate;
+	uint8_t		agg_en;
+	uint8_t		bk;
+	uint8_t		ampdu_density;
+	uint8_t		ampdu_num;
+	uint16_t	data_rate;
+	uint16_t	data_retry_lowest_rate;
+	uint16_t	seq;
+	uint8_t		hw_ssn_sel;
+	uint8_t		hw_seq_mode;
+	uint8_t		port;
+	uint8_t		stbc;
+	uint8_t		ldpc;
 };
 
 struct rtwb_rx_data {
@@ -325,8 +395,95 @@ struct rtwb_vif {
 	uint8_t		self_role;	/* enum rtw89_self_role */
 	uint8_t		mac_addr[ETHER_ADDR_LEN];
 	uint8_t		bssid[ETHER_ADDR_LEN];
+	uint8_t		trigger;	/* HE trigger frames; always 0 */
+	uint16_t	aid;		/* vif->cfg.aid */
+	uint16_t	beacon_int;	/* bss_conf->beacon_int, TU; 0: none */
+	uint8_t		dtim_period;	/* bss_conf->dtim_period */
 	struct rtwb_addr_cam_entry addr_cam;
 	struct rtwb_bssid_cam_entry bssid_cam;
+};
+
+/*
+ * Rate adaptation parameters handed to the firmware (struct rtw89_ra_info,
+ * the fields the AX RA H2C carries).
+ */
+struct rtwb_ra_info {
+	uint8_t		is_dis_ra;
+	uint8_t		mode_ctrl;	/* RTW89_RA_MODE_* */
+	uint8_t		bw_cap;		/* enum rtw89_bandwidth */
+	uint8_t		macid;
+	uint8_t		dcm_cap;
+	uint8_t		er_cap;
+	uint8_t		init_rate_lv;
+	uint8_t		upd_all;
+	uint8_t		en_sgi;
+	uint8_t		ldpc_cap;
+	uint8_t		stbc_cap;
+	uint8_t		ss_num;
+	uint8_t		giltf;
+	uint8_t		upd_bw_nss_mask;
+	uint8_t		upd_mask;
+	uint64_t	ra_mask;
+	uint8_t		fix_giltf_en;
+	uint8_t		fix_giltf;
+	uint8_t		partial_bw_er;
+	uint8_t		band;
+	/* CSI rate control, when the AP is a beamformer */
+	uint8_t		fixed_csi_rate_en;
+	uint8_t		ra_csi_rate_en;
+	uint8_t		cr_tbl_sel;
+	uint8_t		band_num;
+	uint8_t		csi_bw;
+	uint8_t		csi_gi_ltf;
+	uint8_t		csi_mcs_ss_idx;
+	uint8_t		csi_mode;
+};
+
+/* What the firmware's RA status report says about our TX rate. */
+struct rtwb_ra_report {
+	int		valid;
+	uint8_t		mode;		/* RTW89_RA_RPT_MODE_* */
+	uint8_t		mcs;		/* legacy: hw rate; else mcs */
+	uint8_t		nss;		/* 1..4, HT/VHT/HE */
+	uint8_t		bw;		/* enum rtw89_bandwidth */
+	uint8_t		gi_ltf;		/* RTW89_GILTF_* (SGI when nonzero) */
+};
+
+/* An RX BA CAM entry (struct rtw89_ba_cam_entry); bacam_num of them. */
+#define RTWB_BACAM_NUM		2
+struct rtwb_ba_cam_entry {
+	int		used;		/* in rtw89_cam_info::ba_cam_map */
+	uint8_t		tid;
+};
+
+/*
+ * The AP a station is connected to (struct rtw89_sta_link, the fields
+ * used). As in rtw89, a station's link shares the vif's MAC ID. The AP's
+ * capabilities are read from net80211's ic_bss node when needed.
+ */
+struct rtwb_sta {
+	int		added;		/* sta_add done (net80211 AUTH) */
+	int		assoc;		/* rtw89_assoc_link_set */
+	uint8_t		mac_id;
+	/*
+	 * What mac80211 keeps in the link_sta: the AP's capabilities as
+	 * far as both sides support them (see rtwb_sta_set_caps).
+	 */
+	uint8_t		ht;		/* ht_cap.ht_supported */
+	uint8_t		vht;		/* vht_cap.vht_supported */
+	uint16_t	ht_cap;		/* ht_cap.cap, IEEE80211_HTCAP_* */
+	uint8_t		ht_rx_mask[4];	/* ht_cap.mcs.rx_mask */
+	uint32_t	vht_cap;	/* vht_cap.cap, IEEE80211_VHTCAP_* */
+	uint16_t	vht_rx_mcs_map;	/* vht_cap.vht_mcs.rx_mcs_map */
+	uint8_t		rx_nss;
+	uint16_t	supp_rates;	/* supp_rates[band] (rtwb_rate_bitmap) */
+	uint32_t	avg_rssi;	/* ewma_rssi internal value, see rtwb_rx.c */
+	struct rtwb_ra_info ra;
+	struct rtwb_ra_report ra_report;
+	struct rtwb_ba_cam_entry ba_cam[RTWB_BACAM_NUM];
+	/* rtwvif_link->general_pkt_list: PS-Poll, null, QoS null */
+	uint8_t		general_pkt[3];
+	int		general_pkt_num;
 };
 
 /*
@@ -612,16 +769,18 @@ struct rtwb_btc_module {		/* struct rtw89_btc_module */
 	uint8_t		wa_type;
 };
 
-struct rtwb_btc_wl_rlink {		/* struct rtw89_btc_wl_role_info_v2 */
+struct rtwb_btc_wl_rlink {		/* struct rtw89_btc_wl_rlink */
 	uint8_t		connected;
 	uint8_t		pid;
 	uint8_t		phy;
 	uint8_t		noa;
 	uint8_t		rf_band;
+	uint8_t		active;
 	uint8_t		client_ps;
 	uint8_t		bw;
 	uint8_t		role;
 	uint8_t		ch;
+	uint8_t		mode;		/* BIT(BTC_WL_MODE_*) */
 	uint32_t	noa_dur;
 };
 
@@ -655,9 +814,19 @@ struct rtwb_btc_wl_link_info {
 	uint8_t		pid;		/* port */
 	uint8_t		active;
 	uint8_t		connected;	/* MLME_* */
+	uint8_t		mode;		/* BIT(BTC_WL_MODE_*) */
 	uint8_t		band;
 	uint8_t		ch;
 	uint8_t		bw;
+	uint32_t	tx_time;	/* backed up while the TX limit is on */
+	uint8_t		tx_retry;
+};
+
+struct rtwb_btc_wl_afh_info {		/* struct rtw89_btc_wl_afh_info */
+	uint8_t		en;
+	uint8_t		ch;
+	uint8_t		bw;
+	uint8_t		band;
 };
 
 struct rtwb_btc_wl_info {		/* struct rtw89_btc_wl_info */
@@ -678,10 +847,13 @@ struct rtwb_btc_wl_info {		/* struct rtw89_btc_wl_info */
 	uint8_t		scan;
 	uint8_t		traffic_dir;	/* BIT(RTW89_TFC_UL/DL) */
 	uint8_t		_4way;
-	uint8_t		connecting;	/* dhcp, roaming, transacting, handshake */
+	uint8_t		transacting;	/* (dis)connecting */
 	uint8_t		bg_mode;
 	uint8_t		scan_band;	/* scan_info.band[RTW89_PHY_0] */
 	uint8_t		scan_phy_map;	/* scan_info.phy_map */
+	uint8_t		link_mode_chg;	/* set once, never cleared (rtw89) */
+	/* afh_info_last[RTW89_MAC_0][RTW89_BAND_2G] */
+	struct rtwb_btc_wl_afh_info afh_info_last;
 	uint32_t	scbd;		/* scoreboard bits shown to BT */
 	int		scbd_chg;
 };
@@ -820,6 +992,7 @@ struct rtwb_btc_dm {			/* struct rtw89_btc_dm */
 	uint8_t		tdma_no_sync;	/* error.map.tdma_no_sync */
 	uint8_t		tdma_nonsync_cnt; /* cnt_dm[BTC_DCNT_TDMA_NONSYNC] */
 	uint8_t		wl_btg_rx;
+	uint8_t		wl_stb_chg;
 	uint8_t		wl_pre_agc;
 	uint8_t		wl_pre_agc_rb;
 	uint8_t		slot_dur[CXST_MAX];
@@ -848,6 +1021,16 @@ struct rtwb_btc {
 	uint8_t		state_map;	/* cx.state_map: BTC_W* */
 	struct timeout	devinfo_to;	/* rtwdev->coex_bt_devinfo_work */
 	struct task	devinfo_task;
+	struct timeout	act1_to;	/* rtwdev->coex_act1_work */
+	struct task	act1_task;
+	/*
+	 * The AP's TX time and retry overrides in the firmware's CMAC table
+	 * (struct rtw89_sta_link), set by the TX limit.
+	 */
+	uint8_t		cctl_tx_time;
+	uint8_t		ampdu_max_time;	/* 4 bits */
+	uint8_t		cctl_tx_retry_limit;
+	uint8_t		data_tx_cnt_lmt; /* 6 bits */
 	uint32_t	rpt_en_map;	/* fwinfo.rpt_en_map */
 	/* fwinfo.rpt_fbtc_mregval (fcxmreg 2) */
 	int		mreg_valid;
@@ -944,6 +1127,10 @@ struct rtwb_stats {
 	uint32_t	rx_other;
 	uint32_t	rx_err;		/* dropped by the RX path */
 	uint32_t	rpp;		/* TX release reports */
+	uint32_t	tx_acked;	/* release reports, by status */
+	uint32_t	tx_retry_lmt;
+	uint32_t	tx_life_time;
+	uint32_t	tx_mac_id_drop;
 	uint32_t	c2h_rec_ack;
 	uint32_t	c2h_done_ack;
 	uint32_t	c2h_log;
@@ -1029,7 +1216,15 @@ struct rtwb_softc {
 	struct timeout		sc_track_to;
 	struct task		sc_track_task;	/* rtwdev->track_work */
 	struct task		sc_regd_task;	/* cfg80211 regulatory hints */
-	struct task		sc_scan_task;	/* start a scan (SCAN state) */
+	struct task		sc_newstate_task; /* net80211 state changes */
+	enum ieee80211_state	sc_ns_nstate;	/* for sc_newstate_task */
+	int			sc_ns_arg;
+	struct task		sc_conf_tx_task; /* EDCA and slot time changes */
+	struct task		sc_ba_task;	/* RX Block Ack sessions */
+	uint16_t		sc_ba_start_tidmask;
+	uint16_t		sc_ba_stop_tidmask;
+	uint16_t		sc_ba_ssn[IEEE80211_NUM_TID];
+	uint16_t		sc_ba_winsize[IEEE80211_NUM_TID];
 	char			sc_regd_hint[3];	/* country for regd_task */
 	int			sc_bss_country_done;	/* country IE looked at */
 	void			(*sc_recv_mgmt)(struct ieee80211com *,
@@ -1063,11 +1258,13 @@ struct rtwb_softc {
 	struct rtwb_dmamem	sc_rxbd_pool;	/* BD rings of both RX channels */
 	struct rtwb_dmamem	sc_h2c_buf;	/* one slot per CH12 BD */
 	struct rtwb_tx_ring	sc_tx[RTWB_TXCH_NUM];
+	uint32_t		sc_qfullmsk;	/* TX rings without room */
 	struct rtwb_rx_ring	sc_rx[RTWB_RXCH_NUM];
 
 	/* PHY (rtwb_phy.c) */
 	struct rtwb_bb_gain_info sc_bb_gain;
 	struct rtwb_vif		sc_vif;
+	struct rtwb_sta		sc_sta;		/* the AP, in station mode */
 	int			sc_pure_mon_vif; /* pure_monitor_mode_vif */
 	uint32_t		sc_rx_fltr;	/* rtw89_hal::rx_fltr */
 	int			sc_conf_monitor; /* IEEE80211_CONF_MONITOR */
@@ -1099,6 +1296,9 @@ struct rtwb_softc {
 };
 
 #define DEVNAME(sc)	((sc)->sc_dev.dv_xname)
+
+/* rtw89 core.h, RTW89_RSSI_RAW_TO_DBM */
+#define RTWB_RSSI_RAW_TO_DBM(rssi)	((int8_t)((rssi) >> RSSI_FACTOR) - MAX_RSSI)
 
 #ifdef RTWB_DEBUG
 #define DPRINTF(x)	do { printf x; } while (0)
@@ -1311,6 +1511,10 @@ int	rtwb_mac_remove_vif(struct rtwb_softc *);
 void	rtwb_mac_set_rx_fltr(struct rtwb_softc *, uint32_t);
 void	rtwb_mac_configure_filter(struct rtwb_softc *);
 void	rtwb_mac_port_cfg_rx_sync(struct rtwb_softc *, int);
+void	rtwb_mac_port_update(struct rtwb_softc *);
+void	rtwb_mac_vif_type_mapping(struct rtwb_softc *, int);
+void	rtwb_mac_bf_assoc(struct rtwb_softc *);
+void	rtwb_mac_bf_disassoc(struct rtwb_softc *);
 
 /* rtwb_pci.c */
 int	rtwb_pci_alloc(struct rtwb_softc *);
@@ -1326,6 +1530,18 @@ void	rtwb_pci_flush_queues(struct rtwb_softc *);
 void	rtwb_pci_deinit(struct rtwb_softc *);
 void	rtwb_pci_reset(struct rtwb_softc *);
 void	rtwb_pci_recalc_int_mit(struct rtwb_softc *);
+int	rtwb_pci_tx_write(struct rtwb_softc *, struct mbuf *,
+	    struct ieee80211_node *, const struct rtwb_tx_desc_info *);
+void	rtwb_pci_tx_kick_off(struct rtwb_softc *, int);
+int	rtwb_pci_check_and_reclaim_tx_resource(struct rtwb_softc *, int);
+
+/* rtwb_tx.c */
+int	rtwb_core_get_ch_dma(struct rtwb_softc *, uint8_t);
+uint16_t rtwb_rate_bitmap(struct ieee80211com *, struct ieee80211_node *,
+	    int);
+void	rtwb_core_fill_txdesc(const struct rtwb_tx_desc_info *, void *);
+void	rtwb_start(struct ifnet *);
+void	rtwb_tx_resume(struct rtwb_softc *);
 
 /* if_rtwb.c */
 void	rtwb_query_rxdesc(struct rtwb_rx_desc_info *, const uint8_t *,
@@ -1362,6 +1578,14 @@ int	rtwb_fw_h2c_del_pkt_offload(struct rtwb_softc *, uint8_t);
 int	rtwb_fw_h2c_scan_list_offload(struct rtwb_softc *,
 	    const struct rtwb_mac_chinfo *, int);
 int	rtwb_fw_h2c_scan_offload(struct rtwb_softc *, int);
+int	rtwb_fw_h2c_assoc_cmac_tbl(struct rtwb_softc *);
+int	rtwb_fw_h2c_ra(struct rtwb_softc *, const struct rtwb_ra_info *, int);
+int	rtwb_fw_h2c_set_edca(struct rtwb_softc *, uint8_t, uint32_t);
+int	rtwb_fw_h2c_ba_cam(struct rtwb_softc *, int, uint8_t, uint16_t,
+	    uint16_t);
+int	rtwb_fw_h2c_general_pkt(struct rtwb_softc *, struct ieee80211_node *);
+void	rtwb_fw_release_general_pkt_list(struct rtwb_softc *);
+void	rtwb_fw_pkt_drop_sta(struct rtwb_softc *);
 void	rtwb_fw_complete_cond(struct rtwb_softc *, u_int, int);
 void	rtwb_fw_c2h_irqsafe(struct rtwb_softc *, struct mbuf *);
 void	rtwb_fw_c2h_work(void *);
@@ -1382,6 +1606,9 @@ int	rtwb_phy_write_rf_v1(struct rtwb_softc *, int, uint32_t, uint32_t,
 int	rtwb_phy_init_bb_reg(struct rtwb_softc *);
 int	rtwb_phy_init_rf_reg(struct rtwb_softc *);
 int	rtwb_phy_init_rf_nctl(struct rtwb_softc *);
+int	rtwb_sta_has_beamformer_cap(const struct rtwb_sta *);
+void	rtwb_phy_ra_assoc(struct rtwb_softc *);
+void	rtwb_phy_c2h_ra_rpt(struct rtwb_softc *, const uint8_t *, uint32_t);
 
 /* rtwb_dm.c */
 void	rtwb_phy_dm_init(struct rtwb_softc *);

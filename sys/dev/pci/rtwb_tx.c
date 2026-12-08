@@ -1,0 +1,453 @@
+/*	$OpenBSD$	*/
+
+/*
+ * Copyright (c) 2026 The rtwb authors
+ *
+ * Permission to use, copy, modify, and distribute this software for any
+ * purpose with or without fee is hereby granted, provided that the above
+ * copyright notice and this permission notice appear in all copies.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+ * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+ * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+ * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+ * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+ */
+
+/*
+ * Transmit path: net80211 frames to TX descriptors (rtw89 core.c,
+ * rtw89_core_tx_write and rtw89_core_fill_txdesc), and the interface's
+ * output queue. Rates of data frames are chosen by the firmware's rate
+ * adaptation; management frames go out at the lowest basic rate, as in
+ * rtw89. There is no hardware encryption and no TX aggregation yet.
+ */
+
+#include <sys/param.h>
+#include <sys/systm.h>
+#include <sys/device.h>
+#include <sys/mbuf.h>
+#include <sys/rwlock.h>
+#include <sys/task.h>
+
+#include <machine/bus.h>
+
+#include <net/if.h>
+#include <net/if_llc.h>
+#include <net/if_media.h>
+#include <netinet/in.h>
+#include <netinet/if_ether.h>
+
+#include <net80211/ieee80211_var.h>
+
+#include <dev/pci/pcireg.h>
+#include <dev/pci/pcivar.h>
+
+#include <dev/pci/if_rtwbreg.h>
+#include <dev/pci/if_rtwbvar.h>
+
+#include "bpfilter.h"
+
+#if NBPFILTER > 0
+#include <net/bpf.h>
+#endif
+
+/*
+ * A data ring is marked full while it has room for fewer frames than
+ * this, so that the frame being queued always fits.
+ */
+#define RTWB_TX_RESERVE		2
+
+/* rtw89_core_get_ch_dma: TX channel of a queue selector. */
+int
+rtwb_core_get_ch_dma(struct rtwb_softc *sc, uint8_t qsel)
+{
+	switch (qsel) {
+	default:
+		printf("%s: Cannot map qsel to dma: %d\n", DEVNAME(sc), qsel);
+		/* FALLTHROUGH */
+	case RTW89_TX_QSEL_BE_0:
+	case RTW89_TX_QSEL_BE_1:
+	case RTW89_TX_QSEL_BE_2:
+	case RTW89_TX_QSEL_BE_3:
+		return RTWB_TXCH_ACH0;
+	case RTW89_TX_QSEL_BK_0:
+	case RTW89_TX_QSEL_BK_1:
+	case RTW89_TX_QSEL_BK_2:
+	case RTW89_TX_QSEL_BK_3:
+		return RTWB_TXCH_ACH1;
+	case RTW89_TX_QSEL_VI_0:
+	case RTW89_TX_QSEL_VI_1:
+	case RTW89_TX_QSEL_VI_2:
+	case RTW89_TX_QSEL_VI_3:
+		return RTWB_TXCH_ACH2;
+	case RTW89_TX_QSEL_VO_0:
+	case RTW89_TX_QSEL_VO_1:
+	case RTW89_TX_QSEL_VO_2:
+	case RTW89_TX_QSEL_VO_3:
+		return RTWB_TXCH_ACH3;
+	case RTW89_TX_QSEL_B0_MGMT:
+		return RTWB_TXCH_CH8;
+	case RTW89_TX_QSEL_B0_HI:
+		return RTWB_TXCH_CH9;
+	case RTW89_TX_QSEL_B1_MGMT:
+		return RTW89_TXCH_CH10;
+	case RTW89_TX_QSEL_B1_HI:
+		return RTW89_TXCH_CH11;
+	}
+}
+
+/* rtw89_core_get_qsel */
+static uint8_t
+rtwb_core_get_qsel(struct rtwb_softc *sc, uint8_t tid)
+{
+	switch (tid) {
+	default:
+		printf("%s: Should use tag 1d: %d\n", DEVNAME(sc), tid);
+		/* FALLTHROUGH */
+	case 0:
+	case 3:
+		return RTW89_TX_QSEL_BE_0;
+	case 1:
+	case 2:
+		return RTW89_TX_QSEL_BK_0;
+	case 4:
+	case 5:
+		return RTW89_TX_QSEL_VI_0;
+	case 6:
+	case 7:
+		return RTW89_TX_QSEL_VO_0;
+	}
+}
+
+/* rtw89_core_get_tid_indicate */
+static uint8_t
+rtwb_core_get_tid_indicate(uint8_t tid)
+{
+	switch (tid) {
+	case 3:
+	case 2:
+	case 5:
+	case 7:
+		return 1;
+	default:
+		return 0;
+	}
+}
+
+/*
+ * The rates of a node as mac80211 keeps them: a bitmap over the band's
+ * bitrate table (CCK 1, 2, 5.5, 11 and then OFDM 6..54 Mb/s on 2 GHz,
+ * OFDM only on 5 GHz), which is also the order of the hardware rate
+ * codes from RTW89_HW_RATE_CCK1 / RTW89_HW_RATE_OFDM6 on. With
+ * `basic', only the basic rates (bss_conf->basic_rates), else all
+ * rates in common with the AP (link_sta->supp_rates).
+ */
+uint16_t
+rtwb_rate_bitmap(struct ieee80211com *ic, struct ieee80211_node *ni,
+    int basic)
+{
+	static const uint8_t rates_2ghz[] =
+	    { 2, 4, 11, 22, 12, 18, 24, 36, 48, 72, 96, 108 };
+	static const uint8_t rates_5ghz[] =
+	    { 12, 18, 24, 36, 48, 72, 96, 108 };
+	const struct ieee80211_rateset *rs = &ni->ni_rates;
+	const uint8_t *tbl;
+	uint16_t map = 0;
+	int i, j, n;
+
+	if (IEEE80211_IS_CHAN_2GHZ(ni->ni_chan)) {
+		tbl = rates_2ghz;
+		n = nitems(rates_2ghz);
+	} else {
+		tbl = rates_5ghz;
+		n = nitems(rates_5ghz);
+	}
+	for (i = 0; i < rs->rs_nrates; i++) {
+		if (basic && !(rs->rs_rates[i] & IEEE80211_RATE_BASIC))
+			continue;
+		for (j = 0; j < n; j++) {
+			if ((rs->rs_rates[i] & IEEE80211_RATE_VAL) == tbl[j])
+				map |= 1 << j;
+		}
+	}
+	return map;
+}
+
+/*
+ * rtw89_core_get_mgmt_rate / rtw89_core_get_data_rate: the band's lowest
+ * rate, or the lowest of `rates' once there is a station. (mac80211's
+ * IEEE80211_TX_CTL_NO_CCK_RATE is never set for the frames net80211
+ * sends here, and there is no P2P.)
+ */
+static uint16_t
+rtwb_core_get_lowest_rate(struct rtwb_softc *sc, uint16_t rates)
+{
+	uint16_t lowest_rate;
+
+	if (sc->sc_chan.band_type == RTW89_BAND_2G)
+		lowest_rate = RTW89_HW_RATE_CCK1;
+	else
+		lowest_rate = RTW89_HW_RATE_OFDM6;
+	if (!sc->sc_sta.added || rates == 0)
+		return lowest_rate;
+	return ffs(rates) - 1 + lowest_rate;
+}
+
+/*
+ * rtw89_core_tx_update_mgmt_info. The station's MAC ID is the vif's
+ * (rtw89_core_tx_get_mac_id), and frames are never sent after DTIM
+ * (hiq), so port is 0 and the queue is B0_MGMT.
+ */
+static void
+rtwb_core_tx_update_mgmt_info(struct rtwb_softc *sc,
+    struct rtwb_tx_desc_info *desc, struct ieee80211_node *ni)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+
+	desc->qsel = RTW89_TX_QSEL_B0_MGMT;
+	desc->ch_dma = rtwb_core_get_ch_dma(sc, desc->qsel);
+	desc->port = 0;
+	desc->mac_id = sc->sc_vif.mac_id;
+	desc->hw_ssn_sel = RTW89_MGMT_HW_SSN_SEL;
+	desc->hw_seq_mode = RTW89_MGMT_HW_SEQ_MODE;
+
+	/* fixed data rate for mgmt frames */
+	desc->en_wd_info = 1;
+	desc->use_rate = 1;
+	desc->dis_data_fb = 1;
+	desc->data_rate = rtwb_core_get_lowest_rate(sc,
+	    rtwb_rate_bitmap(ic, ni, 1));
+}
+
+/*
+ * rtw89_core_tx_update_data_info, rtw89_core_tx_update_he_qos_htc,
+ * rtw89_core_tx_update_ampdu_info and rtw89_core_tx_update_llc_hdr.
+ * Without HE, rtw89 adds no HT control field and a_ctrl_bsr stays 0
+ * (so does vif->last_a_ctrl, and bk is not set for it); without TX
+ * Block Ack sessions no frame is aggregated. EAPOL frames (rtw89's
+ * PACKET_EAPOL, from IEEE80211_TX_CTRL_PORT_CTRL_PROTO) set bk.
+ */
+static void
+rtwb_core_tx_update_data_info(struct rtwb_softc *sc,
+    struct rtwb_tx_desc_info *desc, struct mbuf *m, struct ieee80211_node *ni)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct ieee80211_frame *wh = mtod(m, struct ieee80211_frame *);
+	const struct llc *llc;
+	u_int hdrlen = ieee80211_get_hdrlen(wh);
+	uint8_t tid = 0;
+
+	if (ieee80211_has_qos(wh))
+		tid = ieee80211_get_qos(wh) & IEEE80211_QOS_TID;
+
+	desc->ch_dma = rtwb_core_get_ch_dma(sc, rtwb_core_get_qsel(sc, tid));
+	desc->tid_indicate = rtwb_core_get_tid_indicate(tid);
+	desc->qsel = rtwb_core_get_qsel(sc, tid);
+	desc->mac_id = sc->sc_sta.mac_id;
+	desc->port = 0;
+	desc->stbc = sc->sc_sta.ra.stbc_cap;
+	desc->ldpc = sc->sc_sta.ra.ldpc_cap;
+
+	/* enable wd_info for AMPDU */
+	desc->en_wd_info = 1;
+	desc->data_retry_lowest_rate = rtwb_core_get_lowest_rate(sc,
+	    rtwb_rate_bitmap(ic, ni, 0));
+
+	/* rtw89_core_tx_btc_spec_pkt_notify: PACKET_EAPOL */
+	llc = (const struct llc *)(mtod(m, uint8_t *) + hdrlen);
+	if (m->m_len >= hdrlen + LLC_SNAPFRAMELEN &&
+	    llc->llc_dsap == LLC_SNAP_LSAP && llc->llc_ssap == LLC_SNAP_LSAP &&
+	    llc->llc_control == LLC_UI &&
+	    llc->llc_snap.ether_type == htons(ETHERTYPE_EAPOL))
+		desc->bk = 1;
+
+	/* in units of 2 bytes */
+	desc->hdr_llc_len = hdrlen >> 1;
+}
+
+/*
+ * rtw89_core_tx_update_desc_info for a frame from net80211, with
+ * rtw89_core_get_tx_type.
+ */
+static void
+rtwb_core_tx_update_desc_info(struct rtwb_softc *sc,
+    struct rtwb_tx_desc_info *desc, struct mbuf *m, struct ieee80211_node *ni)
+{
+	struct ieee80211_frame *wh = mtod(m, struct ieee80211_frame *);
+	uint8_t type = wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK;
+	uint8_t subtype = wh->i_fc[0] & IEEE80211_FC0_SUBTYPE_MASK;
+
+	memset(desc, 0, sizeof(*desc));
+	desc->pkt_size = m->m_pkthdr.len;
+	desc->seq = letoh16(*(uint16_t *)wh->i_seq) >> IEEE80211_SEQ_SEQ_SHIFT;
+	desc->is_bmc = IEEE80211_IS_MULTICAST(wh->i_addr1);
+	desc->wd_page = 1;
+
+	/* ieee80211_is_mgmt || ieee80211_is_any_nullfunc */
+	if (type == IEEE80211_FC0_TYPE_MGT ||
+	    (type == IEEE80211_FC0_TYPE_DATA &&
+	    (subtype == IEEE80211_FC0_SUBTYPE_NODATA ||
+	    subtype == (IEEE80211_FC0_SUBTYPE_QOS |
+	    IEEE80211_FC0_SUBTYPE_NODATA))))
+		rtwb_core_tx_update_mgmt_info(sc, desc, ni);
+	else
+		rtwb_core_tx_update_data_info(sc, desc, m, ni);
+}
+
+/* rtw89_core_fill_txdesc: WD body and, with en_wd_info, WD info. */
+void
+rtwb_core_fill_txdesc(const struct rtwb_tx_desc_info *desc, void *txdesc)
+{
+	uint32_t *body = txdesc, *info = body + RTWB_TXWD_BODY_SIZE / 4;
+
+	body[0] = htole32(
+	    FIELD_PREP(RTW89_TXWD_BODY0_WD_INFO_EN, desc->en_wd_info) |
+	    FIELD_PREP(RTW89_TXWD_BODY0_CHANNEL_DMA, desc->ch_dma) |
+	    FIELD_PREP(RTW89_TXWD_BODY0_HDR_LLC_LEN, desc->hdr_llc_len) |
+	    FIELD_PREP(RTW89_TXWD_BODY0_WD_PAGE, desc->wd_page) |
+	    FIELD_PREP(RTW89_TXWD_BODY0_HW_SSN_SEL, desc->hw_ssn_sel) |
+	    FIELD_PREP(RTW89_TXWD_BODY0_HW_SSN_MODE, desc->hw_seq_mode));
+	body[2] = htole32(
+	    FIELD_PREP(RTW89_TXWD_BODY2_TID_INDICATE, desc->tid_indicate) |
+	    FIELD_PREP(RTW89_TXWD_BODY2_QSEL, desc->qsel) |
+	    FIELD_PREP(RTW89_TXWD_BODY2_TXPKT_SIZE, desc->pkt_size) |
+	    FIELD_PREP(RTW89_TXWD_BODY2_MACID, desc->mac_id));
+	body[3] = htole32(
+	    FIELD_PREP(RTW89_TXWD_BODY3_SW_SEQ, desc->seq) |
+	    FIELD_PREP(RTW89_TXWD_BODY3_AGG_EN, desc->agg_en) |
+	    FIELD_PREP(RTW89_TXWD_BODY3_BK, desc->bk));
+
+	if (!desc->en_wd_info)
+		return;
+
+	info[0] = htole32(
+	    FIELD_PREP(RTW89_TXWD_INFO0_USE_RATE, desc->use_rate) |
+	    FIELD_PREP(RTW89_TXWD_INFO0_DATA_RATE, desc->data_rate) |
+	    FIELD_PREP(RTW89_TXWD_INFO0_DATA_STBC, desc->stbc) |
+	    FIELD_PREP(RTW89_TXWD_INFO0_DATA_LDPC, desc->ldpc) |
+	    FIELD_PREP(RTW89_TXWD_INFO0_DISDATAFB, desc->dis_data_fb) |
+	    FIELD_PREP(RTW89_TXWD_INFO0_MULTIPORT_ID, desc->port));
+	info[1] = htole32(
+	    FIELD_PREP(RTW89_TXWD_INFO1_MAX_AGGNUM, desc->ampdu_num) |
+	    FIELD_PREP(RTW89_TXWD_INFO1_DATA_RTY_LOWEST_RATE,
+	    desc->data_retry_lowest_rate));
+	info[2] = htole32(
+	    FIELD_PREP(RTW89_TXWD_INFO2_AMPDU_DENSITY, desc->ampdu_density));
+	/* info3: no TX report requested (RTW89_TXWD_INFO3_SPE_RPT) */
+	info[4] = htole32(
+	    FIELD_PREP(RTW89_TXWD_INFO4_RTS_EN, !desc->is_bmc) |
+	    FIELD_PREP(RTW89_TXWD_INFO4_HW_RTS_EN, 1));
+}
+
+/*
+ * rtw89_core_tx_write and rtw89_core_tx_kick_off: queue one frame.
+ * Consumes `m' and the reference on `ni' unless it fails.
+ */
+static int
+rtwb_tx(struct rtwb_softc *sc, struct mbuf *m, struct ieee80211_node *ni)
+{
+	struct ifnet *ifp = &sc->sc_ic.ic_if;
+	struct rtwb_tx_desc_info desc;
+	int error;
+
+	rtwb_core_tx_update_desc_info(sc, &desc, m, ni);
+	if ((error = rtwb_pci_tx_write(sc, m, ni, &desc)) != 0) {
+		printf("%s: failed to transmit skb to HCI\n", DEVNAME(sc));
+		return error;
+	}
+	rtwb_pci_tx_kick_off(sc, desc.ch_dma);
+
+	if (rtwb_pci_check_and_reclaim_tx_resource(sc, desc.ch_dma) <
+	    RTWB_TX_RESERVE) {
+		sc->sc_qfullmsk |= 1 << desc.ch_dma;
+		ifq_set_oactive(&ifp->if_snd);
+	}
+	return 0;
+}
+
+/*
+ * Send what net80211 has queued, as mac80211 hands frames to
+ * rtw89_ops_tx: management frames in any state, data frames once
+ * associated.
+ */
+void
+rtwb_start(struct ifnet *ifp)
+{
+	struct rtwb_softc *sc = ifp->if_softc;
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct ieee80211_node *ni;
+	struct ether_header *eh;
+	struct mbuf *m;
+	int s;
+
+	if (!(ifp->if_flags & IFF_RUNNING) || ifq_is_oactive(&ifp->if_snd))
+		return;
+
+	s = splnet();
+	for (;;) {
+		if (sc->sc_qfullmsk != 0) {
+			ifq_set_oactive(&ifp->if_snd);
+			break;
+		}
+
+		m = mq_dequeue(&ic->ic_mgtq);
+		if (m != NULL) {
+			ni = m->m_pkthdr.ph_cookie;
+			goto sendit;
+		}
+
+		if (ic->ic_state != IEEE80211_S_RUN ||
+		    (ic->ic_xflags & IEEE80211_F_TX_MGMT_ONLY))
+			break;
+
+		m = ifq_dequeue(&ifp->if_snd);
+		if (m == NULL)
+			break;
+		if (m->m_len < sizeof(*eh) &&
+		    (m = m_pullup(m, sizeof(*eh))) == NULL) {
+			ifp->if_oerrors++;
+			continue;
+		}
+#if NBPFILTER > 0
+		if (ifp->if_bpf != NULL)
+			bpf_mtap(ifp->if_bpf, m, BPF_DIRECTION_OUT);
+#endif
+		if ((m = ieee80211_encap(ifp, m, &ni)) == NULL) {
+			ifp->if_oerrors++;
+			continue;
+		}
+sendit:
+#if NBPFILTER > 0
+		if (ic->ic_rawbpf != NULL)
+			bpf_mtap(ic->ic_rawbpf, m, BPF_DIRECTION_OUT);
+#endif
+		if (rtwb_tx(sc, m, ni) != 0) {
+			m_freem(m);
+			ieee80211_release_node(ic, ni);
+			ifp->if_oerrors++;
+		}
+	}
+	splx(s);
+}
+
+/*
+ * After release reports came in: rings with room again take frames,
+ * and the output queue restarts once none is full. Called at IPL_NET.
+ */
+void
+rtwb_tx_resume(struct rtwb_softc *sc)
+{
+	struct ifnet *ifp = &sc->sc_ic.ic_if;
+	int txch;
+
+	for (txch = 0; txch < RTWB_TXCH_NUM; txch++) {
+		if ((sc->sc_qfullmsk & (1 << txch)) &&
+		    rtwb_pci_check_and_reclaim_tx_resource(sc, txch) >=
+		    RTWB_TX_RESERVE)
+			sc->sc_qfullmsk &= ~(1 << txch);
+	}
+	if (sc->sc_qfullmsk == 0 && ifq_is_oactive(&ifp->if_snd))
+		ifq_restart(&ifp->if_snd);
+}

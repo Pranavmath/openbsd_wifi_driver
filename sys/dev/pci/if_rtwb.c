@@ -55,12 +55,25 @@ void	rtwb_attachhook(struct device *);
 void	rtwb_ifattach(struct rtwb_softc *);
 int	rtwb_ioctl(struct ifnet *, u_long, caddr_t);
 int	rtwb_media_change(struct ifnet *);
-void	rtwb_start(struct ifnet *);
 int	rtwb_init(struct ifnet *);
 void	rtwb_stop(struct ifnet *);
 void	rtwb_set_ieee_channel(struct rtwb_softc *, struct ieee80211_channel *);
 int	rtwb_newstate(struct ieee80211com *, enum ieee80211_state, int);
-void	rtwb_scan_task(void *);
+void	rtwb_newstate_task(void *);
+void	rtwb_scan(struct rtwb_softc *);
+void	rtwb_bss_join(struct rtwb_softc *);
+void	rtwb_sta_set_caps(struct rtwb_softc *, struct ieee80211_node *);
+int	rtwb_core_sta_link_assoc(struct rtwb_softc *, struct ieee80211_node *);
+void	rtwb_bss_assoc(struct rtwb_softc *);
+void	rtwb_bss_leave(struct rtwb_softc *, enum ieee80211_state);
+void	rtwb_updateedca(struct ieee80211com *);
+void	rtwb_updateslot(struct ieee80211com *);
+void	rtwb_conf_tx_task(void *);
+int	rtwb_ampdu_rx_start(struct ieee80211com *, struct ieee80211_node *,
+	    uint8_t);
+void	rtwb_ampdu_rx_stop(struct ieee80211com *, struct ieee80211_node *,
+	    uint8_t);
+void	rtwb_ba_task(void *);
 void	rtwb_recv_mgmt(struct ieee80211com *, struct mbuf *,
 	    struct ieee80211_node *, struct ieee80211_rxinfo *, int);
 void	rtwb_track_timeout(void *);
@@ -104,9 +117,9 @@ rtwb_attach(struct device *parent, struct device *self, void *aux)
 	timeout_set(&sc->sc_track_to, rtwb_track_timeout, sc);
 	task_set(&sc->sc_track_task, rtwb_track_task, sc);
 	task_set(&sc->sc_regd_task, rtwb_regd_task, sc);
-	task_set(&sc->sc_scan_task, rtwb_scan_task, sc);
-	timeout_set(&sc->sc_btc.devinfo_to, rtwb_coex_bt_devinfo_timeout, sc);
-	task_set(&sc->sc_btc.devinfo_task, rtwb_coex_bt_devinfo_task, sc);
+	task_set(&sc->sc_newstate_task, rtwb_newstate_task, sc);
+	task_set(&sc->sc_conf_tx_task, rtwb_conf_tx_task, sc);
+	task_set(&sc->sc_ba_task, rtwb_ba_task, sc);
 
 	/* Registers live in BAR 2 (rtw89_pci_setup_mapping). */
 	memtype = pci_mapreg_type(pa->pa_pc, pa->pa_tag, PCI_MAPREG_START + 0x08);
@@ -219,23 +232,63 @@ out:
 }
 
 /*
- * Network interface. Capabilities are kept minimal until transmission
- * exists: no HT/VHT, no crypto; monitor mode receives only.
+ * Network interface: open networks (no crypto yet); monitor mode
+ * receives only.
+ *
+ * The HT and VHT capabilities are rtw89's (rtw89_init_ht_cap,
+ * rtw89_init_vht_cap) as far as net80211 has them, without HE. rtwb
+ * tunes 20 MHz channels only, so the 40 MHz HT capabilities (20/40 MHz,
+ * SGI 40, DSSS/CCK in 40 MHz, MCS 32) are left out.
  */
 void
 rtwb_ifattach(struct rtwb_softc *sc)
 {
+	static const uint16_t ht_highest[] = { 150, 300, 450, 600 };
+	static const uint16_t vht_highest_bw80[] = { 433, 867, 1300, 1733 };
 	struct ieee80211com *ic = &sc->sc_ic;
 	struct ifnet *ifp = &ic->ic_if;
+	int i;
 
 	ic->ic_phytype = IEEE80211_T_OFDM;
 	ic->ic_opmode = IEEE80211_M_STA;
 	ic->ic_state = IEEE80211_S_INIT;
 	ic->ic_caps = IEEE80211_C_MONITOR | IEEE80211_C_SHPREAMBLE |
-	    IEEE80211_C_SHSLOT |
+	    IEEE80211_C_SHSLOT | IEEE80211_C_QOS |
 	    IEEE80211_C_SCANALL |	/* firmware scans all channels */
 	    IEEE80211_C_SCANALLBAND;	/* in both bands at once */
 	IEEE80211_ADDR_COPY(ic->ic_myaddr, sc->sc_efuse.addr);
+
+	ic->ic_htcaps = IEEE80211_HTCAP_LDPC | IEEE80211_HTCAP_SGI20 |
+	    IEEE80211_HTCAP_TXSTBC | (1 << IEEE80211_HTCAP_RXSTBC_SHIFT) |
+	    IEEE80211_HTCAP_AMSDU7935;
+	ic->ic_htxcaps = 0;
+	ic->ic_txbfcaps = 0;
+	ic->ic_aselcaps = 0;
+	/* IEEE80211_HT_MAX_AMPDU_64K, IEEE80211_HT_MPDU_DENSITY_NONE */
+	ic->ic_ampdu_params = IEEE80211_AMPDU_PARAM_SS_NONE | 0x3;
+	for (i = 0; i < sc->sc_rx_nss; i++)
+		ic->ic_sup_mcs[i] = 0xff;
+	ic->ic_max_rxrate = ht_highest[sc->sc_rx_nss - 1];
+	ic->ic_tx_mcs_set = IEEE80211_TX_MCS_SET_DEFINED;
+
+	ic->ic_vhtcaps = IEEE80211_VHTCAP_MAX_MPDU_LENGTH_11454 |
+	    IEEE80211_VHTCAP_SGI80 |
+	    (1 << IEEE80211_VHTCAP_RX_STBC_SS_SHIFT) |
+	    IEEE80211_VHTCAP_HTC_VHT | IEEE80211_VHTCAP_MAX_AMPDU_LEN_MASK |
+	    IEEE80211_VHTCAP_TX_STBC | IEEE80211_VHTCAP_RX_LDPC |
+	    IEEE80211_VHTCAP_MU_BEAMFORMEE | IEEE80211_VHTCAP_SU_BEAMFORMEE |
+	    (3 << IEEE80211_VHTCAP_BEAMFORMEE_STS_SHIFT);
+	ic->ic_vht_rxmcs = ic->ic_vht_txmcs = 0;
+	for (i = 1; i <= IEEE80211_VHT_NUM_SS; i++) {
+		ic->ic_vht_txmcs |= (i <= sc->sc_tx_nss ?
+		    IEEE80211_VHT_MCS_0_9 : IEEE80211_VHT_MCS_SS_NOT_SUPP) <<
+		    IEEE80211_VHT_MCS_FOR_SS_SHIFT(i);
+		ic->ic_vht_rxmcs |= (i <= sc->sc_rx_nss ?
+		    IEEE80211_VHT_MCS_0_9 : IEEE80211_VHT_MCS_SS_NOT_SUPP) <<
+		    IEEE80211_VHT_MCS_FOR_SS_SHIFT(i);
+	}
+	ic->ic_vht_rx_max_lgi_mbit_s = vht_highest_bw80[sc->sc_rx_nss - 1];
+	ic->ic_vht_tx_max_lgi_mbit_s = vht_highest_bw80[sc->sc_tx_nss - 1];
 
 	ic->ic_sup_rates[IEEE80211_MODE_11A] = ieee80211_std_rateset_11a;
 	ic->ic_sup_rates[IEEE80211_MODE_11B] = ieee80211_std_rateset_11b;
@@ -256,6 +309,10 @@ rtwb_ifattach(struct rtwb_softc *sc)
 	ic->ic_newstate = rtwb_newstate;
 	sc->sc_recv_mgmt = ic->ic_recv_mgmt;
 	ic->ic_recv_mgmt = rtwb_recv_mgmt;
+	ic->ic_updateedca = rtwb_updateedca;
+	ic->ic_updateslot = rtwb_updateslot;
+	ic->ic_ampdu_rx_start = rtwb_ampdu_rx_start;
+	ic->ic_ampdu_rx_stop = rtwb_ampdu_rx_stop;
 	ieee80211_media_init(ifp, rtwb_media_change, ieee80211_media_status);
 	sc->sc_flags |= RTWB_F_ATTACHED;
 }
@@ -331,27 +388,6 @@ rtwb_media_change(struct ifnet *ifp)
 		error = rtwb_init(ifp);
 	}
 	return error;
-}
-
-/*
- * Transmission is not implemented yet: anything queued is dropped, so
- * nothing reaches the air. (net80211 queues nothing while in INIT.)
- */
-void
-rtwb_start(struct ifnet *ifp)
-{
-	struct ieee80211com *ic = (struct ieee80211com *)ifp;
-	struct mbuf *m;
-
-	while ((m = mq_dequeue(&ic->ic_mgtq)) != NULL) {
-		ieee80211_release_node(ic, m->m_pkthdr.ph_cookie);
-		m_freem(m);
-		ifp->if_oerrors++;
-	}
-	while ((m = ifq_dequeue(&ifp->if_snd)) != NULL) {
-		m_freem(m);
-		ifp->if_oerrors++;
-	}
 }
 
 /*
@@ -439,12 +475,15 @@ rtwb_stop(struct ifnet *ifp)
 
 	ifp->if_flags &= ~IFF_RUNNING;
 	ifq_clr_oactive(&ifp->if_snd);
-	if (ic->ic_opmode == IEEE80211_M_STA &&
-	    ic->ic_state == IEEE80211_S_RUN)
-		rtwb_regd_hint_disconnect(sc);
+	task_del(sc->sc_taskq, &sc->sc_newstate_task);
+	task_del(sc->sc_taskq, &sc->sc_conf_tx_task);
+	task_del(sc->sc_taskq, &sc->sc_ba_task);
+	sc->sc_ba_start_tidmask = sc->sc_ba_stop_tidmask = 0;
 	/* ieee80211_do_stop cancels a scan (rtw89_ops_cancel_hw_scan). */
-	task_del(sc->sc_taskq, &sc->sc_scan_task);
 	rtwb_scan_cancel_hw_scan(sc);
+	if (ic->ic_opmode == IEEE80211_M_STA &&
+	    ic->ic_state >= IEEE80211_S_AUTH)
+		rtwb_bss_leave(sc, ic->ic_state);
 	sc->sc_newstate(ic, IEEE80211_S_INIT, -1);
 
 	/* rtw89_ops_remove_interface, then rtw89_ops_stop */
@@ -458,39 +497,69 @@ rtwb_stop(struct ifnet *ifp)
 }
 
 /*
- * net80211 state changes. A station's SCAN is a firmware scan, started
- * from rtwb_scan_task since it sleeps; INIT, and RUN in monitor mode,
- * are the other states supported. Authentication and association are
- * not, so a station stays in SCAN after choosing a BSS.
+ * net80211 state changes. A station's take the firmware, which sleeps,
+ * so rtwb_newstate_task carries them out, as iwx does. In monitor mode
+ * only INIT and RUN occur, and they need nothing of the chip.
  */
 int
 rtwb_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg)
 {
 	struct rtwb_softc *sc = ic->ic_if.if_softc;
 
-	if (nstate == IEEE80211_S_SCAN &&
-	    ic->ic_opmode == IEEE80211_M_STA) {
-		task_add(sc->sc_taskq, &sc->sc_scan_task);
-		return 0;
-	}
+	if (ic->ic_opmode == IEEE80211_M_MONITOR)
+		return sc->sc_newstate(ic, nstate, arg);
 
-	if (nstate != IEEE80211_S_INIT &&
-	    !(nstate == IEEE80211_S_RUN &&
-	    ic->ic_opmode == IEEE80211_M_MONITOR)) {
-		DPRINTF(("%s: state %s not supported yet\n", DEVNAME(sc),
-		    ieee80211_state_name[nstate]));
-		return EOPNOTSUPP;
+	if (ic->ic_state == IEEE80211_S_RUN) {
+		task_del(sc->sc_taskq, &sc->sc_conf_tx_task);
+		task_del(sc->sc_taskq, &sc->sc_ba_task);
+		sc->sc_ba_start_tidmask = sc->sc_ba_stop_tidmask = 0;
 	}
+	sc->sc_ns_nstate = nstate;
+	sc->sc_ns_arg = arg;
+	task_add(sc->sc_taskq, &sc->sc_newstate_task);
+	return 0;
+}
 
-	/* cfg80211: connected (connect result), disconnected */
-	if (ic->ic_opmode == IEEE80211_M_STA) {
-		if (nstate == IEEE80211_S_RUN && ic->ic_state != nstate)
-			sc->sc_bss_country_done = 0;
-		else if (ic->ic_state == IEEE80211_S_RUN &&
-		    nstate != ic->ic_state)
-			rtwb_regd_hint_disconnect(sc);
+/*
+ * A station's state change. Leaving a state undoes the connection as
+ * far as it got; SCAN is a firmware scan.
+ */
+void
+rtwb_newstate_task(void *arg)
+{
+	struct rtwb_softc *sc = arg;
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct ifnet *ifp = &ic->ic_if;
+	enum ieee80211_state nstate, ostate;
+	int s;
+
+	rw_enter_write(&sc->sc_ioctl_rwl);
+	s = splnet();
+	if (!(ifp->if_flags & IFF_RUNNING))
+		goto out;
+	nstate = sc->sc_ns_nstate;
+	ostate = ic->ic_state;
+
+	if (nstate <= ostate && ostate >= IEEE80211_S_AUTH)
+		rtwb_bss_leave(sc, ostate);
+
+	switch (nstate) {
+	case IEEE80211_S_SCAN:
+		rtwb_scan(sc);
+		goto out;
+	case IEEE80211_S_AUTH:
+		rtwb_bss_join(sc);
+		break;
+	case IEEE80211_S_RUN:
+		rtwb_bss_assoc(sc);
+		break;
+	default:
+		break;
 	}
-	return sc->sc_newstate(ic, nstate, arg);
+	sc->sc_newstate(ic, nstate, sc->sc_ns_arg);
+out:
+	splx(s);
+	rw_exit_write(&sc->sc_ioctl_rwl);
 }
 
 /*
@@ -500,22 +569,19 @@ rtwb_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg)
  * scan.
  */
 void
-rtwb_scan_task(void *arg)
+rtwb_scan(struct rtwb_softc *sc)
 {
-	struct rtwb_softc *sc = arg;
 	struct ieee80211com *ic = &sc->sc_ic;
 	struct ifnet *ifp = &ic->ic_if;
-	int error, s;
+	int error;
 
-	rw_enter_write(&sc->sc_ioctl_rwl);
-	s = splnet();
-	if (!(ifp->if_flags & IFF_RUNNING) || sc->sc_scan.scanning)
-		goto out;
+	if (sc->sc_scan.scanning)
+		return;
 
 	if ((error = rtwb_scan_hw_scan(sc)) != 0) {
 		printf("%s: could not initiate scan (%d)\n", DEVNAME(sc),
 		    error);
-		goto out;
+		return;
 	}
 
 	/*
@@ -532,9 +598,350 @@ rtwb_scan_task(void *arg)
 	ieee80211_set_link_state(ic, LINK_STATE_DOWN);
 	ieee80211_node_cleanup(ic, ic->ic_bss);
 	ic->ic_state = IEEE80211_S_SCAN;
+}
+
+/*
+ * Joining the chosen BSS (net80211 AUTH), what mac80211 has rtw89 do
+ * before the authentication frame goes out: the channel context gets
+ * the BSS channel (rtw89_set_channel, at 20 MHz here), the BSSID
+ * changes (rtw89_ops_link_info_changed, BSS_CHANGED_BSSID) and the AP
+ * becomes a station (rtw89_ops_sta_add: rtw89_init_sta,
+ * rtw89_core_sta_link_add). rtw89_reg_6ghz_recalc changes nothing
+ * without 6 GHz.
+ */
+void
+rtwb_bss_join(struct rtwb_softc *sc)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct ieee80211_node *ni = ic->ic_bss;
+	struct rtwb_vif *vif = &sc->sc_vif;
+	struct rtwb_sta *sta = &sc->sc_sta;
+
+	rtwb_set_ieee_channel(sc, ni->ni_chan);
+
+	IEEE80211_ADDR_COPY(vif->bssid, ni->ni_bssid);
+	IEEE80211_ADDR_COPY(vif->bssid_cam.bssid, vif->bssid);
+	rtwb_fw_h2c_cam(sc);
+	vif->beacon_int = ni->ni_intval;
+
+	memset(sta, 0, sizeof(*sta));
+	sta->mac_id = vif->mac_id;	/* rtw89_vif_get_main_macid */
+	sta->added = 1;
+	rtwb_coex_ntfy_role_info(sc, BTC_ROLE_MSTS_STA_CONN_START);
+	rtwb_rfk_channel(sc);
+	rtwb_dm_dig_suspend(sc);
+}
+
+/*
+ * The AP's capabilities as mac80211 keeps them for the station, in
+ * common with ours (ieee80211_ht_cap_ie_to_sta_ht_cap,
+ * ieee80211_vht_cap_ie_to_sta_vht_cap, ieee80211_sta_nss_capability),
+ * for the HT and VHT net80211 negotiated. Of the VHT capabilities only
+ * those rtwb reads are kept.
+ */
+void
+rtwb_sta_set_caps(struct rtwb_softc *sc, struct ieee80211_node *ni)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct rtwb_sta *sta = &sc->sc_sta;
+	uint16_t own_tx, peer_rx;
+	uint32_t own;
+	int i, ht_nss = 0, vht_nss = 0;
+
+	sta->supp_rates = rtwb_rate_bitmap(ic, ni, 0);
+
+	sta->ht = (ni->ni_flags & IEEE80211_NODE_HT) != 0;
+	if (sta->ht) {
+		own = ic->ic_htcaps;
+		sta->ht_cap = ni->ni_htcaps & (own |
+		    ~(IEEE80211_HTCAP_LDPC | IEEE80211_HTCAP_CBW20_40 |
+		    IEEE80211_HTCAP_GF | IEEE80211_HTCAP_SGI20 |
+		    IEEE80211_HTCAP_SGI40 | IEEE80211_HTCAP_DSSSCCK40));
+		if (!(own & IEEE80211_HTCAP_TXSTBC))
+			sta->ht_cap &= ~IEEE80211_HTCAP_RXSTBC_MASK;
+		if (!(own & IEEE80211_HTCAP_RXSTBC_MASK))
+			sta->ht_cap &= ~IEEE80211_HTCAP_TXSTBC;
+		for (i = 0; i < nitems(sta->ht_rx_mask); i++) {
+			sta->ht_rx_mask[i] = ic->ic_sup_mcs[i] & ni->ni_rxmcs[i];
+			if (sta->ht_rx_mask[i])
+				ht_nss++;
+		}
+	}
+
+	sta->vht = (ni->ni_flags & IEEE80211_NODE_VHT) != 0;
+	if (sta->vht) {
+		own = ic->ic_vhtcaps;
+		sta->vht_cap = ni->ni_vhtcaps & IEEE80211_VHTCAP_RX_LDPC;
+		if (own & IEEE80211_VHTCAP_SU_BEAMFORMEE)
+			sta->vht_cap |= ni->ni_vhtcaps &
+			    (IEEE80211_VHTCAP_SU_BEAMFORMER |
+			    IEEE80211_VHTCAP_NUM_STS_MASK);
+		if (own & IEEE80211_VHTCAP_MU_BEAMFORMEE)
+			sta->vht_cap |= ni->ni_vhtcaps &
+			    IEEE80211_VHTCAP_MU_BEAMFORMER;
+		if (own & IEEE80211_VHTCAP_TX_STBC)
+			sta->vht_cap |= ni->ni_vhtcaps &
+			    IEEE80211_VHTCAP_RX_STBC_SS_MASK;
+
+		sta->vht_rx_mcs_map = 0;
+		for (i = 1; i <= IEEE80211_VHT_NUM_SS; i++) {
+			own_tx = (ic->ic_vht_txmcs >>
+			    IEEE80211_VHT_MCS_FOR_SS_SHIFT(i)) & 0x3;
+			peer_rx = (ni->ni_vht_rxmcs >>
+			    IEEE80211_VHT_MCS_FOR_SS_SHIFT(i)) & 0x3;
+			if (peer_rx != IEEE80211_VHT_MCS_SS_NOT_SUPP) {
+				if (own_tx == IEEE80211_VHT_MCS_SS_NOT_SUPP)
+					peer_rx = IEEE80211_VHT_MCS_SS_NOT_SUPP;
+				else if (own_tx < peer_rx)
+					peer_rx = own_tx;
+			}
+			if (peer_rx != IEEE80211_VHT_MCS_SS_NOT_SUPP)
+				vht_nss = i;
+			sta->vht_rx_mcs_map |=
+			    peer_rx << IEEE80211_VHT_MCS_FOR_SS_SHIFT(i);
+		}
+		/* An all-unsupported map (AR9462) disables VHT. */
+		if (sta->vht_rx_mcs_map == 0xffff) {
+			sta->vht = 0;
+			vht_nss = 0;
+		}
+	}
+
+	sta->rx_nss = MAX(1, MAX(ht_nss, vht_nss));
+}
+
+/* rtw89_core_sta_link_assoc for the AP, without HE */
+int
+rtwb_core_sta_link_assoc(struct rtwb_softc *sc, struct ieee80211_node *ni)
+{
+	int error;
+
+	if ((error = rtwb_fw_h2c_assoc_cmac_tbl(sc)) != 0 ||
+	    (error = rtwb_fw_h2c_join_info(sc, 0)) != 0 ||
+	    (error = rtwb_fw_h2c_cam(sc)) != 0)	/* aid, mac_id, net_type */
+		return error;
+
+	rtwb_phy_ra_assoc(sc);
+	rtwb_mac_bf_assoc(sc);
+	rtwb_coex_ntfy_role_info(sc, BTC_ROLE_MSTS_STA_CONN_END);
+	if ((error = rtwb_fw_h2c_general_pkt(sc, ni)) != 0)
+		return error;
+	rtwb_dm_dig_resume(sc, 0);
+	sc->sc_sta.assoc = 1;
+	return 0;
+}
+
+/*
+ * Associated (net80211 RUN): mac80211's BSS_CHANGED_ASSOC, for which
+ * rtw89 sets up the station (rtw89_station_mode_sta_assoc) and the port
+ * (__rtw89_ops_bss_link_assoc, where only rtw89_mac_port_update applies
+ * without HE).
+ */
+void
+rtwb_bss_assoc(struct rtwb_softc *sc)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct ieee80211_node *ni = ic->ic_bss;
+	struct rtwb_vif *vif = &sc->sc_vif;
+	int error;
+
+	rtwb_sta_set_caps(sc, ni);
+	vif->aid = ni->ni_associd & 0x7ff;	/* as mac80211 keeps it */
+	vif->dtim_period = ni->ni_dtimperiod;
+
+	rtwb_mac_vif_type_mapping(sc, 1);
+	if ((error = rtwb_core_sta_link_assoc(sc, ni)) != 0)
+		printf("%s: could not set up station (%d)\n", DEVNAME(sc),
+		    error);
+	rtwb_mac_port_update(sc);
+
+	/* cfg80211's connect result: the regulatory hint, from the BSS */
+	sc->sc_bss_country_done = 0;
+}
+
+/*
+ * Undo a connection from net80211 state ostate (AUTH: authenticating;
+ * ASSOC: authenticated, associating; RUN), as mac80211 does when it
+ * disconnects: flush the station's frames (rtw89_ops_flush with drop),
+ * end its RX Block Ack sessions (IEEE80211_AMPDU_RX_STOP), take it down
+ * from associated (rtw89_core_sta_link_disassoc; rtwb never enables
+ * the beacon filter), authenticated (rtw89_core_sta_link_disconnect)
+ * and existing (rtw89_core_sta_link_remove), then clear the BSSID.
+ *
+ * Unlike rtw89, which then has mac80211 power the chip off (idle power
+ * save), rtwb keeps the chip running with the port as rtw89 leaves it.
+ */
+void
+rtwb_bss_leave(struct rtwb_softc *sc, enum ieee80211_state ostate)
+{
+	struct rtwb_vif *vif = &sc->sc_vif;
+	struct rtwb_sta *sta = &sc->sc_sta;
+	int tid;
+
+	if (ostate == IEEE80211_S_RUN) {
+		rtwb_fw_pkt_drop_sta(sc);
+		for (tid = 0; tid < IEEE80211_NUM_TID; tid++)
+			rtwb_fw_h2c_ba_cam(sc, 0, tid, 0, 0);
+		sta->assoc = 0;
+	}
+	if (ostate >= IEEE80211_S_ASSOC) {
+		/* rtw89_mac_bf_monitor_calc only feeds untracked state. */
+		rtwb_mac_bf_disassoc(sc);
+		rtwb_mac_vif_type_mapping(sc, 0);
+		rtwb_fw_release_general_pkt_list(sc);
+		rtwb_fw_h2c_assoc_cmac_tbl(sc);
+		rtwb_fw_h2c_join_info(sc, 1);
+		rtwb_fw_h2c_cam(sc);
+	}
+	rtwb_coex_ntfy_role_info(sc, BTC_ROLE_MSTS_STA_DIS_CONN);
+	sta->added = 0;
+
+	memset(vif->bssid, 0, sizeof(vif->bssid));
+	IEEE80211_ADDR_COPY(vif->bssid_cam.bssid, vif->bssid);
+	rtwb_fw_h2c_cam(sc);
+
+	/* cfg80211: disconnected */
+	if (ostate == IEEE80211_S_RUN)
+		rtwb_regd_hint_disconnect(sc);
+}
+
+/*
+ * EDCA parameters (rtw89_ops_conf_tx) and the slot time
+ * (BSS_CHANGED_ERP_SLOT) both lead to rtw89_conf_tx, which sends them to
+ * the firmware. net80211 announces them while processing the
+ * association response, before RUN, as mac80211 does.
+ */
+void
+rtwb_updateedca(struct ieee80211com *ic)
+{
+	struct rtwb_softc *sc = ic->ic_if.if_softc;
+
+	task_add(sc->sc_taskq, &sc->sc_conf_tx_task);
+}
+
+void
+rtwb_updateslot(struct ieee80211com *ic)
+{
+	struct rtwb_softc *sc = ic->ic_if.if_softc;
+
+	task_add(sc->sc_taskq, &sc->sc_conf_tx_task);
+}
+
+/*
+ * rtw89_conf_tx: the BSS's EDCA parameters, by mac80211's access
+ * category order. net80211's EDCA_AC_* numbering is the firmware's
+ * (ac_to_fw_idx), and its ECW and TXOP limit units are mac80211's. A
+ * station has no MU EDCA parameters without HE.
+ */
+void
+rtwb_conf_tx_task(void *arg)
+{
+	static const uint8_t acs[EDCA_NUM_AC] = {
+		EDCA_AC_VO, EDCA_AC_VI, EDCA_AC_BE, EDCA_AC_BK
+	};
+	struct rtwb_softc *sc = arg;
+	struct ieee80211com *ic = &sc->sc_ic;
+	const struct ieee80211_edca_ac_params *ac;
+	uint8_t slot_time, sifs, aifs;
+	uint32_t val;
+	int i;
+
+	rw_enter_write(&sc->sc_ioctl_rwl);
+	if (!(ic->ic_if.if_flags & IFF_RUNNING) ||
+	    ic->ic_opmode != IEEE80211_M_STA ||
+	    ic->ic_state < IEEE80211_S_ASSOC ||
+	    !(ic->ic_bss->ni_flags & IEEE80211_NODE_QOS))
+		goto out;
+
+	/*
+	 * rtw89_aifsn_to_aifs: bss_conf->use_short_slot, which mac80211
+	 * always sets on 5 GHz (ieee80211_handle_bss_capability).
+	 */
+	if (sc->sc_chan.band_type == RTW89_BAND_2G) {
+		slot_time = (ic->ic_flags & IEEE80211_F_SHSLOT) ? 9 : 20;
+		sifs = 10;
+	} else {
+		slot_time = 9;
+		sifs = 16;
+	}
+	for (i = 0; i < nitems(acs); i++) {
+		ac = &ic->ic_edca_ac[acs[i]];
+		aifs = ac->ac_aifsn * slot_time + sifs;
+		val = FIELD_PREP(FW_EDCA_PARAM_TXOPLMT_MSK, ac->ac_txoplimit) |
+		    FIELD_PREP(FW_EDCA_PARAM_CWMAX_MSK, ac->ac_ecwmax) |
+		    FIELD_PREP(FW_EDCA_PARAM_CWMIN_MSK, ac->ac_ecwmin) |
+		    FIELD_PREP(FW_EDCA_PARAM_AIFS_MSK, aifs);
+		rtwb_fw_h2c_set_edca(sc, acs[i], val);
+	}
+out:
+	rw_exit_write(&sc->sc_ioctl_rwl);
+}
+
+/*
+ * RX Block Ack sessions (rtw89_ops_ampdu_action, IEEE80211_AMPDU_RX_START
+ * and _STOP): a BA CAM entry for the TID. net80211 reorders; the
+ * agreement is accepted once the firmware has the entry, as mac80211
+ * answers after the driver.
+ */
+int
+rtwb_ampdu_rx_start(struct ieee80211com *ic, struct ieee80211_node *ni,
+    uint8_t tid)
+{
+	struct rtwb_softc *sc = ic->ic_if.if_softc;
+	struct ieee80211_rx_ba *ba = &ni->ni_rx_ba[tid];
+
+	if (ic->ic_state != IEEE80211_S_RUN || ni != ic->ic_bss)
+		return ENXIO;
+
+	sc->sc_ba_ssn[tid] = ba->ba_winstart;
+	sc->sc_ba_winsize[tid] = ba->ba_winsize;
+	sc->sc_ba_stop_tidmask &= ~(1 << tid);
+	sc->sc_ba_start_tidmask |= 1 << tid;
+	task_add(sc->sc_taskq, &sc->sc_ba_task);
+	return EBUSY;
+}
+
+void
+rtwb_ampdu_rx_stop(struct ieee80211com *ic, struct ieee80211_node *ni,
+    uint8_t tid)
+{
+	struct rtwb_softc *sc = ic->ic_if.if_softc;
+
+	if (ic->ic_state != IEEE80211_S_RUN || ni != ic->ic_bss)
+		return;
+
+	sc->sc_ba_start_tidmask &= ~(1 << tid);
+	sc->sc_ba_stop_tidmask |= 1 << tid;
+	task_add(sc->sc_taskq, &sc->sc_ba_task);
+}
+
+void
+rtwb_ba_task(void *arg)
+{
+	struct rtwb_softc *sc = arg;
+	struct ieee80211com *ic = &sc->sc_ic;
+	int s, tid;
+
+	rw_enter_write(&sc->sc_ioctl_rwl);
+	s = splnet();
+	if (!(ic->ic_if.if_flags & IFF_RUNNING) ||
+	    ic->ic_state != IEEE80211_S_RUN)
+		goto out;
+
+	for (tid = 0; tid < IEEE80211_NUM_TID; tid++) {
+		if (sc->sc_ba_start_tidmask & (1 << tid)) {
+			sc->sc_ba_start_tidmask &= ~(1 << tid);
+			rtwb_fw_h2c_ba_cam(sc, 1, tid, sc->sc_ba_ssn[tid],
+			    sc->sc_ba_winsize[tid]);
+			ieee80211_addba_req_accept(ic, ic->ic_bss, tid);
+		} else if (sc->sc_ba_stop_tidmask & (1 << tid)) {
+			sc->sc_ba_stop_tidmask &= ~(1 << tid);
+			rtwb_fw_h2c_ba_cam(sc, 0, tid, 0, 0);
+		}
+	}
 out:
 	splx(s);
-	rw_exit(&sc->sc_ioctl_rwl);
+	rw_exit_write(&sc->sc_ioctl_rwl);
 }
 
 /*
@@ -646,6 +1053,8 @@ rtwb_core_stop(struct rtwb_softc *sc)
 	task_del(sc->sc_taskq, &sc->sc_track_task);
 	timeout_del(&sc->sc_btc.devinfo_to);
 	task_del(sc->sc_taskq, &sc->sc_btc.devinfo_task);
+	timeout_del(&sc->sc_btc.act1_to);
+	task_del(sc->sc_taskq, &sc->sc_btc.act1_task);
 	mq_purge(&sc->sc_c2h_queue);
 
 	rtwb_coex_ntfy_poweroff(sc);

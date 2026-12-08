@@ -26,9 +26,10 @@
  *
  * The BT side is learned from the firmware's BT reports (scoreboard, BT
  * info and coex reports, rtw89_btc_c2h_handle), the Wi-Fi side from the
- * driver's notifications (init, radio state, calibrations, scans, roles).
- * Wi-Fi link state beyond scanning (association, traffic, LPS) comes with
- * association; the helpers that need it say what is missing.
+ * driver's notifications (init, radio state, calibrations, scans, roles
+ * and station connection). Wi-Fi traffic and RSSI (rtw89_btc_ntfy_wl_sta)
+ * and the packet notifications (DHCP, EAPOL, ...) are not tracked yet, so
+ * the busy, traffic direction, 4-way handshake and DHCP states stay clear.
  *
  * H2C formats depend on the firmware's coex version. They are those of
  * the rtw89 btc_ver entry for firmware 0.29.29.0 up to (not including)
@@ -70,6 +71,15 @@
 
 /* rtw8852b_chip_info */
 #define RTWB_BTC_AFH_GUARD_CH	6
+
+/* RTW89_COEX_ACT1_WORK_PERIOD, in seconds */
+#define RTWB_COEX_ACT1_WORK_PERIOD	1
+
+/* MAC_AX_DFLT_TX_TIME of __rtw89_mac_set_tx_time */
+#define RTWB_MAC_AX_DFLT_TX_TIME	5280
+
+/* fw.c H2C_CMC_TBL_LEN */
+#define RTWB_H2C_CMC_TBL_LEN	68
 
 /* fw.c H2C_LEN_CXDRV*, with sizeof(struct rtw89_h2c_cxhdr) = 2 */
 #define RTWB_CXDRVHDR_LEN	2
@@ -512,6 +522,25 @@ rtwb_coex_ctrl_nbtg_bt_tx(struct rtwb_softc *sc, int en)
 	}
 }
 
+/* __rtw8852bx_btc_wl_s1_standby */
+static void
+rtwb_coex_wl_s1_standby(struct rtwb_softc *sc, int state)
+{
+	rtwb_phy_write_rf_v1(sc, RF_PATH_B, RR_LUTWE, RFREG_MASK, 0x80000);
+	rtwb_phy_write_rf_v1(sc, RF_PATH_B, RR_LUTWA, RFREG_MASK, 0x1);
+	rtwb_phy_write_rf_v1(sc, RF_PATH_B, RR_LUTWD1, RFREG_MASK, 0x31);
+
+	/* set WL standby = Rx for GNT_BT_Tx = 1->0 settle issue */
+	if (state)
+		rtwb_phy_write_rf_v1(sc, RF_PATH_B, RR_LUTWD0, RFREG_MASK,
+		    0x179);
+	else
+		rtwb_phy_write_rf_v1(sc, RF_PATH_B, RR_LUTWD0, RFREG_MASK,
+		    0x20);
+
+	rtwb_phy_write_rf_v1(sc, RF_PATH_B, RR_LUTWE, RFREG_MASK, 0x0);
+}
+
 /*
  * Firmware commands (coex.c _send_fw_cmd, fw.c rtw89_fw_h2c_cx*).
  */
@@ -952,6 +981,17 @@ rtwb_coex_update_bt_scbd(struct rtwb_softc *sc)
 	bt->scbd = val;
 
 	rtwb_coex_update_bt_ctrl_lps(sc);
+}
+
+/*
+ * btc_scanning_map: the Wi-Fi states coex handles like a scan. Of the
+ * others in the map, rtw89 never sets roaming and handshake, and DHCP
+ * comes with the packet notifications.
+ */
+static int
+rtwb_coex_wl_scanning(const struct rtwb_btc_wl_info *wl)
+{
+	return wl->scan || wl->transacting || wl->_4way;
 }
 
 /*
@@ -1898,39 +1938,310 @@ rtwb_coex_set_wl_preagc_ctrl(struct rtwb_softc *sc)
 }
 
 /*
- * _set_wl_tx_limit: TX time and retry limits for connected stations while
- * BT has HFP/HID links. Applying them needs station state, which comes
- * with association; without a link rtw89 keeps the defaults set at reset.
+ * The AP's TX time and retry limits (mac.c, fw.c), for _set_wl_tx_limit.
+ * The station link shares MAC 0 with the vif.
+ */
+
+/* rtw89_fw_h2c_txtime_cmac_tbl */
+static int
+rtwb_coex_h2c_txtime_cmac_tbl(struct rtwb_softc *sc)
+{
+	const struct rtwb_btc *btc = &sc->sc_btc;
+	uint32_t tbl[RTWB_H2C_CMC_TBL_LEN / 4];
+	int i;
+
+	/* Words 8 and up are the masks of the fields set in words 0-7. */
+	memset(tbl, 0, sizeof(tbl));
+	tbl[0] = FIELD_PREP(GENMASK(6, 0), sc->sc_sta.mac_id) |	/* MACID */
+	    BIT(7);						/* OPERATION */
+	if (btc->cctl_tx_time) {
+		tbl[2] |= BIT(9);			/* AMPDU_TIME_SEL */
+		tbl[10] |= BIT(9);
+		tbl[3] |= FIELD_PREP(GENMASK(31, 28), btc->ampdu_max_time);
+		tbl[11] |= GENMASK(31, 28);		/* AMPDU_MAX_TIME */
+	}
+	if (btc->cctl_tx_retry_limit) {
+		tbl[3] |= BIT(6);			/* DATA_TXCNT_LMT_SEL */
+		tbl[11] |= BIT(6);
+		tbl[3] |= FIELD_PREP(GENMASK(5, 0), btc->data_tx_cnt_lmt);
+		tbl[11] |= GENMASK(5, 0);		/* DATA_TX_CNT_LMT */
+	}
+
+	for (i = 0; i < nitems(tbl); i++)
+		tbl[i] = htole32(tbl[i]);
+
+	return rtwb_fw_h2c_send(sc, H2C_CAT_MAC, H2C_CL_MAC_FR_EXCHG,
+	    H2C_FUNC_MAC_CCTLINFO_UD, 0, 1, tbl, sizeof(tbl));
+}
+
+/* __rtw89_mac_set_tx_time (AX; the 8852B has no 2 GHz TX time limit) */
+static int
+rtwb_coex_mac_set_tx_time_hw(struct rtwb_softc *sc, uint32_t tx_time)
+{
+	struct rtwb_btc *btc = &sc->sc_btc;
+	uint32_t max_tx_time;
+	int error;
+
+	max_tx_time = tx_time == 0 ? RTWB_MAC_AX_DFLT_TX_TIME : tx_time;
+
+	if (btc->cctl_tx_time) {
+		btc->ampdu_max_time = ((max_tx_time - 512) >> 9) & 0xf;
+		return rtwb_coex_h2c_txtime_cmac_tbl(sc);
+	}
+
+	if ((error = rtwb_mac_check_cmac_en(sc)) != 0) {
+		printf("%s: failed to check cmac in set txtime\n", DEVNAME(sc));
+		return error;
+	}
+	rtwb_write32_mask(sc, R_AX_AMPDU_AGG_LIMIT, B_AX_AMPDU_MAX_TIME_MASK,
+	    max_tx_time >> 5);
+	return 0;
+}
+
+/* rtw89_mac_set_tx_time */
+static int
+rtwb_coex_mac_set_tx_time(struct rtwb_softc *sc, int resume,
+    uint32_t tx_time)
+{
+	int error;
+
+	if (!resume) {
+		sc->sc_btc.cctl_tx_time = 1;
+		return rtwb_coex_mac_set_tx_time_hw(sc, tx_time);
+	}
+	error = rtwb_coex_mac_set_tx_time_hw(sc, tx_time);
+	sc->sc_btc.cctl_tx_time = 0;
+	return error;
+}
+
+/* rtw89_mac_get_tx_time */
+static int
+rtwb_coex_mac_get_tx_time(struct rtwb_softc *sc, uint32_t *tx_time)
+{
+	const struct rtwb_btc *btc = &sc->sc_btc;
+	int error;
+
+	if (btc->cctl_tx_time) {
+		*tx_time = (btc->ampdu_max_time + 1) << 9;
+		return 0;
+	}
+
+	if ((error = rtwb_mac_check_cmac_en(sc)) != 0) {
+		printf("%s: failed to check cmac in tx_time\n", DEVNAME(sc));
+		return error;
+	}
+	*tx_time = rtwb_read32_mask(sc, R_AX_AMPDU_AGG_LIMIT,
+	    B_AX_AMPDU_MAX_TIME_MASK) << 5;
+	return 0;
+}
+
+/* rtw89_mac_set_tx_retry_limit */
+static int
+rtwb_coex_mac_set_tx_retry_limit(struct rtwb_softc *sc, int resume,
+    uint8_t tx_retry)
+{
+	struct rtwb_btc *btc = &sc->sc_btc;
+	int error;
+
+	btc->data_tx_cnt_lmt = tx_retry & 0x3f;
+
+	if (!resume) {
+		btc->cctl_tx_retry_limit = 1;
+		return rtwb_coex_h2c_txtime_cmac_tbl(sc);
+	}
+	error = rtwb_coex_h2c_txtime_cmac_tbl(sc);
+	btc->cctl_tx_retry_limit = 0;
+	return error;
+}
+
+/* rtw89_mac_get_tx_retry_limit */
+static int
+rtwb_coex_mac_get_tx_retry_limit(struct rtwb_softc *sc, uint8_t *tx_retry)
+{
+	const struct rtwb_btc *btc = &sc->sc_btc;
+	int error;
+
+	if (btc->cctl_tx_retry_limit) {
+		*tx_retry = btc->data_tx_cnt_lmt;
+		return 0;
+	}
+
+	if ((error = rtwb_mac_check_cmac_en(sc)) != 0) {
+		printf("%s: failed to check cmac in rty_lmt\n", DEVNAME(sc));
+		return error;
+	}
+	*tx_retry = rtwb_read32_mask(sc, R_AX_TXCNT, B_AX_L_TXCNT_LMT_MASK);
+	return 0;
+}
+
+/* __rtw89_tx_time_iter, for the AP (rtwb's only station) */
+static void
+rtwb_coex_tx_time_iter(struct rtwb_softc *sc, int enable, int reenable,
+    uint32_t tx_time, uint8_t tx_retry)
+{
+	struct rtwb_btc_wl_link_info *plink =
+	    &sc->sc_btc.wl.rlink_info[sc->sc_vif.port];
+
+	if (!plink->connected)
+		return;
+
+	/* backup the original tx time before tx-limit on */
+	if (reenable) {
+		rtwb_coex_mac_get_tx_time(sc, &plink->tx_time);
+		rtwb_coex_mac_get_tx_retry_limit(sc, &plink->tx_retry);
+	}
+
+	/* restore the original tx time if no tx-limit */
+	if (!enable) {
+		rtwb_coex_mac_set_tx_time(sc, 1, plink->tx_time);
+		rtwb_coex_mac_set_tx_retry_limit(sc, 1, plink->tx_retry);
+	} else {
+		rtwb_coex_mac_set_tx_time(sc, 0, tx_time);
+		rtwb_coex_mac_set_tx_retry_limit(sc, 0, tx_retry);
+	}
+}
+
+/*
+ * _set_wl_tx_limit: shorter TX bursts and fewer retries while BT has
+ * HFP/HID links. rtw89 applies them to every station mac80211 knows; for
+ * rtwb that is the AP, once it has been added.
  */
 static void
 rtwb_coex_set_wl_tx_limit(struct rtwb_softc *sc)
 {
 	struct rtwb_btc *btc = &sc->sc_btc;
 	struct rtwb_btc_dm *dm = &btc->dm;
+	struct rtwb_btc_bt_link_info *b = &btc->bt0.link_info;
+	uint32_t tx_time;
+	uint8_t tx_retry, enable;
+	int reenable = 0;
 
-	if (btc->wl.role_info.link_mode == BTC_WLINK_NOLINK &&
-	    !dm->wl_tx_limit.enable &&
-	    dm->wl_tx_limit.tx_time == BTC_MAX_TX_TIME_DEF &&
-	    dm->wl_tx_limit.tx_retry == BTC_MAX_TX_RETRY_DEF)
+	if (dm->freerun || btc->ctrl.igno_bt || b->link_cnt_now == 0 ||
+	    dm->tdd_bind.rf_band == BIT(RTW89_BAND_5G) ||
+	    btc->wl.role_info.link_mode == BTC_WLINK_NOLINK) {
+		enable = 0;
+		tx_time = BTC_MAX_TX_TIME_DEF;
+		tx_retry = BTC_MAX_TX_RETRY_DEF;
+	} else if ((b->hfp_exist && b->hid_exist) || b->hid_pair_cnt > 1) {
+		enable = 1;
+		tx_time = BTC_MAX_TX_TIME_L2;
+		tx_retry = BTC_MAX_TX_RETRY_L1;
+	} else if (b->hfp_exist || b->hid_exist) {
+		enable = 1;
+		tx_time = BTC_MAX_TX_TIME_L3;
+		tx_retry = BTC_MAX_TX_RETRY_L1;
+	} else {
+		enable = 0;
+		tx_time = BTC_MAX_TX_TIME_DEF;
+		tx_retry = BTC_MAX_TX_RETRY_DEF;
+	}
+
+	if (dm->wl_tx_limit.enable == enable &&
+	    dm->wl_tx_limit.tx_time == tx_time &&
+	    dm->wl_tx_limit.tx_retry == tx_retry)
 		return;
 
-	printf("%s: coex tx limit not ported\n", DEVNAME(sc));
+	if (!dm->wl_tx_limit.enable && enable)
+		reenable = 1;
+
+	dm->wl_tx_limit.enable = enable;
+	dm->wl_tx_limit.tx_time = tx_time;
+	dm->wl_tx_limit.tx_retry = tx_retry;
+
+	if (sc->sc_sta.added)
+		rtwb_coex_tx_time_iter(sc, enable, reenable, tx_time,
+		    tx_retry);
+}
+
+/* _get_wl_guard_bw */
+static uint8_t
+rtwb_coex_get_wl_guard_bw(struct rtwb_softc *sc, uint8_t index)
+{
+	const struct rtwb_btc_dm *dm = &sc->sc_btc.dm;
+	const uint8_t guard_ch = RTWB_BTC_AFH_GUARD_CH;
+
+	/* default AFH channel span = center-ch +- 6MHz */
+	switch (index) {
+	case RTW89_CHANNEL_WIDTH_20:
+		if (dm->freerun || dm->fddt_train)
+			return 48;
+		return 20 + guard_ch * 2;
+	case RTW89_CHANNEL_WIDTH_40:
+		return 40 + guard_ch * 2;
+	case RTW89_CHANNEL_WIDTH_80:
+		return 80 + guard_ch * 2;
+	case RTW89_CHANNEL_WIDTH_160:
+	case RTW89_CHANNEL_WIDTH_80_80:
+		return 160 + guard_ch * 2;
+	case RTW89_CHANNEL_WIDTH_320:
+		return (uint8_t)(320 + guard_ch * 2);	/* u8, as in rtw89 */
+	case RTW89_CHANNEL_WIDTH_5:
+		return 5 + guard_ch * 2;
+	case RTW89_CHANNEL_WIDTH_10:
+		return 10 + guard_ch * 2;
+	default:
+		return 0;
+	}
 }
 
 /*
- * _set_bt_afh_info: tell BT which 2.4 GHz channel Wi-Fi uses. Only
- * connected, active role links count, so there is nothing to send before
- * association (the info equals the last one sent: all zero).
+ * _set_bt_afh_info: tell BT which 2.4 GHz channel Wi-Fi uses. Without
+ * DBCC only hardware band 0 carries links, and the 8852B's BT is 2.4 GHz
+ * only (no BTC_FEAT_BT_6G), so only the 2.4 GHz info of band 0 is built
+ * and sent; rtw89 builds the others for its debugfs channel map
+ * (_set_wl_ch_map). _set_wl_ch_info needs BTC_FEAT_MULTI_PTA.
  */
 static void
 rtwb_coex_set_bt_afh_info(struct rtwb_softc *sc)
 {
-	struct rtwb_btc_wl_role_info *r = &sc->sc_btc.wl.role_info;
+	struct rtwb_btc *btc = &sc->sc_btc;
+	struct rtwb_btc_wl_info *wl = &btc->wl;
+	const struct rtwb_btc_wl_rlink *rl;
+	struct rtwb_btc_wl_afh_info afh;
+	uint8_t buf[3];
+	int i;
 
-	if (r->connect_cnt == 0 && !r->link_mode_chg)
+	if (wl->rf_off || rtwb_coex_wl_scanning(wl))
 		return;
 
-	printf("%s: coex afh info not ported\n", DEVNAME(sc));
+	memset(&afh, 0, sizeof(afh));
+
+	/* skip HW-Band if no tdd/fdd bind */
+	if ((btc->dm.tdd_bind.wl_hwb_sel & BIT(RTW89_MAC_0)) ||
+	    (btc->dm.fdd_bind.wl_hwb_sel & BIT(RTW89_MAC_0))) {
+		for (i = 0; i < RTW89_PORT_NUM; i++) {
+			rl = &wl->role_info.rlink[i];
+
+			/* Skip no-active case */
+			if (!rl->connected || !rl->active ||
+			    rl->rf_band != RTW89_BAND_2G)
+				continue;
+
+			/* In addition to AP/P2P, skip if same-rf-band */
+			if (afh.en && rl->role != RTW89_WIFI_ROLE_AP &&
+			    rl->role != RTW89_WIFI_ROLE_P2P_GO &&
+			    rl->role != RTW89_WIFI_ROLE_P2P_CLIENT)
+				continue;
+
+			afh.en = 1;
+			afh.ch = rl->ch;
+			afh.bw = rtwb_coex_get_wl_guard_bw(sc, rl->bw);
+			afh.band = rl->rf_band;
+		}
+	}
+
+	/* return if no-afh-info-change/no wl-bt link change */
+	if (memcmp(&wl->afh_info_last, &afh, sizeof(afh)) == 0 &&
+	    !btc->bt0.link_info.link_cnt_chg && !wl->link_mode_chg)
+		return;
+
+	wl->afh_info_last = afh;
+
+	buf[0] = afh.en;
+	buf[1] = afh.ch;
+	buf[2] = afh.bw;
+	if (btc->bt0.enable_now)
+		rtwb_coex_send_fw_cmd(sc, SET_BT_WL_CH_INFO, buf, sizeof(buf));
 }
 
 /* _set_bt_rx_agc */
@@ -1951,16 +2262,44 @@ rtwb_coex_set_bt_rx_agc(struct rtwb_softc *sc)
 }
 
 /*
- * _set_rf_trx_para: Wi-Fi/BT TX power and RX gain levels for a bound
- * link. rtw89 does nothing while no Wi-Fi link is bound.
+ * _set_rf_trx_para (fcxtrx 0, rtw89_btc_8852b_rf_{ul,dl}_v0), which leaves
+ * the Wi-Fi and BT TX power and RX gain unchanged on this chip: rtw89
+ * hands the Wi-Fi levels to _set_wl_tx_power() and _set_wl_rx_gain() with
+ * phy_map RTW89_PHY_0, which is 0, so neither applies them, and the BT
+ * levels (_set_bt_tx_power, _set_bt_rx_gain) need a TDD-bound BT band
+ * (tdd_bind.rf_band), which is never set (rtwb_coex_set_coex_binding).
+ * FDD training is never enabled. What remains is the Wi-Fi S1 standby
+ * mode; the parameter level (trx_para_level) only selects the parameters.
  */
 static void
 rtwb_coex_set_rf_trx_para(struct rtwb_softc *sc)
 {
-	if (sc->sc_btc.dm.tdd_bind.wl_link_mode == BTC_WLINK_NOLINK)
-		return;
+	struct rtwb_btc *btc = &sc->sc_btc;
+	struct rtwb_btc_wl_info *wl = &btc->wl;
+	struct rtwb_btc_dm *dm = &btc->dm;
+	uint8_t bmode = dm->tdd_bind.wl_link_mode;
+	uint8_t rf_band = dm->tdd_bind.rf_band;
+	uint8_t mode = BTC_WLINK_NOLINK, wl_stb_chg;
 
-	printf("%s: coex rf trx para not ported\n", DEVNAME(sc));
+	/* rtw89 compares the BT band bitmap with RTW89_BAND_* values. */
+	if (bmode == BTC_WLINK_NOLINK)
+		return;
+	else if (rf_band == RTW89_BAND_5G)
+		mode = BTC_WLINK_V0_5G;
+	else if (rf_band == RTW89_BAND_2G && bmode == BTC_WLINK_STA)
+		mode = BTC_WLINK_V0_2G_STA;
+
+	/* no DBCC */
+	if (!btc->bt0.enable_now || dm->wl_only || wl->rf_off ||
+	    wl->lps == BTC_LPS_RF_OFF || mode == BTC_WLINK_V0_5G)
+		wl_stb_chg = 0;
+	else
+		wl_stb_chg = 1;
+
+	if (wl_stb_chg != dm->wl_stb_chg) {
+		dm->wl_stb_chg = wl_stb_chg;
+		rtwb_coex_wl_s1_standby(sc, dm->wl_stb_chg);
+	}
 }
 
 /* _set_bt_rx_scan_pri */
@@ -2588,7 +2927,7 @@ rtwb_coex_action_wl_25g_mcc(struct rtwb_softc *sc)
 	if (btc->ant_type == BTC_ANT_SHARED) {
 		if (btc->wl._4way)
 			policy_type = BTC_CXP_OFFE_WL;
-		else if (btc->wl.scan)	/* btc_scanning_map */
+		else if (rtwb_coex_wl_scanning(&btc->wl))
 			policy_type = BTC_CXP_OFFE_2GBWMIXB;
 		else if (btc->bt0.link_info.connect == 0)
 			policy_type = BTC_CXP_OFFE_2GISOB;
@@ -2618,7 +2957,7 @@ rtwb_coex_action_wl_scan(struct rtwb_softc *sc)
 		rtwb_coex_action_by_bt(sc);
 }
 
-/* _update_btc_state_map */
+/* _update_btc_state_map (DHCP, roaming and handshake: see above) */
 static void
 rtwb_coex_update_btc_state_map(struct rtwb_softc *sc)
 {
@@ -2626,7 +2965,7 @@ rtwb_coex_update_btc_state_map(struct rtwb_softc *sc)
 	struct rtwb_btc_wl_info *wl = &btc->wl;
 	struct rtwb_btc_bt_link_info *b = &btc->bt0.link_info;
 
-	if (wl->connecting || wl->_4way)
+	if (wl->transacting || wl->_4way)
 		btc->state_map = BTC_WLINKING;
 	else if (wl->scan)
 		btc->state_map = b->inq_pag ? BTC_WSCAN_BSCAN :
@@ -2716,7 +3055,7 @@ rtwb_coex_run(struct rtwb_softc *sc, uint8_t reason)
 		rtwb_coex_action_bt_whql(sc);
 	else if (wl->rfk_info.state != BTC_WRFK_STOP)
 		rtwb_coex_action_wl_rfk(sc);
-	else if (wl->scan && !wl->rfk_info.con_rfk) {
+	else if (rtwb_coex_wl_scanning(wl) && !wl->rfk_info.con_rfk) {
 		rtwb_coex_action_wl_scan(sc);
 		bt->scan_rx_low_pri = 1;
 	} else {
@@ -2775,13 +3114,46 @@ rtwb_coex_run(struct rtwb_softc *sc, uint8_t reason)
  * Notifications from the rest of the driver.
  */
 
-/* rtw89_btc_init: _reset_btc_var(BTC_RESET_ALL), then init_ok. */
+/*
+ * rtw89_coex_act1_work: rerun coex a while after a station started to
+ * (dis)connect. It does not end the transaction (CONN_END does).
+ */
+static void
+rtwb_coex_act1_task(void *arg)
+{
+	struct rtwb_softc *sc = arg;
+
+	rw_enter_write(&sc->sc_ioctl_rwl);
+	if (sc->sc_flags & RTWB_F_RUNNING) {
+		/* rtw89 also clears handshake and DHCP, never set here. */
+		sc->sc_btc.wl._4way = 0;
+		rtwb_coex_run(sc, BTC_RSN_ACT1_WORK);
+	}
+	rw_exit(&sc->sc_ioctl_rwl);
+}
+
+static void
+rtwb_coex_act1_timeout(void *arg)
+{
+	struct rtwb_softc *sc = arg;
+
+	task_add(sc->sc_taskq, &sc->sc_btc.act1_task);
+}
+
+/*
+ * rtw89_btc_init: _reset_btc_var(BTC_RESET_ALL), then init_ok. The coex
+ * work items (rtw89_core_init) are set up here, after the reset.
+ */
 void
 rtwb_coex_init(struct rtwb_softc *sc)
 {
 	struct rtwb_btc *btc = &sc->sc_btc;
 
 	memset(btc, 0, sizeof(*btc));
+	timeout_set(&btc->devinfo_to, rtwb_coex_bt_devinfo_timeout, sc);
+	task_set(&btc->devinfo_task, rtwb_coex_bt_devinfo_task, sc);
+	timeout_set(&btc->act1_to, rtwb_coex_act1_timeout, sc);
+	task_set(&btc->act1_task, rtwb_coex_act1_task, sc);
 
 	btc->dm.tdma_now = rtwb_btc_t_def[CXTD_OFF];
 	btc->dm.tdma = rtwb_btc_t_def[CXTD_OFF];
@@ -3436,34 +3808,177 @@ rtwb_coex_ntfy_switch_band(struct rtwb_softc *sc, uint8_t band)
 	rtwb_coex_run(sc, BTC_RSN_NTFY_SWBAND);
 }
 
+/* _get_role_link_mode */
+static uint8_t
+rtwb_coex_get_role_link_mode(uint8_t role)
+{
+	switch (role) {
+	case RTW89_WIFI_ROLE_STATION:
+	default:
+		return BTC_WLINK_STA;
+	case RTW89_WIFI_ROLE_P2P_GO:
+		return BTC_WLINK_GO;
+	case RTW89_WIFI_ROLE_P2P_CLIENT:
+		return BTC_WLINK_GC;
+	case RTW89_WIFI_ROLE_AP:
+		return BTC_WLINK_AP;
+	}
+}
+
 /*
- * rtw89_btc_ntfy_role_info and _ntfy_role_info for the states of an
- * interface without a link: BTC_ROLE_START and BTC_ROLE_STOP record the
- * role and return without running coex.
+ * _update_wl_info for hardware band 0, with _update_wl_non_mlo_info (the
+ * 8852B has no BTC_FEAT_MLO_SUPPORT) and _modify_role_link_mode.
+ *
+ * rtwb has one interface, a station: at most one role is connected, so
+ * none of the P2P/AP state (client count, NoA, GO with clients) and none
+ * of the multi-role link modes (DBCC, SCC, MCC) and multi-role types
+ * arise; rtw89 derives them from the connected roles. The special-AP
+ * flag rtw89 resets on a link (leak_ap) is not kept (see
+ * rtwb_coex_set_policy_v1); the 5 GHz high-channel flag and link_mode_v0
+ * are only read by rtw89's debugfs.
+ */
+static void
+rtwb_coex_update_wl_info(struct rtwb_softc *sc,
+    const struct rtwb_btc_wl_link_info *wl_linfo)
+{
+	struct rtwb_btc_wl_info *wl = &sc->sc_btc.wl;
+	struct rtwb_btc_wl_role_info *r = &wl->role_info;
+	struct rtwb_btc_wl_rlink *rl;
+	uint32_t role_map = 0;
+	uint8_t bg_mode = 0, link_mode_ori, mode;
+	int cnt = 0, i;
+
+	if (wl_linfo->phy != RTW89_PHY_0)
+		return;
+
+	rl = &r->rlink[wl_linfo->pid];
+	rl->role = wl_linfo->role;
+	rl->active = wl_linfo->active;
+	rl->pid = wl_linfo->pid;
+	rl->phy = wl_linfo->phy;
+	rl->rf_band = wl_linfo->band;
+	rl->ch = wl_linfo->ch;
+	rl->bw = wl_linfo->bw;
+	rl->mode = wl_linfo->mode;
+
+	switch (wl_linfo->connected) {
+	case MLME_NO_LINK:
+		rl->connected = 0;
+		break;
+	case MLME_LINKED:
+		rl->connected = 1;
+		break;
+	default:
+		return;
+	}
+
+	wl->rf_band_map[RTW89_PHY_0] = 0;
+	mode = BTC_WLINK_NOLINK;
+	for (i = 0; i < RTW89_PORT_NUM; i++) {
+		rl = &r->rlink[i];
+		if (!rl->active || !rl->connected)
+			continue;
+
+		role_map |= BIT(rl->role);
+		if ((rl->mode & BIT(BTC_WL_MODE_11B)) ||
+		    (rl->mode & BIT(BTC_WL_MODE_11G)))
+			bg_mode = 1;
+
+		wl->rf_band_map[RTW89_PHY_0] |= BIT(rl->rf_band);
+		if (cnt++ == 0)
+			mode = rtwb_coex_get_role_link_mode(rl->role);
+	}
+
+	link_mode_ori = r->link_mode;
+	wl->bg_mode = bg_mode;
+	r->role_map = role_map;
+	r->pta_req_band = RTW89_PHY_0;	/* no 0+2 for non-MLO */
+	r->link_mode = mode;
+	r->mrole_type = BTC_WLMROLE_NONE;
+
+	if (r->link_mode != link_mode_ori) {
+		r->link_mode_chg = 1;
+		wl->link_mode_chg = 1;
+	}
+}
+
+/*
+ * rtw89_btc_ntfy_role_info and _ntfy_role_info, for the station states.
+ * The station states describe the AP in sc_sta; the beacon and DTIM
+ * periods, MAC ID and address rtw89 records are only read by its debugfs.
  */
 void
 rtwb_coex_ntfy_role_info(struct rtwb_softc *sc, uint8_t state)
 {
+	struct rtwb_btc *btc = &sc->sc_btc;
+	struct rtwb_btc_wl_info *wl = &btc->wl;
 	const struct rtwb_vif *vif = &sc->sc_vif;
 	const struct rtwb_chan *chan = &sc->sc_chan;
+	const struct rtwb_sta *sta = &sc->sc_sta;
 	struct rtwb_btc_wl_link_info *r;
+	int refresh_role = 0;
 
 	if (vif->wifi_role >= RTW89_WIFI_ROLE_MLME_MAX ||
-	    vif->port >= nitems(sc->sc_btc.wl.rlink_info))
-		return;
-	if (state != BTC_ROLE_START && state != BTC_ROLE_STOP)
+	    vif->port >= nitems(wl->rlink_info))
 		return;
 
-	r = &sc->sc_btc.wl.rlink_info[vif->port];
+	r = &wl->rlink_info[vif->port];
 	memset(r, 0, sizeof(*r));
 	r->role = vif->wifi_role;
 	r->phy = vif->phy_idx;
 	r->pid = vif->port;
+	r->active = 1;
 	r->band = chan->band_type;
 	r->ch = chan->channel;
 	r->bw = chan->band_width;
-	r->connected = MLME_NO_LINK;
-	r->active = state == BTC_ROLE_START;
+	r->connected = state == BTC_ROLE_MSTS_STA_CONN_END ? MLME_LINKED :
+	    MLME_NO_LINK;
+	if (state == BTC_ROLE_MSTS_STA_CONN_START ||
+	    state == BTC_ROLE_MSTS_STA_CONN_END ||
+	    state == BTC_ROLE_MSTS_STA_DIS_CONN) {
+		/* net80211 has no HE: BTC_WL_MODE_HE is never set. */
+		if (sta->vht)
+			r->mode |= BIT(BTC_WL_MODE_VHT);
+		if (sta->ht)
+			r->mode |= BIT(BTC_WL_MODE_HT);
+	}
+
+	switch (state) {
+	case BTC_ROLE_START:
+		return;
+	case BTC_ROLE_STOP:
+		r->active = 0;
+		return;
+	case BTC_ROLE_MSTS_STA_CONN_START:
+		/*
+		 * rtw89 keeps the TX limit's CMAC table overrides in the
+		 * station link, which sta_add creates cleared.
+		 */
+		btc->cctl_tx_time = 0;
+		btc->ampdu_max_time = 0;
+		btc->cctl_tx_retry_limit = 0;
+		btc->data_tx_cnt_lmt = 0;
+		/* FALLTHROUGH */
+	case BTC_ROLE_MSTS_STA_DIS_CONN:
+		wl->transacting = 1;
+		/* cancel and requeue coex_act1_work */
+		task_del(sc->sc_taskq, &btc->act1_task);
+		timeout_add_sec(&btc->act1_to, RTWB_COEX_ACT1_WORK_PERIOD);
+		break;
+	case BTC_ROLE_MSTS_STA_CONN_END:
+		wl->transacting = 0;
+		refresh_role = 1;
+		break;
+	default:	/* AP states: rtwb has no AP mode */
+		return;
+	}
+
+	if (refresh_role) {
+		rtwb_coex_update_wl_info(sc, r);
+		rtwb_coex_fw_set_drv_info(sc, CXDRVINFO_ROLE);
+	}
+
+	rtwb_coex_run(sc, BTC_RSN_NTFY_ROLE_INFO);
 }
 
 /* rtw89_btc_ntfy_conn_rfk */

@@ -832,3 +832,281 @@ rtwb_phy_init_rf_reg(struct rtwb_softc *sc)
 	free(info, M_DEVBUF, sizeof(*info));
 	return error;
 }
+
+/*
+ * Rate adaptation (rtw89 phy.c): the firmware picks the TX rates of a
+ * station's data frames from the rate mask and capabilities given here.
+ */
+
+/* get_mcs_ra_mask: VHT MCS map to rate mask bits */
+static uint64_t
+rtwb_phy_get_mcs_ra_mask(uint16_t mcs_map, uint8_t highest_mcs, uint8_t gap)
+{
+	uint64_t ra_mask = 0;
+	uint8_t mcs_cap;
+	int i, nss;
+
+	for (i = 0, nss = 12; i < 4; i++, mcs_map >>= 2, nss += 12) {
+		mcs_cap = mcs_map & 0x3;
+		switch (mcs_cap) {
+		case 2:
+			ra_mask |= GENMASK_ULL(highest_mcs, 0) << nss;
+			break;
+		case 1:
+			ra_mask |= GENMASK_ULL(highest_mcs - gap, 0) << nss;
+			break;
+		case 0:
+			ra_mask |= GENMASK_ULL(highest_mcs - gap * 2, 0) << nss;
+			break;
+		default:
+			break;
+		}
+	}
+
+	return ra_mask;
+}
+
+#define RA_FLOOR_TABLE_SIZE	7
+#define RA_FLOOR_UP_GAP		3
+
+/* rtw89_phy_ra_mask_rssi */
+static uint64_t
+rtwb_phy_ra_mask_rssi(uint8_t rssi, uint8_t ratr_state)
+{
+	uint8_t rssi_lv_t[RA_FLOOR_TABLE_SIZE] = {30, 44, 48, 52, 56, 60, 100};
+	uint8_t rssi_lv = 0;
+	int i;
+
+	rssi >>= 1;
+	for (i = 0; i < RA_FLOOR_TABLE_SIZE; i++) {
+		if (i >= ratr_state)
+			rssi_lv_t[i] += RA_FLOOR_UP_GAP;
+		if (rssi < rssi_lv_t[i]) {
+			rssi_lv = i;
+			break;
+		}
+	}
+	if (rssi_lv == 0)
+		return 0xffffffffffffffffULL;
+	else if (rssi_lv == 1)
+		return 0xfffffffffffffff0ULL;
+	else if (rssi_lv == 2)
+		return 0xffffffffffffefe0ULL;
+	else if (rssi_lv == 3)
+		return 0xffffffffffffcfc0ULL;
+	else if (rssi_lv == 4)
+		return 0xffffffffffff8f80ULL;
+	else
+		return 0xffffffffffff0f00ULL;
+}
+
+/* rtw89_phy_ra_mask_recover */
+static uint64_t
+rtwb_phy_ra_mask_recover(uint64_t ra_mask, uint64_t ra_mask_bak)
+{
+	if ((ra_mask & ~(RA_MASK_CCK_RATES | RA_MASK_OFDM_RATES)) == 0)
+		ra_mask |= (ra_mask_bak &
+		    ~(RA_MASK_CCK_RATES | RA_MASK_OFDM_RATES));
+
+	if (ra_mask == 0)
+		ra_mask |= (ra_mask_bak &
+		    (RA_MASK_CCK_RATES | RA_MASK_OFDM_RATES));
+
+	return ra_mask;
+}
+
+/* rtw89_sta_has_beamformer_cap, without HE */
+int
+rtwb_sta_has_beamformer_cap(const struct rtwb_sta *sta)
+{
+	return (sta->vht_cap & (IEEE80211_VHTCAP_MU_BEAMFORMER |
+	    IEEE80211_VHTCAP_SU_BEAMFORMER)) != 0;
+}
+
+/*
+ * rtw89_phy_ra_sta_update for a station without HE or EHT. No bitrate
+ * mask is ever configured (use_cfg_mask, rate_pattern), there is no P2P,
+ * and the station uses the channel's bandwidth: 20 MHz.
+ */
+static void
+rtwb_phy_ra_sta_update(struct rtwb_softc *sc, int csi)
+{
+	static const uint64_t rtwb_ra_mask_ht_rates[4] = {
+		RA_MASK_HT_1SS_RATES, RA_MASK_HT_2SS_RATES,
+		RA_MASK_HT_3SS_RATES, RA_MASK_HT_4SS_RATES
+	};
+	static const uint64_t rtwb_ra_mask_vht_rates[4] = {
+		RA_MASK_VHT_1SS_RATES, RA_MASK_VHT_2SS_RATES,
+		RA_MASK_VHT_3SS_RATES, RA_MASK_VHT_4SS_RATES
+	};
+	struct rtwb_sta *sta = &sc->sc_sta;
+	struct rtwb_ra_info *ra = &sta->ra;
+	const uint64_t *high_rate_masks = rtwb_ra_mask_ht_rates;
+	uint8_t rssi = sta->avg_rssi >> 10;	/* ewma_rssi_read */
+	uint64_t ra_mask = 0, ra_mask_bak, mask;
+	uint8_t mode = 0, csi_mode = RTW89_RA_RPT_MODE_LEGACY;
+	uint8_t stbc_en = 0, ldpc_en = 0;
+	int i, sgi;
+
+	memset(ra, 0, sizeof(*ra));
+	/* Set the ra mask from sta's capability */
+	if (sta->vht) {
+		mode |= RTW89_RA_MODE_VHT;
+		csi_mode = RTW89_RA_RPT_MODE_VHT;
+		/* MCS9 (non-20MHz), MCS8, MCS7 */
+		ra_mask |= rtwb_phy_get_mcs_ra_mask(sta->vht_rx_mcs_map, 8, 1);
+		high_rate_masks = rtwb_ra_mask_vht_rates;
+		if (sta->vht_cap & IEEE80211_VHTCAP_RX_STBC_SS_MASK)
+			stbc_en = 1;
+		if (sta->vht_cap & IEEE80211_VHTCAP_RX_LDPC)
+			ldpc_en = 1;
+	} else if (sta->ht) {
+		mode |= RTW89_RA_MODE_HT;
+		csi_mode = RTW89_RA_RPT_MODE_HT;
+		ra_mask |= ((uint64_t)sta->ht_rx_mask[3] << 48) |
+		    ((uint64_t)sta->ht_rx_mask[2] << 36) |
+		    ((uint64_t)sta->ht_rx_mask[1] << 24) |
+		    ((uint64_t)sta->ht_rx_mask[0] << 12);
+		high_rate_masks = rtwb_ra_mask_ht_rates;
+		if (sta->ht_cap & IEEE80211_HTCAP_RXSTBC_MASK)
+			stbc_en = 1;
+		if (sta->ht_cap & IEEE80211_HTCAP_LDPC)
+			ldpc_en = 1;
+	}
+
+	if (sc->sc_chan.band_type == RTW89_BAND_2G) {
+		ra_mask |= sta->supp_rates;
+		if (sta->supp_rates & 0xf)
+			mode |= RTW89_RA_MODE_CCK;
+		if (sta->supp_rates & 0xff0)
+			mode |= RTW89_RA_MODE_OFDM;
+	} else {
+		ra_mask |= (uint64_t)sta->supp_rates << 4;
+		mode |= RTW89_RA_MODE_OFDM;
+	}
+
+	ra_mask_bak = ra_mask;
+
+	if (mode >= RTW89_RA_MODE_HT) {
+		mask = 0;
+		for (i = 0; i < sc->sc_tx_nss; i++)
+			mask |= high_rate_masks[i];
+		if (mode & RTW89_RA_MODE_OFDM)
+			mask |= RA_MASK_SUBOFDM_RATES;
+		if (mode & RTW89_RA_MODE_CCK)
+			mask |= RA_MASK_SUBCCK_RATES;
+		ra_mask &= mask;
+	} else if (mode & RTW89_RA_MODE_OFDM) {
+		ra_mask &= (RA_MASK_OFDM_RATES | RA_MASK_SUBCCK_RATES);
+	}
+
+	if (mode != RTW89_RA_MODE_CCK)
+		ra_mask &= rtwb_phy_ra_mask_rssi(rssi, 0);
+
+	ra_mask = rtwb_phy_ra_mask_recover(ra_mask, ra_mask_bak);
+
+	/* IEEE80211_STA_RX_BW_20 */
+	sgi = sta->ht && (sta->ht_cap & IEEE80211_HTCAP_SGI20);
+
+	ra->bw_cap = RTW89_CHANNEL_WIDTH_20;
+	ra->mode_ctrl = mode;
+	ra->macid = sta->mac_id;
+	ra->stbc_cap = stbc_en;
+	ra->ldpc_cap = ldpc_en;
+	ra->ss_num = MIN(sta->rx_nss, sc->sc_tx_nss) - 1;
+	ra->en_sgi = sgi;
+	ra->ra_mask = ra_mask;
+	ra->band = sc->sc_chan.band_type;
+
+	if (!csi)
+		return;
+
+	ra->fixed_csi_rate_en = 0;
+	ra->ra_csi_rate_en = 1;
+	ra->cr_tbl_sel = 0;
+	ra->band_num = sc->sc_vif.phy_idx;
+	ra->csi_bw = RTW89_CHANNEL_WIDTH_20;
+	ra->csi_gi_ltf = RTW89_GILTF_LGI_4XHE32;
+	ra->csi_mcs_ss_idx = 5;
+	ra->csi_mode = csi_mode;
+}
+
+/* rtw89_phy_ra_assoc */
+void
+rtwb_phy_ra_assoc(struct rtwb_softc *sc)
+{
+	struct rtwb_sta *sta = &sc->sc_sta;
+	struct rtwb_ra_info *ra = &sta->ra;
+	uint8_t rssi = (sta->avg_rssi >> 10) >> RSSI_FACTOR;
+	int csi;
+
+	csi = rtwb_sta_has_beamformer_cap(sta);
+	rtwb_phy_ra_sta_update(sc, csi);
+
+	if (rssi > 40)
+		ra->init_rate_lv = 1;
+	else if (rssi > 20)
+		ra->init_rate_lv = 2;
+	else if (rssi > 1)
+		ra->init_rate_lv = 3;
+	else
+		ra->init_rate_lv = 0;
+	ra->upd_all = 1;
+	DPRINTF(("%s: ra assoc: macid = %d, mode = %d, bw = %d, nss = %d, "
+	    "lv = %d, mask %llx\n", DEVNAME(sc), ra->macid, ra->mode_ctrl,
+	    ra->bw_cap, ra->ss_num, ra->init_rate_lv, ra->ra_mask));
+
+	rtwb_fw_h2c_ra(sc, ra, csi);
+}
+
+/*
+ * __rtw89_phy_c2h_ra_rpt_iter (AX format) for the station: what rate
+ * the firmware transmits at. rtw89 uses the bit rate for the A-MSDU
+ * length limit of mac80211's TX path, which has no counterpart here.
+ */
+void
+rtwb_phy_c2h_ra_rpt(struct rtwb_softc *sc, const uint8_t *buf, uint32_t len)
+{
+	struct rtwb_sta *sta = &sc->sc_sta;
+	struct rtwb_ra_report rpt;
+	uint32_t w2, w3;
+	uint8_t rate;
+
+	if (len < RTW89_C2H_HEADER_LEN + 8 || !sta->added)
+		return;
+	w2 = lemtoh32(buf + RTW89_C2H_HEADER_LEN);
+	w3 = lemtoh32(buf + RTW89_C2H_HEADER_LEN + 4);
+	if (FIELD_GET(RTW89_C2H_RA_RPT_W2_MACID, w2) != sta->mac_id)
+		return;
+
+	memset(&rpt, 0, sizeof(rpt));
+	rate = FIELD_GET(RTW89_C2H_RA_RPT_W3_MCSNSS, w3);
+	rpt.bw = FIELD_GET(RTW89_C2H_RA_RPT_W3_BW, w3);
+	rpt.gi_ltf = FIELD_GET(RTW89_C2H_RA_RPT_W3_GILTF, w3);
+	rpt.mode = FIELD_GET(RTW89_C2H_RA_RPT_W3_MD_SEL, w3);
+
+	switch (rpt.mode) {
+	case RTW89_RA_RPT_MODE_LEGACY:
+		/* rtw89_legacy_rate_to_bitrate */
+		if (rate > RTW89_HW_RATE_OFDM54)
+			return;
+		rpt.mcs = rate;
+		break;
+	case RTW89_RA_RPT_MODE_HT:
+		rpt.mcs = FIELD_GET(RTW89_RA_RATE_MASK_HT_MCS, rate);
+		break;
+	default:	/* VHT, HE */
+		rpt.mcs = FIELD_GET(RTW89_RA_RATE_MASK_MCS, rate);
+		rpt.nss = FIELD_GET(RTW89_RA_RATE_MASK_NSS, rate) + 1;
+		break;
+	}
+	rpt.valid = 1;
+
+	if (memcmp(&rpt, &sta->ra_report, sizeof(rpt)) != 0 &&
+	    (sc->sc_ic.ic_if.if_flags & IFF_DEBUG))
+		printf("%s: tx rate: mode %u mcs %u nss %u bw %u gi_ltf %u, "
+		    "rssi %d dBm\n", DEVNAME(sc), rpt.mode, rpt.mcs, rpt.nss,
+		    rpt.bw, rpt.gi_ltf,
+		    RTWB_RSSI_RAW_TO_DBM(sta->avg_rssi >> 10));
+	sta->ra_report = rpt;
+}

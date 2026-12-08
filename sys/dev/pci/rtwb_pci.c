@@ -179,6 +179,56 @@ rtwb_rx_buf_alloc(struct rtwb_softc *sc, struct rtwb_rx_ring *ring, int idx)
 	return 0;
 }
 
+/*
+ * rtw89_pci_alloc_tx_wd_ring: the WD pages of a data ring, all free, and
+ * a DMA map per page for the frame it carries.
+ */
+static int
+rtwb_pci_alloc_tx_wd_ring(struct rtwb_softc *sc, struct rtwb_tx_ring *ring)
+{
+	int i;
+
+	if (rtwb_dmamem_alloc(sc, &ring->wd_pool,
+	    RTW89_PCI_TXWD_NUM_MAX * RTWB_TXWD_PAGE_SIZE, PAGE_SIZE) != 0)
+		return ENOMEM;
+	ring->wd = mallocarray(RTW89_PCI_TXWD_NUM_MAX, sizeof(*ring->wd),
+	    M_DEVBUF, M_NOWAIT | M_ZERO);
+	ring->free_wd = mallocarray(RTW89_PCI_TXWD_NUM_MAX,
+	    sizeof(*ring->free_wd), M_DEVBUF, M_NOWAIT);
+	if (ring->wd == NULL || ring->free_wd == NULL)
+		return ENOMEM;
+	for (i = 0; i < RTW89_PCI_TXWD_NUM_MAX; i++) {
+		if (bus_dmamap_create(sc->sc_dmat, RTWB_TX_MAXSIZE, 1,
+		    RTWB_TX_MAXSIZE, 0, BUS_DMA_NOWAIT, &ring->wd[i].map) != 0)
+			return ENOMEM;
+		ring->free_wd[i] = i;
+	}
+	ring->free_head = 0;
+	ring->free_num = RTW89_PCI_TXWD_NUM_MAX;
+	return 0;
+}
+
+static void
+rtwb_pci_free_tx_wd_ring(struct rtwb_softc *sc, struct rtwb_tx_ring *ring)
+{
+	int i;
+
+	if (ring->wd != NULL) {
+		for (i = 0; i < RTW89_PCI_TXWD_NUM_MAX; i++) {
+			if (ring->wd[i].map != NULL)
+				bus_dmamap_destroy(sc->sc_dmat,
+				    ring->wd[i].map);
+		}
+		free(ring->wd, M_DEVBUF,
+		    RTW89_PCI_TXWD_NUM_MAX * sizeof(*ring->wd));
+		ring->wd = NULL;
+	}
+	free(ring->free_wd, M_DEVBUF,
+	    RTW89_PCI_TXWD_NUM_MAX * sizeof(*ring->free_wd));
+	ring->free_wd = NULL;
+	rtwb_dmamem_free(sc, &ring->wd_pool);
+}
+
 static void
 rtwb_pci_free(struct rtwb_softc *sc)
 {
@@ -186,6 +236,8 @@ rtwb_pci_free(struct rtwb_softc *sc)
 	struct rtwb_rx_data *data;
 	int i, j;
 
+	for (i = 0; i < RTWB_TXCH_USED; i++)
+		rtwb_pci_free_tx_wd_ring(sc, &sc->sc_tx[rtwb_txch[i].ch]);
 	for (i = 0; i < RTWB_RXCH_NUM; i++) {
 		ring = &sc->sc_rx[i];
 		for (j = 0; j < RTWB_RXBD_NUM; j++) {
@@ -260,6 +312,9 @@ rtwb_pci_alloc(struct rtwb_softc *sc)
 		txr->bd = (struct rtwb_tx_bd *)(sc->sc_txbd_pool.kva +
 		    txr->bd_off);
 		txr->bd_pa = RTWB_DMA_PA(&sc->sc_txbd_pool) + txr->bd_off;
+		if (ch != RTWB_TXCH_CH12 &&
+		    rtwb_pci_alloc_tx_wd_ring(sc, txr) != 0)
+			goto fail;
 	}
 
 	for (i = 0; i < RTWB_RXCH_NUM; i++) {
@@ -516,10 +571,69 @@ rtwb_pci_mode_op(struct rtwb_softc *sc)
 	rtwb_write32_clr(sc, R_AX_PKTIN_SETTING, B_AX_WD_ADDR_INFO_LENGTH);
 }
 
+/* rtw89_pci_enqueue_txwd: back to the tail of the free list. */
+static void
+rtwb_pci_enqueue_txwd(struct rtwb_tx_ring *ring, int idx)
+{
+	ring->free_wd[(ring->free_head + ring->free_num) %
+	    RTW89_PCI_TXWD_NUM_MAX] = idx;
+	ring->free_num++;
+}
+
+/* rtw89_pci_dequeue_txwd: the head of the free list, or -1. */
+static int
+rtwb_pci_dequeue_txwd(struct rtwb_tx_ring *ring)
+{
+	int idx;
+
+	if (ring->free_num == 0)
+		return -1;
+	idx = ring->free_wd[ring->free_head];
+	ring->free_head = (ring->free_head + 1) % RTW89_PCI_TXWD_NUM_MAX;
+	ring->free_num--;
+	return idx;
+}
+
+/* The frame of a WD page is done with: unmap and free it. */
+static void
+rtwb_pci_free_txwd_mbuf(struct rtwb_softc *sc, struct rtwb_tx_wd *txwd)
+{
+	bus_dmamap_sync(sc->sc_dmat, txwd->map, 0, txwd->map->dm_mapsize,
+	    BUS_DMASYNC_POSTWRITE);
+	bus_dmamap_unload(sc->sc_dmat, txwd->map);
+	m_freem(txwd->m);
+	txwd->m = NULL;
+	ieee80211_release_node(&sc->sc_ic, txwd->ni);
+	txwd->ni = NULL;
+}
+
+/*
+ * rtw89_pci_release_tx_ring (rtw89_pci_release_busy_txwd and
+ * rtw89_pci_release_pending_txwd_skb): drop every frame still queued and
+ * return all WD pages to the free list.
+ */
+static void
+rtwb_pci_release_tx_ring(struct rtwb_softc *sc, struct rtwb_tx_ring *ring)
+{
+	struct rtwb_tx_wd *txwd;
+	int i;
+
+	for (i = 0; i < RTW89_PCI_TXWD_NUM_MAX; i++) {
+		txwd = &ring->wd[i];
+		if (!txwd->busy && txwd->m == NULL)
+			continue;	/* on the free list */
+		txwd->busy = 0;
+		if (txwd->m != NULL)
+			rtwb_pci_free_txwd_mbuf(sc, txwd);
+		rtwb_pci_enqueue_txwd(ring, i);
+	}
+}
+
 /*
  * rtw89_pci_ops_reset / rtw89_pci_reset_trx_rings: program ring sizes,
  * BD cache allocation and base addresses; restart all indexes at 0. The
- * RX buffers stay attached to their BDs. H2C slots need no release
+ * RX buffers stay attached to their BDs. Queued frames are dropped
+ * (rtw89_pci_release_tx_ring); H2C slots need no release
  * (rtw89_pci_release_fwcmd): they are fixed per BD.
  */
 void
@@ -532,6 +646,8 @@ rtwb_pci_reset(struct rtwb_softc *sc)
 	for (i = 0; i < RTWB_TXCH_USED; i++) {
 		txr = &sc->sc_tx[rtwb_txch[i].ch];
 		txr->wp = txr->rp = 0;
+		if (txr->wd != NULL)
+			rtwb_pci_release_tx_ring(sc, txr);
 		rtwb_write16(sc, txr->regs->num, RTWB_TXBD_NUM);
 		rtwb_write32(sc, txr->regs->bdram, txr->bdram_val);
 		rtwb_write32(sc, txr->regs->desa_l, (uint32_t)txr->bd_pa);
@@ -769,6 +885,160 @@ rtwb_pci_h2c_tx(struct rtwb_softc *sc, const void *buf, size_t len, int fwdl)
 	ring->wp = (ring->wp + 1) % RTWB_TXBD_NUM;
 	rtwb_write16(sc, ring->regs->idx, ring->wp);
 	return 0;
+}
+
+/* rtw89_pci_get_avail_txbd_num: one BD stays unused to tell full from empty. */
+static int
+rtwb_pci_get_avail_txbd_num(struct rtwb_tx_ring *ring)
+{
+	if (ring->rp > ring->wp)
+		return ring->rp - ring->wp - 1;
+	return RTWB_TXBD_NUM - (ring->wp - ring->rp) - 1;
+}
+
+/*
+ * rtw89_pci_tx_write and rtw89_pci_txbd_submit for a data ring (all but
+ * CH12): take a free WD page, fill it (rtw89_pci_txwd_submit) and point
+ * the next BD at it. The frame stays queued on the page until its release
+ * report. Called at IPL_NET; on error the caller still owns `m' and `ni'.
+ */
+int
+rtwb_pci_tx_write(struct rtwb_softc *sc, struct mbuf *m,
+    struct ieee80211_node *ni, const struct rtwb_tx_desc_info *desc)
+{
+	struct rtwb_tx_ring *ring = &sc->sc_tx[desc->ch_dma];
+	struct rtwb_tx_wd *txwd;
+	struct rtwb_tx_bd *bd;
+	uint8_t *vaddr;
+	uint16_t *txwp;
+	struct rtwb_tx_addr_info *txaddr;
+	bus_addr_t dma, wd_pa;
+	uint32_t txwd_len;
+	int idx, error;
+
+	if (ring->wd == NULL)
+		return EINVAL;	/* only firmware commands use CH12 */
+	if (rtwb_pci_get_avail_txbd_num(ring) == 0) {
+		printf("%s: no available TXBD\n", DEVNAME(sc));
+		return ENOSPC;
+	}
+	if ((idx = rtwb_pci_dequeue_txwd(ring)) < 0) {
+		printf("%s: no available TXWD\n", DEVNAME(sc));
+		return ENOSPC;
+	}
+	txwd = &ring->wd[idx];
+
+	/*
+	 * rtw89_pci_txwd_submit. The address info describes one buffer
+	 * (rtw89_pci_fill_txaddr_info), so the frame must be contiguous.
+	 */
+	error = bus_dmamap_load_mbuf(sc->sc_dmat, txwd->map, m,
+	    BUS_DMA_NOWAIT | BUS_DMA_WRITE);
+	if (error == EFBIG && m_defrag(m, M_DONTWAIT) == 0)
+		error = bus_dmamap_load_mbuf(sc->sc_dmat, txwd->map, m,
+		    BUS_DMA_NOWAIT | BUS_DMA_WRITE);
+	if (error) {
+		printf("%s: failed to map skb dma data\n", DEVNAME(sc));
+		rtwb_pci_enqueue_txwd(ring, idx);
+		return error;
+	}
+	dma = txwd->map->dm_segs[0].ds_addr;
+	if (dma + m->m_pkthdr.len > (1ULL << 32)) {
+		bus_dmamap_unload(sc->sc_dmat, txwd->map);
+		rtwb_pci_enqueue_txwd(ring, idx);
+		return EFBIG;
+	}
+	bus_dmamap_sync(sc->sc_dmat, txwd->map, 0, txwd->map->dm_mapsize,
+	    BUS_DMASYNC_PREWRITE);
+
+	vaddr = ring->wd_pool.kva + idx * RTWB_TXWD_PAGE_SIZE;
+	wd_pa = RTWB_DMA_PA(&ring->wd_pool) + idx * RTWB_TXWD_PAGE_SIZE;
+	memset(vaddr, 0, RTWB_TXWD_PAGE_SIZE);
+
+	txwd_len = RTWB_TXWD_BODY_SIZE;
+	if (desc->en_wd_info)
+		txwd_len += RTWB_TXWD_INFO_SIZE;
+
+	/* struct rtw89_pci_tx_wp_info: seq0 names the page */
+	txwp = (uint16_t *)(vaddr + txwd_len);
+	txwp[0] = htole16(idx | RTW89_PCI_TXWP_VALID);
+
+	/* rtw89_pci_fill_txaddr_info */
+	txaddr = (struct rtwb_tx_addr_info *)(vaddr + txwd_len +
+	    RTWB_TXWP_INFO_SIZE);
+	txaddr->length = htole16(m->m_pkthdr.len);
+	txaddr->option = htole16(RTW89_PCI_ADDR_MSDU_LS | RTW89_PCI_ADDR_NUM(1));
+	txaddr->dma = htole32((uint32_t)dma);
+
+	txwd->len = txwd_len + RTWB_TXWP_INFO_SIZE + sizeof(*txaddr);
+	rtwb_core_fill_txdesc(desc, vaddr);
+	bus_dmamap_sync(sc->sc_dmat, ring->wd_pool.map,
+	    idx * RTWB_TXWD_PAGE_SIZE, RTWB_TXWD_PAGE_SIZE,
+	    BUS_DMASYNC_PREWRITE);
+	txwd->m = m;
+	txwd->ni = ni;
+
+	/* rtw89_pci_txbd_submit: the page joins busy_pages */
+	txwd->busy = 1;
+	ring->bd_wd[ring->wp] = idx;
+	bd = &ring->bd[ring->wp];
+	bd->opt = htole16(RTW89_PCI_TXBD_OPT_LS);
+	bd->length = htole16(txwd->len);
+	bd->dma = htole32((uint32_t)wd_pa);
+	bus_dmamap_sync(sc->sc_dmat, sc->sc_txbd_pool.map,
+	    ring->bd_off + ring->wp * sizeof(*bd), sizeof(*bd),
+	    BUS_DMASYNC_PREWRITE);
+
+	/* rtw89_pci_tx_bd_ring_update */
+	ring->wp = (ring->wp + 1) % RTWB_TXBD_NUM;
+	return 0;
+}
+
+/* rtw89_pci_ops_tx_kick_off: hand the filled BDs to the hardware. */
+void
+rtwb_pci_tx_kick_off(struct rtwb_softc *sc, int txch)
+{
+	struct rtwb_tx_ring *ring = &sc->sc_tx[txch];
+
+	rtwb_write16(sc, ring->regs->idx, ring->wp);
+}
+
+/*
+ * rtw89_pci_reclaim_txbd: BDs the hardware has fetched since the last
+ * call (rtw89_pci_txbd_recalc). Their WD pages leave busy_pages and are
+ * freed if the firmware has already released their frames.
+ */
+static void
+rtwb_pci_reclaim_txbd(struct rtwb_softc *sc, struct rtwb_tx_ring *ring)
+{
+	struct rtwb_tx_wd *txwd;
+	uint32_t cur_rp;
+	int cnt, idx;
+
+	cur_rp = FIELD_GET(TXBD_HW_IDX_MASK, rtwb_read32(sc, ring->regs->idx));
+	if (cur_rp >= RTWB_TXBD_NUM)
+		return;
+	if ((int)cur_rp >= ring->rp)
+		cnt = cur_rp - ring->rp;
+	else
+		cnt = RTWB_TXBD_NUM - (ring->rp - cur_rp);
+
+	for (; cnt > 0; cnt--) {
+		idx = ring->bd_wd[ring->rp];
+		ring->rp = (ring->rp + 1) % RTWB_TXBD_NUM;
+		txwd = &ring->wd[idx];
+		if (!txwd->busy) {
+			printf("%s: No busy txwd pages available\n",
+			    DEVNAME(sc));
+			ring->rp = cur_rp;
+			break;
+		}
+		txwd->busy = 0;
+
+		/* this skb has been freed by RPP */
+		if (txwd->m == NULL)
+			rtwb_pci_enqueue_txwd(ring, idx);
+	}
 }
 
 /*
@@ -1086,58 +1356,65 @@ rtwb_pci_poll_rxq(struct rtwb_softc *sc)
 	rtwb_write16(sc, ring->regs->idx, ring->wp);
 }
 
-/* rtw89_core_get_ch_dma: TX channel of a queue selector. */
-static int
-rtwb_get_ch_dma(struct rtwb_softc *sc, uint8_t qsel)
+/*
+ * rtw89_pci_release_txwd_skb: the firmware is done with the frame on a WD
+ * page. The page is freed now, or when its BD is reclaimed.
+ */
+static void
+rtwb_pci_release_txwd_skb(struct rtwb_softc *sc, struct rtwb_tx_ring *ring,
+    int txch, uint16_t seq, uint8_t tx_status)
 {
-	switch (qsel) {
-	default:
-		printf("%s: cannot map qsel to dma: %d\n", DEVNAME(sc), qsel);
-		/* FALLTHROUGH */
-	case RTW89_TX_QSEL_BE_0:
-	case RTW89_TX_QSEL_BE_1:
-	case RTW89_TX_QSEL_BE_2:
-	case RTW89_TX_QSEL_BE_3:
-		return RTWB_TXCH_ACH0;
-	case RTW89_TX_QSEL_BK_0:
-	case RTW89_TX_QSEL_BK_1:
-	case RTW89_TX_QSEL_BK_2:
-	case RTW89_TX_QSEL_BK_3:
-		return RTWB_TXCH_ACH1;
-	case RTW89_TX_QSEL_VI_0:
-	case RTW89_TX_QSEL_VI_1:
-	case RTW89_TX_QSEL_VI_2:
-	case RTW89_TX_QSEL_VI_3:
-		return RTWB_TXCH_ACH2;
-	case RTW89_TX_QSEL_VO_0:
-	case RTW89_TX_QSEL_VO_1:
-	case RTW89_TX_QSEL_VO_2:
-	case RTW89_TX_QSEL_VO_3:
-		return RTWB_TXCH_ACH3;
-	case RTW89_TX_QSEL_B0_MGMT:
-		return RTWB_TXCH_CH8;
-	case RTW89_TX_QSEL_B0_HI:
-		return RTWB_TXCH_CH9;
-	case RTW89_TX_QSEL_B1_MGMT:
-		return RTW89_TXCH_CH10;
-	case RTW89_TX_QSEL_B1_HI:
-		return RTW89_TXCH_CH11;
+	struct ifnet *ifp = &sc->sc_ic.ic_if;
+	struct rtwb_tx_wd *txwd = &ring->wd[seq];
+
+	if (txwd->busy) {
+		rtwb_pci_reclaim_txbd(sc, ring);
+		if (txwd->busy)
+			printf("%s: queue %d txwd %d is not idle\n",
+			    DEVNAME(sc), txch, seq);
 	}
+
+	/* A page that is free already has no frame to release. */
+	if (txwd->m == NULL)
+		return;
+
+	/* rtw89_pci_tx_status */
+	if (tx_status == RTW89_TX_DONE)
+		sc->sc_stats.tx_acked++;
+	else {
+		ifp->if_oerrors++;
+		switch (tx_status) {
+		case RTW89_TX_RETRY_LIMIT:
+			sc->sc_stats.tx_retry_lmt++;
+			break;
+		case RTW89_TX_LIFE_TIME:
+			sc->sc_stats.tx_life_time++;
+			break;
+		case RTW89_TX_MACID_DROP:
+			sc->sc_stats.tx_mac_id_drop++;
+			break;
+		default:
+			printf("%s: invalid TX status %x\n", DEVNAME(sc),
+			    tx_status);
+			break;
+		}
+	}
+	rtwb_pci_free_txwd_mbuf(sc, txwd);
+
+	if (!txwd->busy)
+		rtwb_pci_enqueue_txwd(ring, seq);
 }
 
-/*
- * rtw89_pci_release_rpp: a TX release report (struct rtw89_pci_rpp_fmt)
- * for one WD page. Data frames are not sent yet, so there are no pages
- * to release; the report is checked and counted.
- */
+/* rtw89_pci_release_rpp: a TX release report (struct rtw89_pci_rpp_fmt). */
 static void
 rtwb_pci_release_rpp(struct rtwb_softc *sc, const uint8_t *rpp)
 {
 	uint32_t w = lemtoh32((const uint32_t *)rpp);
 	uint16_t seq = FIELD_GET(RTW89_PCI_RPP_SEQ, w);
-	int txch = rtwb_get_ch_dma(sc, FIELD_GET(RTW89_PCI_RPP_QSEL, w));
+	int txch = rtwb_core_get_ch_dma(sc, FIELD_GET(RTW89_PCI_RPP_QSEL, w));
 
-	if (txch >= RTWB_TXCH_NUM || sc->sc_tx[txch].regs == NULL) {
+	sc->sc_stats.rpp++;
+	if (txch >= RTWB_TXCH_NUM || sc->sc_tx[txch].wd == NULL) {
 		printf("%s: should no release report on txch %d\n",
 		    DEVNAME(sc), txch);
 		return;
@@ -1146,9 +1423,8 @@ rtwb_pci_release_rpp(struct rtwb_softc *sc, const uint8_t *rpp)
 		printf("%s: invalid seq %d\n", DEVNAME(sc), seq);
 		return;
 	}
-	sc->sc_stats.rpp++;
-	DPRINTF(("%s: TX release report: txch %d seq %u status %u\n",
-	    DEVNAME(sc), txch, seq, FIELD_GET(RTW89_PCI_RPP_TX_STATUS, w)));
+	rtwb_pci_release_txwd_skb(sc, &sc->sc_tx[txch], txch, seq,
+	    FIELD_GET(RTW89_PCI_RPP_TX_STATUS, w));
 }
 
 /*
@@ -1184,16 +1460,19 @@ rtwb_pci_release_tx_one(struct rtwb_softc *sc, struct rtwb_rx_ring *ring)
 	return 1;
 }
 
-/* rtw89_pci_poll_rpq_dma / rtw89_pci_release_tx */
-static void
+/*
+ * rtw89_pci_poll_rpq_dma / rtw89_pci_release_tx. Returns the number of
+ * BDs that were pending.
+ */
+static uint32_t
 rtwb_pci_poll_rpq(struct rtwb_softc *sc)
 {
 	struct rtwb_rx_ring *ring = &sc->sc_rx[RTWB_RXCH_RPQ];
-	uint32_t cnt;
+	uint32_t cnt, n;
 
-	cnt = rtwb_pci_rxbd_recalc(sc, ring);
+	n = cnt = rtwb_pci_rxbd_recalc(sc, ring);
 	if (cnt == 0)
-		return;
+		return 0;
 	while (cnt) {
 		if (rtwb_pci_release_tx_one(sc, ring) == 0) {
 			printf("%s: failed to release TX skbs\n", DEVNAME(sc));
@@ -1204,6 +1483,29 @@ rtwb_pci_poll_rpq(struct rtwb_softc *sc)
 		cnt--;
 	}
 	rtwb_write16(sc, ring->regs->idx, ring->wp);
+	return n;
+}
+
+/*
+ * __rtw89_pci_check_and_reclaim_tx_resource: how many more frames a data
+ * ring takes. When it is out of BDs or WD pages, pending release reports
+ * and fetched BDs are processed first. Called at IPL_NET.
+ */
+int
+rtwb_pci_check_and_reclaim_tx_resource(struct rtwb_softc *sc, int txch)
+{
+	struct rtwb_tx_ring *ring = &sc->sc_tx[txch];
+	int bd_cnt, wd_cnt;
+
+	bd_cnt = rtwb_pci_get_avail_txbd_num(ring);
+	wd_cnt = ring->free_num;
+	if (wd_cnt == 0 || bd_cnt == 0) {
+		if (rtwb_pci_poll_rpq(sc) == 0 && wd_cnt == 0)
+			return 0;
+		if (rtwb_pci_get_avail_txbd_num(ring) == 0)
+			rtwb_pci_reclaim_txbd(sc, ring);
+	}
+	return MIN(rtwb_pci_get_avail_txbd_num(ring), ring->free_num);
 }
 
 /*
@@ -1244,7 +1546,8 @@ rtwb_pci_intr(void *arg)
 	/* rtw89_pci_napi_poll */
 	rtwb_write32(sc, R_AX_PCIE_HISR00,
 	    B_AX_RPQDMA_INT | B_AX_RPQBD_FULL_INT);
-	rtwb_pci_poll_rpq(sc);
+	if (rtwb_pci_poll_rpq(sc) != 0)
+		rtwb_tx_resume(sc);
 	rtwb_write32(sc, R_AX_PCIE_HISR00,
 	    B_AX_RXP1DMA_INT | B_AX_RXDMA_INT | B_AX_RDU_INT);
 	rtwb_pci_poll_rxq(sc);

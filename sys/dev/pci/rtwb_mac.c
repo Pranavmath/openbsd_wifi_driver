@@ -1783,7 +1783,7 @@ rtwb_port_reg(struct rtwb_softc *sc, uint32_t base)
 
 /*
  * rtw89_mac_port_cfg_func_sw. The 8852A and AP-mode steps do not apply.
- * A vif without a BSS has no beacon interval, so rtw89 sleeps 1 ms.
+ * Without a BSS the beacon interval is 0 and this sleeps 1 ms.
  */
 static void
 rtwb_mac_port_cfg_func_sw(struct rtwb_softc *sc)
@@ -1793,7 +1793,8 @@ rtwb_mac_port_cfg_func_sw(struct rtwb_softc *sc)
 	if (!(rtwb_read32(sc, port_cfg) & B_AX_PORT_FUNC_EN))
 		return;
 
-	delay(1000);
+	tsleep_nsec(&nowake, 0, "rtwbport",
+	    MSEC_TO_NSEC(sc->sc_vif.beacon_int + 1));
 	rtwb_write32_clr(sc, port_cfg, B_AX_PORT_FUNC_EN | B_AX_BRK_SETUP);
 	rtwb_write32_set(sc, port_cfg, B_AX_TSFTR_RST);
 	rtwb_write32(sc, rtwb_port_reg(sc, R_AX_BCN_CNT_TMR_P0), 0);
@@ -1812,11 +1813,11 @@ rtwb_mac_port_cfg_rx_sync(struct rtwb_softc *sc, int en)
 }
 
 /*
- * rtw89_mac_port_update, for a vif that is neither an AP nor associated
- * (net_type NO_LINK): beacon reports, BSSID filtering, TSF sync and
- * beacon TX stay off; the beacon settings get rtw89's defaults.
+ * rtw89_mac_port_update for a station vif, unassociated (NO_LINK) or
+ * associated (INFRA). The BSS has no HE color and is not a
+ * nontransmitted BSSID.
  */
-static void
+void
 rtwb_mac_port_update(struct rtwb_softc *sc)
 {
 	static const uint32_t hiq_win[RTW89_PORT_NUM] = {
@@ -1861,17 +1862,18 @@ rtwb_mac_port_update(struct rtwb_softc *sc)
 		rtwb_write32_set(sc, port_cfg, B_AX_BCNTX_EN);
 	else
 		rtwb_write32_clr(sc, port_cfg, B_AX_BCNTX_EN);
-	/* bcn_intv: no BSS beacon interval */
+	/* bcn_intv */
 	rtwb_write32_mask(sc, rtwb_port_reg(sc, R_AX_BCN_SPACE_CFG_P0),
-	    B_AX_BCN_SPACE_MASK, BCN_INTERVAL);
+	    B_AX_BCN_SPACE_MASK, vif->beacon_int ? vif->beacon_int :
+	    BCN_INTERVAL);
 	/* hiq_win */
 	rtwb_write8(sc, hiq_win[vif->port],
 	    vif->net_type == RTW89_NET_TYPE_AP_MODE ? 16 : 0);
-	/* hiq_dtim: no BSS DTIM period */
+	/* hiq_dtim */
 	rtwb_write8_set(sc, R_AX_MD_TSFT_STMP_CTL,
 	    B_AX_UPD_HGQMD | B_AX_UPD_TIMIE);
 	rtwb_write16_mask(sc, rtwb_port_reg(sc, R_AX_DTIM_CTRL_P0),
-	    B_AX_DTIM_NUM_MASK, 0);
+	    B_AX_DTIM_NUM_MASK, vif->dtim_period);
 	/* hiq_drop */
 	val = rtwb_read32(sc, R_AX_MBSSID_DROP_0);
 	val &= ~FIELD_PREP(B_AX_PORT_DROP_4_0_MASK, BIT(vif->port));
@@ -2040,6 +2042,164 @@ rtwb_mac_remove_vif(struct rtwb_softc *sc)
 	vif->addr_cam.valid = 0;
 	vif->bssid_cam.valid = 0;
 	return rtwb_fw_h2c_cam(sc);
+}
+
+/*
+ * rtw89_vif_type_mapping for the station vif. The BSS never supports HE,
+ * so trigger-based uplink stays off.
+ */
+void
+rtwb_mac_vif_type_mapping(struct rtwb_softc *sc, int assoc)
+{
+	struct rtwb_vif *vif = &sc->sc_vif;
+
+	vif->wifi_role = RTW89_WIFI_ROLE_STATION;
+	vif->net_type = assoc ? RTW89_NET_TYPE_INFRA : RTW89_NET_TYPE_NO_LINK;
+	vif->trigger = 0;
+	vif->self_role = RTW89_SELF_ROLE_CLIENT;
+	vif->addr_cam.sec_ent_mode = RTW89_ADDR_CAM_SEC_NORMAL;
+}
+
+/*
+ * Beamformee support (rtw89 mac.c, AX). rtw89_mac_bf_monitor_calc only
+ * feeds rtw89_mac_bf_monitor_track, which rtwb does not run.
+ */
+
+/* rtw89_mac_bfee_standby_timer */
+static void
+rtwb_mac_bfee_standby_timer(struct rtwb_softc *sc, int keep)
+{
+	rtwb_write32_mask(sc, R_AX_BFMEE_RESP_OPTION,
+	    B_AX_BFMEE_BFRP_RX_STANDBY_TIMER_MASK,
+	    keep ? BFRP_RX_STANDBY_TIMER_KEEP : BFRP_RX_STANDBY_TIMER_RELEASE);
+}
+
+/* rtw89_mac_bfee_ctrl */
+static void
+rtwb_mac_bfee_ctrl(struct rtwb_softc *sc, int en)
+{
+	const uint32_t mask = B_AX_BFMEE_HT_NDPA_EN | B_AX_BFMEE_VHT_NDPA_EN |
+	    B_AX_BFMEE_HE_NDPA_EN;
+
+	if (en)
+		rtwb_write32_set(sc, R_AX_BFMEE_RESP_OPTION, mask);
+	else
+		rtwb_write32_clr(sc, R_AX_BFMEE_RESP_OPTION, mask);
+}
+
+/* rtw89_mac_init_bfee_ax */
+static int
+rtwb_mac_init_bfee(struct rtwb_softc *sc)
+{
+	int error;
+
+	if ((error = rtwb_mac_check_cmac_en(sc)) != 0)
+		return error;
+
+	/* STA mode set tx gid to 0 (default) */
+	rtwb_write32_set(sc, R_AX_BFMER_CTRL_0, B_AX_BFMER_NDP_BFEN);
+	rtwb_write32(sc, R_AX_TRXPTCL_RESP_CSI_RRSC, CSI_RRSC_BMAP);
+	rtwb_write32(sc, R_AX_BFMEE_RESP_OPTION,
+	    FIELD_PREP(B_AX_BFMEE_NDP_RX_STANDBY_TIMER_MASK,
+	    NDP_RX_STANDBY_TIMER));
+	rtwb_mac_bfee_standby_timer(sc, 1);
+	rtwb_mac_bfee_ctrl(sc, 1);
+	rtwb_write32_set(sc, R_AX_TRXPTCL_RESP_CSI_CTRL_0,
+	    B_AX_BFMEE_BFPARAM_SEL | B_AX_BFMEE_USE_NSTS |
+	    B_AX_BFMEE_CSI_GID_SEL | B_AX_BFMEE_CSI_FORCE_RETE_EN);
+	rtwb_write32(sc, R_AX_TRXPTCL_RESP_CSI_RATE,
+	    FIELD_PREP(B_AX_BFMEE_HT_CSI_RATE_MASK, CSI_INIT_RATE_HT) |
+	    FIELD_PREP(B_AX_BFMEE_VHT_CSI_RATE_MASK, CSI_INIT_RATE_VHT) |
+	    FIELD_PREP(B_AX_BFMEE_HE_CSI_RATE_MASK, CSI_INIT_RATE_HE));
+	rtwb_write32_set(sc, R_AX_CSIRPT_OPTION,
+	    B_AX_CSIPRT_VHTSU_AID_EN | B_AX_CSIPRT_HESU_AID_EN);
+	return 0;
+}
+
+/* rtw89_mac_set_csi_para_reg_ax, for a station without HE */
+static int
+rtwb_mac_set_csi_para_reg(struct rtwb_softc *sc)
+{
+	const struct rtwb_sta *sta = &sc->sc_sta;
+	uint8_t nc = 1, nr = 3, ng = 0, cb = 1, cs = 1, ldpc_en = 1;
+	uint8_t stbc_en = 1, sound_dim = 3, t;
+	uint16_t val;
+	int error;
+
+	if ((error = rtwb_mac_check_cmac_en(sc)) != 0)
+		return error;
+
+	if (sta->vht_cap & (IEEE80211_VHTCAP_MU_BEAMFORMER |
+	    IEEE80211_VHTCAP_SU_BEAMFORMER)) {
+		ldpc_en &= !!(sta->vht_cap & IEEE80211_VHTCAP_RX_LDPC);
+		stbc_en &= !!(sta->vht_cap & IEEE80211_VHTCAP_RX_STBC_SS_MASK);
+		/* IEEE80211_VHT_CAP_SOUNDING_DIMENSIONS_MASK */
+		t = (sta->vht_cap & IEEE80211_VHTCAP_NUM_STS_MASK) >>
+		    IEEE80211_VHTCAP_NUM_STS_SHIFT;
+		sound_dim = MIN(sound_dim, t);
+	}
+	nc = MIN(nc, sound_dim);
+	nr = MIN(nr, sound_dim);
+
+	rtwb_write32_set(sc, R_AX_TRXPTCL_RESP_CSI_CTRL_0,
+	    B_AX_BFMEE_BFPARAM_SEL);
+
+	val = FIELD_PREP(B_AX_BFMEE_CSIINFO0_NC_MASK, nc) |
+	    FIELD_PREP(B_AX_BFMEE_CSIINFO0_NR_MASK, nr) |
+	    FIELD_PREP(B_AX_BFMEE_CSIINFO0_NG_MASK, ng) |
+	    FIELD_PREP(B_AX_BFMEE_CSIINFO0_CB_MASK, cb) |
+	    FIELD_PREP(B_AX_BFMEE_CSIINFO0_CS_MASK, cs) |
+	    FIELD_PREP(B_AX_BFMEE_CSIINFO0_LDPC_EN, ldpc_en) |
+	    FIELD_PREP(B_AX_BFMEE_CSIINFO0_STBC_EN, stbc_en);
+	rtwb_write16(sc, sc->sc_vif.port == 0 ? R_AX_TRXPTCL_RESP_CSI_CTRL_0 :
+	    R_AX_TRXPTCL_RESP_CSI_CTRL_1, val);
+	return 0;
+}
+
+/* rtw89_mac_csi_rrsc_ax, for a station without HE */
+static int
+rtwb_mac_csi_rrsc(struct rtwb_softc *sc)
+{
+	const struct rtwb_sta *sta = &sc->sc_sta;
+	uint32_t rrsc = BIT(RTW89_MAC_BF_RRSC_6M) | BIT(RTW89_MAC_BF_RRSC_24M);
+	int error;
+
+	if ((error = rtwb_mac_check_cmac_en(sc)) != 0)
+		return error;
+
+	if (sta->vht)
+		rrsc |= BIT(RTW89_MAC_BF_RRSC_VHT_MSC0) |
+		    BIT(RTW89_MAC_BF_RRSC_VHT_MSC3) |
+		    BIT(RTW89_MAC_BF_RRSC_VHT_MSC5);
+	if (sta->ht)
+		rrsc |= BIT(RTW89_MAC_BF_RRSC_HT_MSC0) |
+		    BIT(RTW89_MAC_BF_RRSC_HT_MSC3) |
+		    BIT(RTW89_MAC_BF_RRSC_HT_MSC5);
+
+	rtwb_write32_set(sc, R_AX_TRXPTCL_RESP_CSI_CTRL_0,
+	    B_AX_BFMEE_BFPARAM_SEL);
+	rtwb_write32_clr(sc, R_AX_TRXPTCL_RESP_CSI_CTRL_0,
+	    B_AX_BFMEE_CSI_FORCE_RETE_EN);
+	rtwb_write32(sc, R_AX_TRXPTCL_RESP_CSI_RRSC, rrsc);
+	return 0;
+}
+
+/* rtw89_mac_bf_assoc_ax */
+void
+rtwb_mac_bf_assoc(struct rtwb_softc *sc)
+{
+	if (!rtwb_sta_has_beamformer_cap(&sc->sc_sta))
+		return;
+	rtwb_mac_init_bfee(sc);
+	rtwb_mac_set_csi_para_reg(sc);
+	rtwb_mac_csi_rrsc(sc);
+}
+
+/* rtw89_mac_bf_disassoc */
+void
+rtwb_mac_bf_disassoc(struct rtwb_softc *sc)
+{
+	rtwb_mac_bfee_ctrl(sc, 0);
 }
 
 /*

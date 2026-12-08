@@ -10,7 +10,7 @@ import os
 import shutil
 import subprocess
 
-from . import config
+from . import btf, config
 
 KVER = os.uname().release
 MODDIR = f"/lib/modules/{KVER}"
@@ -33,30 +33,8 @@ echo "RTWB: wlan0 $(cat /sys/class/net/wlan0/address 2>/dev/null || echo missing
 echo "RTWB: acpi $(cat /sys/class/net/wlan0/device/firmware_node/path 2>/dev/null || echo none)"
 [ -x /script.sh ] && . /script.sh
 echo RTWB-LINUX-DONE
+sleep 3		# let the console drain
 poweroff -f
-"""
-
-# Default script: bring-up, scan, connect to the campus network, DHCP, ping.
-SCRIPT = r"""
-ip link set wlan0 up
-sleep 1
-echo RTWB-STAGE scan
-iw dev wlan0 scan > /tmp/scan
-grep -E '^BSS|SSID:|freq:|signal:' /tmp/scan | head -80
-# Strongest 5 GHz BSS of the campus network.
-set -- $(awk '/^BSS/ {b=substr($2,1,17)} /freq:/ {f=int($2)}
-    /signal:/ {s=$2} /SSID: Stanford$/ && f > 5000 {print s, f, b}' /tmp/scan |
-    sort -rn | head -1)
-echo "RTWB: best $*"
-echo RTWB-STAGE connect
-iw dev wlan0 connect -w Stanford $2 $3
-iw dev wlan0 link
-echo RTWB-STAGE dhcp
-udhcpc -i wlan0 -n -q -t 10 -s /usr/share/udhcpc/default.script
-echo RTWB-STAGE ping
-ping -c 5 -W 2 1.1.1.1
-iw dev wlan0 link
-iw dev wlan0 station dump
 """
 
 # Interface lifecycle only: up/down cycles, nothing transmitted.
@@ -100,10 +78,13 @@ sleep 1
 # Kernel probes recording the contents of every H2C rtw89 sends (firmware
 # download excluded) and every C2H it receives, in order, in the ftrace
 # buffer; stage markers go there too. The buffer is printed to the console
-# at the end (see h2clog.py). rtw89_h2c_tx(rtwdev, skb, fwdl) and
+# at the end (see h2clog.py). Frames handed to the PCI layer are recorded
+# too: their TX descriptor info (struct rtw89_tx_desc_info) and the first
+# 32 bytes of the frame. rtw89_h2c_tx(rtwdev, skb, fwdl) and
 # rtw89_fw_c2h_irqsafe(rtwdev, skb) take the skb in %si; the sk_buff field
 # offsets (@LEN@, @DATA@) are looked up in the kernel's BTF, since probes on
-# these static module functions can't name fields themselves.
+# these static module functions can't name fields themselves; so are those
+# of rtw89_pci_ops_tx_write(rtwdev, tx_req)'s request (@SKB@, @DESC@).
 FTRACE_SETUP = r"""
 T=/sys/kernel/tracing
 mount -t tracefs nodev $T
@@ -118,6 +99,8 @@ chunks() {
 echo "p:rtwb/h2c rtw89_core:rtw89_h2c_tx len=+@LEN@(%si):u32 fwdl=%dx:u8$(chunks 6)" \
     >> $T/kprobe_events || cat $T/error_log
 echo "p:rtwb/c2h rtw89_core:rtw89_fw_c2h_irqsafe len=+@LEN@(%si):u32$(chunks 4)" \
+    >> $T/kprobe_events || cat $T/error_log
+echo "p:rtwb/tx rtw89_pci:rtw89_pci_ops_tx_write desc=+@DESC@(%si):x8[@DESCLEN@] hdr=+0(+@DATA@(+@SKB@(%si))):x8[32]" \
     >> $T/kprobe_events || cat $T/error_log
 echo 'fwdl==0' > $T/events/rtwb/h2c/filter
 echo 1 > $T/events/rtwb/enable
@@ -166,6 +149,38 @@ ip link set wlan0 down
 sleep 1
 """ + FTRACE_DUMP
 
+# Default script: bring-up, scan, connect to the campus network, DHCP,
+# ping, disconnect, down; with firmware messages and TX descriptors. The
+# stages match `./t boot --connect`.
+SCRIPT = FTRACE_SETUP + r"""
+mark up
+ip link set wlan0 up
+sleep 1
+mark scan
+iw dev wlan0 scan > /tmp/scan
+grep -E '^BSS|SSID:|freq:|signal:' /tmp/scan | head -80
+# Strongest 5 GHz BSS of the campus network.
+set -- $(awk '/^BSS/ {b=substr($2,1,17)} /freq:/ {f=int($2)}
+    /signal:/ {s=$2} /SSID: Stanford$/ && f > 5000 {print s, f, b}' /tmp/scan |
+    sort -rn | head -1)
+echo "RTWB: best $*"
+mark connect
+iw dev wlan0 connect -w Stanford $2 $3
+iw dev wlan0 link
+mark dhcp
+udhcpc -i wlan0 -n -q -t 10 -s /usr/share/udhcpc/default.script
+mark ping
+ping -c 20 -W 2 1.1.1.1
+iw dev wlan0 link
+iw dev wlan0 station dump
+mark disconnect
+iw dev wlan0 disconnect
+sleep 1
+mark down
+ip link set wlan0 down
+sleep 1
+""" + FTRACE_DUMP
+
 MODULES = ["af_packet", "rtw89_8852be"]
 
 
@@ -191,36 +206,15 @@ def _copy_lib_closure(binary, root):
             shutil.copy(path, dst)
 
 
-def _btf_member_offsets(struct, members):
-    """Byte offsets of `members` of `struct` in the running kernel's BTF."""
-    import struct as st
-    d = open("/sys/kernel/btf/vmlinux", "rb").read()
-    hdr_len, type_off, type_len, str_off = st.unpack_from("<IIII", d, 4)
-    types = d[hdr_len + type_off:hdr_len + type_off + type_len]
-    strs = d[hdr_len + str_off:]
-
-    def name(o):
-        return strs[o:strs.index(b"\0", o)].decode()
-
-    # Bytes following the common header, per BTF kind (vlen-scaled ones
-    # are (size, per_vlen)).
-    extra = {1: (4, 0), 3: (12, 0), 4: (0, 12), 5: (0, 12), 6: (0, 8),
-             13: (0, 8), 14: (4, 0), 15: (0, 12), 17: (4, 0), 19: (0, 12)}
-    i = 0
-    while i < len(types):
-        name_off, info, _ = st.unpack_from("<III", types, i)
-        i += 12
-        kind, vlen, kflag = (info >> 24) & 0x1f, info & 0xffff, info >> 31
-        if kind == 4 and name(name_off) == struct:
-            out = {}
-            for j in range(vlen):
-                mn, _, mo = st.unpack_from("<III", types, i + 12 * j)
-                if name(mn) in members:
-                    out[name(mn)] = ((mo & 0xffffff) if kflag else mo) // 8
-            return out
-        fixed, per = extra.get(kind, (0, 0))
-        i += fixed + per * vlen
-    raise LookupError(struct)
+def _btf_offsets():
+    """Byte offsets the probes need: @LEN@/@DATA@ of struct sk_buff,
+    @SKB@/@DESC@ of struct rtw89_core_tx_request."""
+    skb, _ = btf.struct_layout("sk_buff")
+    req, _ = btf.struct_layout("rtw89_core_tx_request", "rtw89_core")
+    desc, desc_size = btf.struct_layout("rtw89_tx_desc_info", "rtw89_core")
+    return {"@LEN@": skb["len"][0] // 8, "@DATA@": skb["data"][0] // 8,
+            "@SKB@": req["skb"][0] // 8, "@DESC@": req["desc_info"][0] // 8,
+            "@DESCLEN@": desc_size}
 
 
 def build_initramfs(script=SCRIPT):
@@ -253,10 +247,8 @@ def build_initramfs(script=SCRIPT):
     with open(os.path.join(root, "init"), "w") as f:
         f.write(INIT)
     os.chmod(os.path.join(root, "init"), 0o755)
-    if "@LEN@" in script:
-        off = _btf_member_offsets("sk_buff", ("len", "data"))
-        script = script.replace("@LEN@", str(off["len"]))
-        script = script.replace("@DATA@", str(off["data"]))
+    for k, v in _btf_offsets().items():
+        script = script.replace(k, str(v))
     with open(os.path.join(root, "script.sh"), "w") as f:
         f.write(script)
     os.chmod(os.path.join(root, "script.sh"), 0o755)
