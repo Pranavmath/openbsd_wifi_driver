@@ -11,4 +11,10 @@ file	dev/pci/rtwb_pci.c		rtwb
 file	dev/pci/rtwb_phy.c		rtwb
 file	dev/pci/rtwb_dm.c		rtwb
 file	dev/pci/rtwb_rfk.c		rtwb
+file	dev/pci/rtwb_rfk_iqk.c		rtwb
+file	dev/pci/rtwb_rfk_dpk.c		rtwb
+file	dev/pci/rtwb_rfk_tssi.c	rtwb
+file	dev/pci/rtwb_chan.c		rtwb
+file	dev/pci/rtwb_txpwr.c		rtwb
+file	dev/pci/rtwb_rx.c		rtwb
 file	dev/pci/rtwb_coex.c		rtwb

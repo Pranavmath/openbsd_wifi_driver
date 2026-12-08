@@ -386,6 +386,7 @@ rtwb_mac_power_off(struct rtwb_softc *sc)
 
 	sc->sc_flags &= ~(RTWB_F_POWERON | RTWB_F_FW_RDY);
 	rtwb_mac_update_scoreboard(sc, MAC_AX_NOTIFY_PWR_MAJOR);
+	sc->sc_entity_active = 0;
 	return 0;
 }
 
@@ -1758,4 +1759,303 @@ rtwb_mac_flush_txq(struct rtwb_softc *sc)
 	if (!(sc->sc_flags & RTWB_F_POWERON))
 		return;
 	rtwb_poll32(sc, R_AX_DLE_EMPTY0, msk, msk, 10000, 200000, NULL);
+}
+
+/*
+ * Interface (vif) setup: rtw89_mac_add_vif/rtw89_mac_remove_vif. rtwb has
+ * one vif, on port 0 of MAC 0, so the port registers are at their base
+ * addresses plus port * 0x40 (rtw89_mac_reg_by_port).
+ */
+#define BCN_INTERVAL		100
+#define BCN_ERLY_DEF		160
+#define BCN_SETUP_DEF		2
+#define BCN_HOLD_DEF		200
+#define BCN_MASK_DEF		0
+#define TBTT_ERLY_DEF		5
+#define TBTT_AGG_DEF		1
+#define BCN_ERLY_SET_DLY	(10 * 2)
+
+static uint32_t
+rtwb_port_reg(struct rtwb_softc *sc, uint32_t base)
+{
+	return base + sc->sc_vif.port * 0x40;
+}
+
+/*
+ * rtw89_mac_port_cfg_func_sw. The 8852A and AP-mode steps do not apply.
+ * A vif without a BSS has no beacon interval, so rtw89 sleeps 1 ms.
+ */
+static void
+rtwb_mac_port_cfg_func_sw(struct rtwb_softc *sc)
+{
+	uint32_t port_cfg = rtwb_port_reg(sc, R_AX_PORT_CFG_P0);
+
+	if (!(rtwb_read32(sc, port_cfg) & B_AX_PORT_FUNC_EN))
+		return;
+
+	delay(1000);
+	rtwb_write32_clr(sc, port_cfg, B_AX_PORT_FUNC_EN | B_AX_BRK_SETUP);
+	rtwb_write32_set(sc, port_cfg, B_AX_TSFTR_RST);
+	rtwb_write32(sc, rtwb_port_reg(sc, R_AX_BCN_CNT_TMR_P0), 0);
+}
+
+/*
+ * rtw89_mac_port_update, for a vif that is neither an AP nor associated
+ * (net_type NO_LINK): beacon reports, BSSID filtering, TSF sync and
+ * beacon TX stay off; the beacon settings get rtw89's defaults.
+ */
+static void
+rtwb_mac_port_update(struct rtwb_softc *sc)
+{
+	static const uint32_t hiq_win[RTW89_PORT_NUM] = {
+		R_AX_P0MB_HGQ_WINDOW_CFG_0, R_AX_PORT_HGQ_WINDOW_CFG,
+		R_AX_PORT_HGQ_WINDOW_CFG + 1, R_AX_PORT_HGQ_WINDOW_CFG + 2,
+		R_AX_PORT_HGQ_WINDOW_CFG + 3,
+	};
+	static const uint32_t bss_color_masks[RTW89_PORT_NUM] = {
+		B_AX_BSS_COLOB_AX_PORT_0_MASK, B_AX_BSS_COLOB_AX_PORT_1_MASK,
+		B_AX_BSS_COLOB_AX_PORT_2_MASK, B_AX_BSS_COLOB_AX_PORT_3_MASK,
+		B_AX_BSS_COLOB_AX_PORT_4_MASK,
+	};
+	const struct rtwb_vif *vif = &sc->sc_vif;
+	uint32_t port_cfg = rtwb_port_reg(sc, R_AX_PORT_CFG_P0);
+	uint32_t val;
+
+	rtwb_mac_port_cfg_func_sw(sc);
+	/* tx_rpt, rx_rpt */
+	rtwb_write32_clr(sc, port_cfg, B_AX_TXBCN_RPT_EN);
+	rtwb_write32_clr(sc, port_cfg, B_AX_RXBCN_RPT_EN);
+	/* net_type */
+	rtwb_write32_mask(sc, port_cfg, B_AX_NET_TYPE_MASK, vif->net_type);
+	/* bcn_prct */
+	if (vif->net_type != RTW89_NET_TYPE_NO_LINK)
+		rtwb_write32_set(sc, port_cfg,
+		    B_AX_TBTT_PROHIB_EN | B_AX_BRK_SETUP);
+	else
+		rtwb_write32_clr(sc, port_cfg,
+		    B_AX_TBTT_PROHIB_EN | B_AX_BRK_SETUP);
+	/* rx_sw, rx_sync_by_nettype: infra and ad-hoc only */
+	if (vif->net_type == RTW89_NET_TYPE_INFRA ||
+	    vif->net_type == RTW89_NET_TYPE_AD_HOC) {
+		rtwb_write32_set(sc, port_cfg, B_AX_RX_BSSID_FIT_EN);
+		rtwb_write32_set(sc, port_cfg, B_AX_TSF_UDT_EN);
+	} else {
+		rtwb_write32_clr(sc, port_cfg, B_AX_RX_BSSID_FIT_EN);
+		rtwb_write32_clr(sc, port_cfg, B_AX_TSF_UDT_EN);
+	}
+	/* tx_sw_by_nettype: AP and ad-hoc only */
+	if (vif->net_type == RTW89_NET_TYPE_AP_MODE ||
+	    vif->net_type == RTW89_NET_TYPE_AD_HOC)
+		rtwb_write32_set(sc, port_cfg, B_AX_BCNTX_EN);
+	else
+		rtwb_write32_clr(sc, port_cfg, B_AX_BCNTX_EN);
+	/* bcn_intv: no BSS beacon interval */
+	rtwb_write32_mask(sc, rtwb_port_reg(sc, R_AX_BCN_SPACE_CFG_P0),
+	    B_AX_BCN_SPACE_MASK, BCN_INTERVAL);
+	/* hiq_win */
+	rtwb_write8(sc, hiq_win[vif->port],
+	    vif->net_type == RTW89_NET_TYPE_AP_MODE ? 16 : 0);
+	/* hiq_dtim: no BSS DTIM period */
+	rtwb_write8_set(sc, R_AX_MD_TSFT_STMP_CTL,
+	    B_AX_UPD_HGQMD | B_AX_UPD_TIMIE);
+	rtwb_write16_mask(sc, rtwb_port_reg(sc, R_AX_DTIM_CTRL_P0),
+	    B_AX_DTIM_NUM_MASK, 0);
+	/* hiq_drop */
+	val = rtwb_read32(sc, R_AX_MBSSID_DROP_0);
+	val &= ~FIELD_PREP(B_AX_PORT_DROP_4_0_MASK, BIT(vif->port));
+	if (vif->port == 0)
+		val &= ~BIT(0);
+	rtwb_write32(sc, R_AX_MBSSID_DROP_0, val);
+	/* bcn_setup_time, bcn_hold_time, bcn_mask_area */
+	rtwb_write32_mask(sc, rtwb_port_reg(sc, R_AX_TBTT_PROHIB_P0),
+	    B_AX_TBTT_SETUP_MASK, BCN_SETUP_DEF);
+	rtwb_write32_mask(sc, rtwb_port_reg(sc, R_AX_TBTT_PROHIB_P0),
+	    B_AX_TBTT_HOLD_MASK, BCN_HOLD_DEF);
+	rtwb_write32_mask(sc, rtwb_port_reg(sc, R_AX_BCN_AREA_P0),
+	    B_AX_BCN_MSK_AREA_MASK, BCN_MASK_DEF);
+	/* tbtt_early, tbtt_agg */
+	rtwb_write16_mask(sc, rtwb_port_reg(sc, R_AX_TBTTERLYINT_CFG_P0),
+	    B_AX_TBTTERLY_MASK, TBTT_ERLY_DEF);
+	rtwb_write16_mask(sc, rtwb_port_reg(sc, R_AX_TBTT_AGG_P0),
+	    B_AX_TBTT_AGG_NUM_MASK, TBTT_AGG_DEF);
+	/* bss_color: no HE BSS color */
+	rtwb_write32_mask(sc, vif->port >= 4 ? R_AX_PTCL_BSS_COLOR_0 + 4 :
+	    R_AX_PTCL_BSS_COLOR_0, bss_color_masks[vif->port], 0);
+	/* mbssid */
+	if (vif->net_type != RTW89_NET_TYPE_AP_MODE && vif->port == 0)
+		rtwb_write32_clr(sc, R_AX_MBSSID_CTRL, B_AX_P0MB_ALL_MASK);
+	/* func_en */
+	rtwb_write32_set(sc, port_cfg, B_AX_PORT_FUNC_EN);
+	/* rtw89_mac_port_tsf_resync_all only acts on AP vifs. */
+	delay(BCN_ERLY_SET_DLY);
+	/* bcn_early */
+	rtwb_write32_mask(sc, rtwb_port_reg(sc, R_AX_BCNERLYINT_CFG_P0),
+	    B_AX_BCNERLY_MASK, BCN_ERLY_DEF);
+	/* bcn_psr_rpt: not a nontransmitted BSSID */
+	rtwb_write32_mask(sc, R_AX_BCN_PSR_RPT_P0 + vif->port * 4,
+	    B_AX_BCAID_P0_MASK, 0);
+}
+
+/* rtw89_mac_dmac_tbl_init */
+static void
+rtwb_mac_dmac_tbl_init(struct rtwb_softc *sc, uint8_t macid)
+{
+	int i;
+
+	if (sc->sc_fw_sec.secure_boot)
+		return;
+
+	for (i = 0; i < 4; i++) {
+		rtwb_write32(sc, R_AX_FILTER_MODEL_ADDR,
+		    DMAC_TBL_BASE_ADDR + (macid << 4) + (i << 2));
+		rtwb_write32(sc, R_AX_INDIR_ACCESS_ENTRY, 0);
+	}
+}
+
+/* rtw89_mac_cmac_tbl_init */
+static void
+rtwb_mac_cmac_tbl_init(struct rtwb_softc *sc, uint8_t macid)
+{
+	if (sc->sc_fw_sec.secure_boot)
+		return;
+
+	rtwb_write32(sc, R_AX_FILTER_MODEL_ADDR,
+	    CMAC_TBL_BASE_ADDR + macid * CCTL_INFO_SIZE);
+	rtwb_write32(sc, R_AX_INDIR_ACCESS_ENTRY, 0x4);
+	rtwb_write32(sc, R_AX_INDIR_ACCESS_ENTRY + 4, 0x400A0004);
+	rtwb_write32(sc, R_AX_INDIR_ACCESS_ENTRY + 8, 0);
+	rtwb_write32(sc, R_AX_INDIR_ACCESS_ENTRY + 12, 0);
+	rtwb_write32(sc, R_AX_INDIR_ACCESS_ENTRY + 16, 0);
+	rtwb_write32(sc, R_AX_INDIR_ACCESS_ENTRY + 20, 0xE43000B);
+	rtwb_write32(sc, R_AX_INDIR_ACCESS_ENTRY + 24, 0);
+	rtwb_write32(sc, R_AX_INDIR_ACCESS_ENTRY + 28, 0xB8109);
+}
+
+/* rtw89_mac_set_macid_pause */
+static int
+rtwb_mac_set_macid_pause(struct rtwb_softc *sc, uint8_t macid, int pause)
+{
+	int error;
+
+	if ((error = rtwb_mac_check_cmac_en(sc)) != 0)
+		return error;
+	rtwb_fw_h2c_macid_pause(sc, FIELD_GET(GENMASK(4, 0), macid),
+	    macid >> 5, pause);
+	return 0;
+}
+
+/*
+ * rtw89_cam_init: a BSSID CAM entry and an address CAM entry for the vif.
+ * rtw89 takes the first free entry of each; with one vif that is entry 0.
+ */
+static void
+rtwb_cam_init(struct rtwb_softc *sc)
+{
+	struct rtwb_vif *vif = &sc->sc_vif;
+	struct rtwb_bssid_cam_entry *bssid_cam = &vif->bssid_cam;
+	struct rtwb_addr_cam_entry *addr_cam = &vif->addr_cam;
+
+	/* rtw89_cam_init_bssid_cam */
+	bssid_cam->bssid_cam_idx = 0;
+	bssid_cam->phy_idx = vif->phy_idx;
+	bssid_cam->len = BSSID_CAM_ENT_SIZE;
+	bssid_cam->offset = 0;
+	bssid_cam->valid = 1;
+	IEEE80211_ADDR_COPY(bssid_cam->bssid, vif->bssid);
+
+	/* rtw89_cam_init_addr_cam, without keys */
+	addr_cam->addr_cam_idx = 0;
+	addr_cam->len = ADDR_CAM_ENT_SIZE;
+	addr_cam->offset = 0;
+	addr_cam->valid = 1;
+	addr_cam->sec_ent_mode = RTW89_ADDR_CAM_SEC_NORMAL;
+	addr_cam->bssid_cam_idx = bssid_cam->bssid_cam_idx;
+}
+
+/*
+ * The vif of rtw89_ops_add_interface: MAC ID and port allocation
+ * (rtw89_acquire_mac_id, the first free of each), rtw89_vif_type_mapping
+ * for an unassociated station or a monitor, and rtw89_mac_vif_init. The
+ * address is the interface's; the BSSID stays zero without a BSS.
+ */
+int
+rtwb_mac_add_vif(struct rtwb_softc *sc)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct rtwb_vif *vif = &sc->sc_vif;
+	int error;
+
+	memset(vif, 0, sizeof(*vif));
+	vif->mac_id = 0;
+	vif->port = 0;
+	vif->mac_idx = RTW89_MAC_0;
+	vif->phy_idx = RTW89_PHY_0;
+	if (ic->ic_opmode == IEEE80211_M_MONITOR) {
+		vif->wifi_role = RTW89_WIFI_ROLE_MONITOR;
+	} else {
+		vif->wifi_role = RTW89_WIFI_ROLE_STATION;
+		vif->net_type = RTW89_NET_TYPE_NO_LINK;
+		vif->self_role = RTW89_SELF_ROLE_CLIENT;
+	}
+	IEEE80211_ADDR_COPY(vif->mac_addr, ic->ic_myaddr);
+
+	/* rtw89_mac_vif_init */
+	rtwb_mac_port_update(sc);
+	rtwb_mac_dmac_tbl_init(sc, vif->mac_id);
+	rtwb_mac_cmac_tbl_init(sc, vif->mac_id);
+	if ((error = rtwb_mac_set_macid_pause(sc, vif->mac_id, 0)) != 0)
+		return error;
+	if ((error = rtwb_fw_h2c_role_maintain(sc, RTW89_ROLE_CREATE)) != 0)
+		return error;
+	if ((error = rtwb_fw_h2c_join_info(sc, 1)) != 0)
+		return error;
+	rtwb_cam_init(sc);
+	if ((error = rtwb_fw_h2c_cam(sc)) != 0)
+		return error;
+	/* rtw89_chip_h2c_default_dmac_tbl is NULL for the 8852B. */
+	return rtwb_fw_h2c_default_cmac_tbl(sc);
+}
+
+/* rtw89_mac_vif_deinit, with rtw89_cam_deinit */
+int
+rtwb_mac_remove_vif(struct rtwb_softc *sc)
+{
+	struct rtwb_vif *vif = &sc->sc_vif;
+	int error;
+
+	if ((error = rtwb_fw_h2c_role_maintain(sc, RTW89_ROLE_REMOVE)) != 0)
+		return error;
+	vif->addr_cam.valid = 0;
+	vif->bssid_cam.valid = 0;
+	return rtwb_fw_h2c_cam(sc);
+}
+
+/*
+ * rtw89_ops_configure_filter (MAC 0, no DBCC) for rtwb's two cases.
+ * In monitor mode net80211 wants every frame: mac80211 would ask for
+ * FIF_OTHER_BSS and FIF_BCN_PRBRESP_PROMISC (but not FIF_FCSFAIL,
+ * FIF_ALLMULTI or FIF_PROBE_REQ) with IEEE80211_CONF_MONITOR set.
+ * rtw89_mac_set_rx_fltr keeps the register's maximum MPDU length.
+ */
+void
+rtwb_mac_configure_filter(struct rtwb_softc *sc)
+{
+	uint32_t val;
+
+	if (sc->sc_conf_monitor) {
+		/* FIF_OTHER_BSS, FIF_BCN_PRBRESP_PROMISC */
+		sc->sc_rx_fltr &= ~(B_AX_A_A1_MATCH | B_AX_A_BCN_CHK_EN |
+		    B_AX_A_BC);
+		sc->sc_rx_fltr |= B_AX_SNIFFER_MODE;
+	} else {
+		sc->sc_rx_fltr |= B_AX_A_A1_MATCH | B_AX_A_BCN_CHK_EN |
+		    B_AX_A_BC;
+		sc->sc_rx_fltr &= ~B_AX_SNIFFER_MODE;
+	}
+
+	/* rtw89_mac_set_rx_fltr: B_AX_RX_FLTR_CFG_MASK is ~MPDU_MAX_LEN. */
+	val = rtwb_read32(sc, R_AX_RX_FLTR_OPT);
+	val = (val & B_AX_RX_MPDU_MAX_LEN_MASK) |
+	    (sc->sc_rx_fltr & ~B_AX_RX_MPDU_MAX_LEN_MASK);
+	rtwb_write32(sc, R_AX_RX_FLTR_OPT, val);
 }

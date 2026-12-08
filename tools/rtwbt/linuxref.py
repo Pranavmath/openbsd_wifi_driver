@@ -70,6 +70,31 @@ for i in 1 2 3; do
 done
 """
 
+# Monitor mode on fixed channels: nothing is transmitted. Each stage is
+# also marked in the MMIO trace by a 1-byte config space read at offset 3,
+# which nothing else does (see trace.markers).
+MONITOR_SCRIPT = r"""
+mark() {
+	echo "RTWB-STAGE $1"
+	dd if=/sys/bus/pci/devices/0000:01:00.0/config of=/dev/null bs=1 skip=3 \
+	    count=1 2>/dev/null
+}
+rx() { echo "RTWB: rx_packets $(cat /sys/class/net/wlan0/statistics/rx_packets)"; }
+iw dev wlan0 set type monitor
+mark up
+ip link set wlan0 up
+sleep 2
+for c in 36 6 36 1; do
+	mark "chan $c"
+	iw dev wlan0 set channel $c
+	rx
+	sleep 5
+	rx
+done
+mark down
+ip link set wlan0 down
+sleep 1
+"""
 
 MODULES = ["af_packet", "rtw89_8852be"]
 

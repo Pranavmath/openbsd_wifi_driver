@@ -58,6 +58,7 @@ int	rtwb_media_change(struct ifnet *);
 void	rtwb_start(struct ifnet *);
 int	rtwb_init(struct ifnet *);
 void	rtwb_stop(struct ifnet *);
+void	rtwb_set_ieee_channel(struct rtwb_softc *, struct ieee80211_channel *);
 int	rtwb_newstate(struct ieee80211com *, enum ieee80211_state, int);
 int	rtwb_core_start(struct rtwb_softc *);
 void	rtwb_core_stop(struct rtwb_softc *);
@@ -130,13 +131,11 @@ rtwb_attach(struct device *parent, struct device *self, void *aux)
 	printf(": %s\n", intrstr);
 	rtwb_pci_config_intr_mask(sc);
 
+	/* rtw89_core_init */
+	sc->sc_rx_fltr = DEFAULT_AX_RX_FLTR;
 	/* rtw89_entity_init: rtw89_config_default_chandef */
-	sc->sc_chan.channel = 1;
-	sc->sc_chan.primary_channel = 1;
-	sc->sc_chan.band_type = RTW89_BAND_2G;
-	sc->sc_chan.band_width = RTW89_CHANNEL_WIDTH_20;
-	sc->sc_chan.freq = 2412;
-	sc->sc_chan.subband_type = RTW89_CH_2G;
+	rtwb_chan_create(&sc->sc_chan, 1, 1, RTW89_BAND_2G,
+	    RTW89_CHANNEL_WIDTH_20);
 
 	/* rtw89_pci_setup_resource: DMA rings are allocated once, here. */
 	if (rtwb_pci_alloc(sc) != 0)
@@ -174,6 +173,12 @@ rtwb_attachhook(struct device *self)
 		error = rtwb_fw_setup_phycap(sc);
 	rtwb_pci_mac_pre_deinit(sc);
 
+	/* rtw89_fw_recognize_elements, rtw89_core_setup_rfe_parms */
+	if (error == 0)
+		error = rtwb_fw_recognize_elements(sc);
+	if (error == 0)
+		error = rtwb_txpwr_init(sc);
+
 out:
 	rtwb_mac_pwr_off(sc);
 	if (error)
@@ -193,38 +198,54 @@ out:
 }
 
 /*
- * Network interface. Capabilities are kept minimal until scanning and
- * channel switching exist: no HT/VHT, no crypto, and a few channels.
+ * The 20 MHz channels of rtw89 (rtw89_channels_2ghz/5ghz, without 6 GHz)
+ * that the world regulatory domain (cfg80211's "00", which rtw89 runs
+ * with when no country is set) enables. All but 2.4 GHz channels 1-11
+ * are passive there (NO-IR); channel 14 is not enabled for OFDM.
+ */
+static const uint8_t rtwb_chans_5g[] = {
+	36, 40, 44, 48, 52, 56, 60, 64,
+	100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144,
+	149, 153, 157, 161, 165
+};
+
+/*
+ * Network interface. Capabilities are kept minimal until transmission
+ * exists: no HT/VHT, no crypto; monitor mode receives only.
  */
 void
 rtwb_ifattach(struct rtwb_softc *sc)
 {
 	struct ieee80211com *ic = &sc->sc_ic;
 	struct ifnet *ifp = &ic->ic_if;
-	static const uint8_t chans_5g[] = { 36, 40, 44, 48 };
 	int i, chan;
 
 	ic->ic_phytype = IEEE80211_T_OFDM;
 	ic->ic_opmode = IEEE80211_M_STA;
 	ic->ic_state = IEEE80211_S_INIT;
-	ic->ic_caps = IEEE80211_C_SHPREAMBLE | IEEE80211_C_SHSLOT;
+	ic->ic_caps = IEEE80211_C_MONITOR | IEEE80211_C_SHPREAMBLE |
+	    IEEE80211_C_SHSLOT;
 	IEEE80211_ADDR_COPY(ic->ic_myaddr, sc->sc_efuse.addr);
 
 	ic->ic_sup_rates[IEEE80211_MODE_11A] = ieee80211_std_rateset_11a;
 	ic->ic_sup_rates[IEEE80211_MODE_11B] = ieee80211_std_rateset_11b;
 	ic->ic_sup_rates[IEEE80211_MODE_11G] = ieee80211_std_rateset_11g;
 
-	for (chan = 1; chan <= 11; chan++) {
+	for (chan = 1; chan <= 13; chan++) {
 		ic->ic_channels[chan].ic_freq =
 		    ieee80211_ieee2mhz(chan, IEEE80211_CHAN_2GHZ);
 		ic->ic_channels[chan].ic_flags = IEEE80211_CHAN_B |
 		    IEEE80211_CHAN_G;
+		if (chan > 11)
+			ic->ic_channels[chan].ic_flags |=
+			    IEEE80211_CHAN_PASSIVE;
 	}
-	for (i = 0; i < nitems(chans_5g); i++) {
-		chan = chans_5g[i];
+	for (i = 0; i < nitems(rtwb_chans_5g); i++) {
+		chan = rtwb_chans_5g[i];
 		ic->ic_channels[chan].ic_freq =
 		    ieee80211_ieee2mhz(chan, IEEE80211_CHAN_5GHZ);
-		ic->ic_channels[chan].ic_flags = IEEE80211_CHAN_A;
+		ic->ic_channels[chan].ic_flags = IEEE80211_CHAN_A |
+		    IEEE80211_CHAN_PASSIVE;
 	}
 
 	ifp->if_softc = sc;
@@ -235,6 +256,7 @@ rtwb_ifattach(struct rtwb_softc *sc)
 
 	if_attach(ifp);
 	ieee80211_ifattach(ifp);
+	rtwb_rx_attach(sc);
 	sc->sc_newstate = ic->ic_newstate;
 	ic->ic_newstate = rtwb_newstate;
 	ieee80211_media_init(ifp, rtwb_media_change, ieee80211_media_status);
@@ -245,6 +267,7 @@ int
 rtwb_ioctl(struct ifnet *ifp, u_long cmd, caddr_t data)
 {
 	struct rtwb_softc *sc = ifp->if_softc;
+	struct ieee80211com *ic = &sc->sc_ic;
 	int s, error;
 
 	error = rw_enter(&sc->sc_ioctl_rwl, RW_WRITE | RW_INTR);
@@ -263,6 +286,17 @@ rtwb_ioctl(struct ifnet *ifp, u_long cmd, caddr_t data)
 		} else {
 			if (ifp->if_flags & IFF_RUNNING)
 				rtwb_stop(ifp);
+		}
+		break;
+	case SIOCS80211CHANNEL:
+		/* A monitor-mode channel change only retunes. */
+		error = ieee80211_ioctl(ifp, cmd, data);
+		if (error == ENETRESET &&
+		    ic->ic_opmode == IEEE80211_M_MONITOR &&
+		    (ifp->if_flags & (IFF_UP | IFF_RUNNING)) ==
+		    (IFF_UP | IFF_RUNNING)) {
+			rtwb_set_ieee_channel(sc, ic->ic_ibss_chan);
+			error = 0;
 		}
 		break;
 	default:
@@ -324,13 +358,34 @@ rtwb_start(struct ifnet *ifp)
 }
 
 /*
- * Bring the interface up: start the chip (rtw89_ops_start). net80211
- * stays in INIT; scanning comes with channel switching.
+ * Tune to a net80211 channel at 20 MHz: what mac80211 asks rtw89 for
+ * when the channel of a monitor interface changes.
+ */
+void
+rtwb_set_ieee_channel(struct rtwb_softc *sc, struct ieee80211_channel *c)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct rtwb_chan chan;
+	uint8_t ch, band;
+
+	ch = ieee80211_chan2ieee(ic, c);
+	band = IEEE80211_IS_CHAN_2GHZ(c) ? RTW89_BAND_2G : RTW89_BAND_5G;
+	rtwb_chan_create(&chan, ch, ch, band, RTW89_CHANNEL_WIDTH_20);
+	rtwb_set_channel(sc, &chan);
+	ic->ic_bss->ni_chan = c;
+}
+
+/*
+ * Bring the interface up: start the chip (rtw89_ops_start), then add the
+ * interface's firmware role (rtw89_ops_add_interface). A monitor
+ * interface is tuned to its channel and goes to RUN; otherwise net80211
+ * stays in INIT, as scanning needs transmission.
  */
 int
 rtwb_init(struct ifnet *ifp)
 {
 	struct rtwb_softc *sc = ifp->if_softc;
+	struct ieee80211com *ic = &sc->sc_ic;
 	int error;
 
 	rw_assert_wrlock(&sc->sc_ioctl_rwl);
@@ -339,8 +394,32 @@ rtwb_init(struct ifnet *ifp)
 		printf("%s: could not start (%d)\n", DEVNAME(sc), error);
 		return error;
 	}
+
+	/* __rtw89_ops_add_iface_link */
+	if ((error = rtwb_mac_add_vif(sc)) != 0) {
+		printf("%s: could not add interface (%d)\n", DEVNAME(sc),
+		    error);
+		rtwb_core_stop(sc);
+		return error;
+	}
+	rtwb_coex_ntfy_role_info(sc, BTC_ROLE_START);
+
 	ifq_clr_oactive(&ifp->if_snd);
 	ifp->if_flags |= IFF_RUNNING;
+
+	if (ic->ic_opmode == IEEE80211_M_MONITOR) {
+		/*
+		 * The order in which mac80211 opens a monitor interface:
+		 * the channel is programmed before IEEE80211_CONF_MONITOR
+		 * is set, then come the RX filter and rtw89_ops_config's
+		 * IEEE80211_CONF_CHANGE_MONITOR.
+		 */
+		rtwb_set_ieee_channel(sc, ic->ic_ibss_chan);
+		sc->sc_conf_monitor = 1;
+		rtwb_mac_configure_filter(sc);
+		rtwb_dm_physts_parsing_init(sc);
+		ieee80211_new_state(ic, IEEE80211_S_RUN, -1);
+	}
 	return 0;
 }
 
@@ -357,20 +436,28 @@ rtwb_stop(struct ifnet *ifp)
 	ifp->if_flags &= ~IFF_RUNNING;
 	ifq_clr_oactive(&ifp->if_snd);
 	sc->sc_newstate(ic, IEEE80211_S_INIT, -1);
+
+	/* rtw89_ops_remove_interface, then rtw89_ops_stop */
+	sc->sc_conf_monitor = 0;
+	rtwb_coex_ntfy_role_info(sc, BTC_ROLE_STOP);
+	rtwb_mac_remove_vif(sc);
 	rtwb_core_stop(sc);
+	rtwb_rx_reset(sc);
 	splx(s);
 }
 
 /*
- * net80211 state changes. Only INIT is supported for now: SCAN and the
- * states after it need channel switching and transmission.
+ * net80211 state changes. Only INIT, and RUN in monitor mode, are
+ * supported for now: SCAN and the states after it need transmission.
  */
 int
 rtwb_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg)
 {
 	struct rtwb_softc *sc = ic->ic_if.if_softc;
 
-	if (nstate != IEEE80211_S_INIT) {
+	if (nstate != IEEE80211_S_INIT &&
+	    !(nstate == IEEE80211_S_RUN &&
+	    ic->ic_opmode == IEEE80211_M_MONITOR)) {
 		DPRINTF(("%s: state %s not supported yet\n", DEVNAME(sc),
 		    ieee80211_state_name[nstate]));
 		return EOPNOTSUPP;
@@ -516,41 +603,4 @@ rtwb_query_rxdesc(struct rtwb_rx_desc_info *desc, const uint8_t *data,
 	desc->mac_id = FIELD_GET(AX_RXD_MAC_ID_MASK, dw5);
 	desc->rx_pl_id = FIELD_GET(AX_RXD_RX_PL_ID_MASK, dw5);
 	desc->sec_type = FIELD_GET(AX_RXD_SEC_TYPE_MASK, dw7);
-}
-
-/*
- * rtw89_core_rx: a received packet, by type. Consumes the mbuf.
- */
-void
-rtwb_rx(struct rtwb_softc *sc, struct rtwb_rx_desc_info *desc,
-    struct mbuf *m)
-{
-	switch (desc->pkt_type) {
-	case RTW89_CORE_RX_TYPE_WIFI:
-		/*
-		 * An 802.11 frame. It goes to net80211 (ieee80211_input)
-		 * once channels can be set; until then it is counted.
-		 */
-		sc->sc_stats.rx_wifi++;
-		m_freem(m);
-		break;
-	case RTW89_CORE_RX_TYPE_C2H:
-		sc->sc_stats.rx_c2h++;
-		rtwb_fw_c2h_irqsafe(sc, m);
-		break;
-	case RTW89_CORE_RX_TYPE_PPDU_STAT:
-		/*
-		 * PHY status of a received PPDU (RSSI etc.), matched to its
-		 * frames by ppdu_cnt (rtw89_core_rx_process_ppdu_sts).
-		 */
-		sc->sc_stats.rx_ppdu_sts++;
-		m_freem(m);
-		break;
-	default:
-		sc->sc_stats.rx_other++;
-		DPRINTF(("%s: unhandled pkt_type=%d\n", DEVNAME(sc),
-		    desc->pkt_type));
-		m_freem(m);
-		break;
-	}
 }

@@ -51,27 +51,9 @@
 #include <dev/pci/if_rtwbreg.h>
 #include <dev/pci/if_rtwbvar.h>
 
-#define RF_PATH_NUM_8852B	2
+#include <dev/pci/rtwb_rfkpriv.h>
+
 #define ADDC_T_AVG		100
-
-/*
- * RFK register tables (struct rtw89_reg5_def, RTW89_DECL_RFK_*), parsed by
- * rtw89_rfk_parser.
- */
-struct rtwb_reg5_def {
-	uint8_t		flag;		/* RTW89_RFK_F_* */
-	uint8_t		path;
-	uint32_t	addr;
-	uint32_t	mask;
-	uint32_t	data;
-};
-
-#define RFK_WRF(_path, _addr, _mask, _data)	\
-	{ RTW89_RFK_F_WRF, _path, _addr, _mask, _data }
-#define RFK_WM(_addr, _mask, _data)		\
-	{ RTW89_RFK_F_WM, 0, _addr, _mask, _data }
-#define RFK_DELAY(_data)			\
-	{ RTW89_RFK_F_DELAY, 0, 0, 0, _data }
 
 /* rtw8852b_rfk_table.c */
 static const struct rtwb_reg5_def rtw8852b_afe_init_defs[] = {
@@ -210,11 +192,15 @@ static const struct rtwb_reg5_def rtw8852b_dack_s1_3_defs[] = {
 	RFK_WM(0x32a0, 0x7000, 0x7),
 };
 
-#define rtwb_rfk_parser(sc, tbl)	\
-	rtwb_rfk_parse((sc), (tbl), nitems(tbl))
+static const uint32_t rtw8852b_backup_bb_regs[BACKUP_BB_REGS_NR] = {
+	0x2344, 0x5800, 0x7800
+};
+static const uint32_t rtw8852b_backup_rf_regs[BACKUP_RF_REGS_NR] = {
+	0xde, 0xdf, 0x8b, 0x90, 0x97, 0x85, 0x1e, 0x0, 0x2, 0x5, 0x10005
+};
 
-/* rtw89_rfk_parser (only the flags the 8852B init tables use) */
-static void
+/* rtw89_rfk_parser */
+void
 rtwb_rfk_parse(struct rtwb_softc *sc, const struct rtwb_reg5_def *p,
     size_t n)
 {
@@ -229,6 +215,12 @@ rtwb_rfk_parse(struct rtwb_softc *sc, const struct rtwb_reg5_def *p,
 		case RTW89_RFK_F_WM:
 			rtwb_phy_write32_mask(sc, p->addr, p->mask, p->data);
 			break;
+		case RTW89_RFK_F_WS:
+			rtwb_phy_write32_set(sc, p->addr, p->mask);
+			break;
+		case RTW89_RFK_F_WC:
+			rtwb_phy_write32_clr(sc, p->addr, p->mask);
+			break;
 		case RTW89_RFK_F_DELAY:
 			delay(p->data);
 			break;
@@ -236,8 +228,67 @@ rtwb_rfk_parse(struct rtwb_softc *sc, const struct rtwb_reg5_def *p,
 	}
 }
 
+/* _rfk_backup_bb_reg */
+void
+rtwb_rfk_backup_bb_reg(struct rtwb_softc *sc, uint32_t *val)
+{
+	int i;
+
+	for (i = 0; i < BACKUP_BB_REGS_NR; i++)
+		val[i] = rtwb_phy_read32_mask(sc, rtw8852b_backup_bb_regs[i],
+		    MASKDWORD);
+}
+
+/* _rfk_backup_rf_reg */
+void
+rtwb_rfk_backup_rf_reg(struct rtwb_softc *sc, uint32_t *val, int path)
+{
+	int i;
+
+	for (i = 0; i < BACKUP_RF_REGS_NR; i++)
+		val[i] = rtwb_phy_read_rf_v1(sc, path,
+		    rtw8852b_backup_rf_regs[i], RFREG_MASK);
+}
+
+/* _rfk_restore_bb_reg */
+void
+rtwb_rfk_restore_bb_reg(struct rtwb_softc *sc, const uint32_t *val)
+{
+	int i;
+
+	for (i = 0; i < BACKUP_BB_REGS_NR; i++)
+		rtwb_phy_write32_mask(sc, rtw8852b_backup_bb_regs[i],
+		    MASKDWORD, val[i]);
+}
+
+/* _rfk_restore_rf_reg */
+void
+rtwb_rfk_restore_rf_reg(struct rtwb_softc *sc, const uint32_t *val,
+    int path)
+{
+	int i;
+
+	for (i = 0; i < BACKUP_RF_REGS_NR; i++)
+		rtwb_phy_write_rf_v1(sc, path, rtw8852b_backup_rf_regs[i],
+		    RFREG_MASK, val[i]);
+}
+
+/* _rfk_rf_direct_cntrl */
+void
+rtwb_rfk_rf_direct_cntrl(struct rtwb_softc *sc, int path, int is_bybb)
+{
+	rtwb_phy_write_rf_v1(sc, path, RR_RSV1, RR_RSV1_RST, is_bybb ? 1 : 0);
+}
+
+/* _rfk_drf_direct_cntrl */
+void
+rtwb_rfk_drf_direct_cntrl(struct rtwb_softc *sc, int path, int is_bybb)
+{
+	rtwb_phy_write_rf_v1(sc, path, RR_BBDC, RR_BBDC_SEL, is_bybb ? 1 : 0);
+}
+
 /* _kpath: DBCC is never enabled, so calibrate both paths. */
-static uint8_t
+uint8_t
 rtwb_rfk_kpath(struct rtwb_softc *sc)
 {
 	return RF_AB;
@@ -266,7 +317,7 @@ rtwb_rfk_set_dpd_backoff(struct rtwb_softc *sc, int phy)
 
 	if (ofdm_bkof + tx_scale >= 44) {
 		/* move dpd backoff to bb, and set dpd backoff to 0 */
-		rfk->dpk_gs[phy] = 0x7f;
+		rfk->dpk.dpk_gs[phy] = 0x7f;
 		for (path = 0; path < RF_PATH_NUM_8852B; path++) {
 			if (!(kpath & BIT(path)))
 				continue;
@@ -274,7 +325,7 @@ rtwb_rfk_set_dpd_backoff(struct rtwb_softc *sc, int phy)
 			    B_DPD_CFG, 0x7f7f7f);
 		}
 	} else
-		rfk->dpk_gs[phy] = 0x5b;
+		rfk->dpk.dpk_gs[phy] = 0x5b;
 }
 
 /* _rck */
@@ -707,7 +758,7 @@ rtwb_rfk_dac_cal(struct rtwb_softc *sc)
 }
 
 /* _wait_rx_mode */
-static void
+void
 rtwb_rfk_wait_rx_mode(struct rtwb_softc *sc, uint8_t kpath)
 {
 	int path, elapsed;
@@ -729,8 +780,18 @@ rtwb_rfk_wait_rx_mode(struct rtwb_softc *sc, uint8_t kpath)
 	}
 }
 
+/* _tmac_tx_pause */
+void
+rtwb_rfk_tmac_tx_pause(struct rtwb_softc *sc, int pause)
+{
+	if (!pause)
+		return;
+
+	rtwb_rfk_wait_rx_mode(sc, rtwb_rfk_kpath(sc));
+}
+
 /* _set_rx_dck */
-static void
+void
 rtwb_rfk_set_rx_dck(struct rtwb_softc *sc, int path)
 {
 	rtwb_phy_write_rf_v1(sc, path, RR_DCK1, RR_DCK1_CLR, 0x0);
@@ -814,18 +875,72 @@ rtwb_rfk_rx_dck(struct rtwb_softc *sc)
 	rtwb_coex_ntfy_wl_rfk(sc, phy_map, BTC_WRFKT_RXDCK, BTC_WRFK_STOP);
 }
 
-/*
- * rtw8852b_rfk_init. rtw89 also clears its per-channel RFK records
- * (rtwdev->rfk_mcc); rtwb keeps none yet.
- */
+/* rtw8852b_rfk_init */
 void
 rtwb_rfk_init(struct rtwb_softc *sc)
 {
 	sc->sc_rfk.is_tssi_mode[RF_PATH_A] = 0;
 	sc->sc_rfk.is_tssi_mode[RF_PATH_B] = 0;
+	memset(&sc->sc_rfk.mcc, 0, sizeof(sc->sc_rfk.mcc));
 
 	rtwb_rfk_dpk_init(sc);
 	rtwb_rfk_rck_all(sc);
 	rtwb_rfk_dack(sc);
 	rtwb_rfk_rx_dck(sc);
+}
+
+/*
+ * rtw8852b_mcc_get_ch_info: pick the RFK record slot for the current
+ * channel (rtw89_rfk_chan_lookup). The slot already holding this channel
+ * and band is reused. Otherwise rtw89 takes the first slot whose channel
+ * no active entity uses; the only entity channel is the current one, so
+ * that is slot 0.
+ */
+static void
+rtwb_rfk_mcc_get_ch_info(struct rtwb_softc *sc)
+{
+	struct rtwb_rfk_mcc_info *mcc = &sc->sc_rfk.mcc;
+	const struct rtwb_chan *chan = &sc->sc_chan;
+	uint8_t idx;
+
+	for (idx = 0; idx < nitems(mcc->ch); idx++) {
+		if (mcc->ch[idx] != 0 && mcc->ch[idx] == chan->channel &&
+		    mcc->band[idx] == chan->band_type)
+			break;
+	}
+	if (idx == nitems(mcc->ch))
+		idx = 0;
+
+	mcc->ch[idx] = chan->channel;
+	mcc->band[idx] = chan->band_type;
+	mcc->table_idx = idx;
+}
+
+/*
+ * rtw89_chip_rfk_channel and rtw8852b_rfk_channel for the current channel.
+ * rtw89_core_rfk_record also reads back the synthesizer settings around
+ * the calibrations for debugfs; those reads are not done here.
+ */
+void
+rtwb_rfk_channel(struct rtwb_softc *sc)
+{
+	rtwb_rfk_mcc_get_ch_info(sc);
+	rtwb_coex_ntfy_conn_rfk(sc, 1);
+
+	rtwb_rfk_rx_dck(sc);
+	rtwb_rfk_iqk(sc);
+	rtwb_coex_ntfy_preserve_bt_time(sc, 30);
+	rtwb_rfk_tssi(sc);
+	rtwb_coex_ntfy_preserve_bt_time(sc, 30);
+	rtwb_rfk_dpk(sc);
+
+	rtwb_coex_ntfy_conn_rfk(sc, 0);
+	rtwb_fw_h2c_rf_ntfy_mcc(sc);
+}
+
+/* rtw8852b_rfk_band_changed */
+void
+rtwb_rfk_band_changed(struct rtwb_softc *sc)
+{
+	rtwb_rfk_tssi_scan(sc);
 }

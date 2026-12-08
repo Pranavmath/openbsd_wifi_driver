@@ -253,23 +253,204 @@ rtwb_fw_elm_phy_tbl(struct rtwb_softc *sc, const uint8_t *elm, uint32_t id,
 }
 
 /*
- * rtw89_fw_recognize_elements, PHY table elements only: walk the 16-byte
- * aligned elements after the firmware images. The file buffer is
- * malloc(9)-aligned, so the register pairs are 32-bit aligned.
+ * rtw89_fw_recognize_txpwr_from_elm: take the element made for our RFE
+ * type, else the default (RFE 0) one; the last match wins. Entries are
+ * used in place in the firmware file.
  */
 static int
+rtwb_fw_elm_txpwr(struct rtwb_softc *sc, const uint8_t *elm, int idx)
+{
+	struct rtwb_txpwr_conf *conf = &sc->sc_txpwr->conf[idx];
+	uint8_t rfe_type = elm[26];	/* u.txpwr.rfe_type */
+	uint16_t aid;
+
+	aid = elm[12] | (elm[13] << 8);
+	if (aid != 0)
+		return 1;
+
+	if (rfe_type != sc->sc_efuse.rfe_type &&
+	    (rfe_type != RTW89_TXPWR_CONF_DFLT_RFE_TYPE ||
+	    (conf->data != NULL &&
+	    conf->rfe_type != RTW89_TXPWR_CONF_DFLT_RFE_TYPE)))
+		return 0;
+
+	conf->rfe_type = rfe_type;
+	conf->ent_sz = elm[27];
+	conf->num_ents = rtwb_le32(elm + 28);
+	conf->data = elm + RTWB_FW_ELM_HDR_SIZE;
+	return 0;
+}
+
+/*
+ * rtw89_build_txpwr_trk_tbl_from_elm: the element holds one row of
+ * DELTA_SWINGIDX_SIZE deltas per subband for each type in its bitmap.
+ */
+static int
+rtwb_fw_elm_txpwr_trk(struct rtwb_softc *sc, const uint8_t *elm,
+    uint32_t size)
+{
+	struct rtwb_fw_elm_info *ei = &sc->sc_fw.elm;
+	const uint32_t needed = RTW89_DEFAULT_NEEDED_FW_TXPWR_TRK_5GHZ |
+	    RTW89_DEFAULT_NEEDED_FW_TXPWR_TRK_2GHZ;
+	const int8_t (*rows)[DELTA_SWINGIDX_SIZE];
+	uint32_t bitmap, offset = 0;
+	uint16_t aid;
+	int subband, type;
+
+	aid = elm[12] | (elm[13] << 8);
+	if (aid != 0)
+		return 1;
+
+	bitmap = rtwb_le32(elm + 24);	/* u.txpwr_trk.bitmap */
+	if ((bitmap & needed) != needed) {
+		printf("%s: needed txpwr trk bitmap %08x but %08x\n",
+		    DEVNAME(sc), needed, bitmap);
+		return ENOENT;
+	}
+
+	memset(ei->txpwr_trk, 0, sizeof(ei->txpwr_trk));
+	rows = (const int8_t (*)[DELTA_SWINGIDX_SIZE])
+	    (elm + RTWB_FW_ELM_HDR_SIZE);
+	for (type = 0; bitmap; type++, bitmap >>= 1) {
+		if (!(bitmap & BIT(0)))
+			continue;
+
+		if (type >= __RTW89_FW_TXPWR_TRK_TYPE_6GHZ_START &&
+		    type <= __RTW89_FW_TXPWR_TRK_TYPE_6GHZ_MAX)
+			subband = 4;
+		else if (type >= __RTW89_FW_TXPWR_TRK_TYPE_5GHZ_START &&
+		    type <= __RTW89_FW_TXPWR_TRK_TYPE_5GHZ_MAX)
+			subband = 3;
+		else if (type >= __RTW89_FW_TXPWR_TRK_TYPE_2GHZ_START &&
+		    type <= __RTW89_FW_TXPWR_TRK_TYPE_2GHZ_MAX)
+			subband = 1;
+		else
+			break;
+
+		ei->txpwr_trk[type] = &rows[offset];
+
+		offset += subband;
+		if (offset * DELTA_SWINGIDX_SIZE > size) {
+			printf("%s: unexpected txpwr trk offset %u over "
+			    "size %u\n", DEVNAME(sc), offset, size);
+			memset(ei->txpwr_trk, 0, sizeof(ei->txpwr_trk));
+			return EFAULT;
+		}
+	}
+	return 0;
+}
+
+/*
+ * rtw89_recognize_regd_from_elm with rtw89_regd_entcpy: entries shorter
+ * than struct rtw89_fw_regd_entry (9 bytes) get the defaults, unknown
+ * regulations map to RTW89_NA. The latter element wins.
+ */
+static int
+rtwb_fw_elm_regd(struct rtwb_softc *sc, const uint8_t *elm)
+{
+	struct rtwb_txpwr_info *txp = sc->sc_txpwr;
+	uint8_t entry[9], ent_sz = elm[27];	/* u.regd.ent_sz */
+	uint32_t i, num_ents = rtwb_le32(elm + 28);
+	const uint8_t *cursor = elm + RTWB_FW_ELM_HDR_SIZE;
+	struct rtwb_regd *regd;
+	int band;
+
+	/* RTW89_REGD_MAX_COUNTRY_NUM */
+	if (num_ents > UINT8_MAX) {
+		printf("%s: regd element ents (%u) are over max num (%d)\n",
+		    DEVNAME(sc), num_ents, UINT8_MAX);
+		return 1;
+	}
+
+	free(txp->regd_map, M_DEVBUF, txp->regd_nr * sizeof(*txp->regd_map));
+	txp->regd_map = mallocarray(num_ents, sizeof(*txp->regd_map),
+	    M_DEVBUF, M_WAITOK | M_ZERO);
+	txp->regd_nr = num_ents;
+
+	for (i = 0; i < num_ents; i++, cursor += ent_sz) {
+		/* alpha2, rule_2ghz/5ghz/6ghz (RTW89_NA), fmap (0) */
+		memset(entry, 0, sizeof(entry));
+		entry[2] = entry[3] = entry[4] = RTW89_NA;
+		memcpy(entry, cursor, MIN(sizeof(entry), ent_sz));
+
+		regd = &txp->regd_map[i];
+		regd->alpha2[0] = entry[0];
+		regd->alpha2[1] = entry[1];
+		regd->alpha2[2] = '\0';
+		for (band = 0; band < RTW89_BAND_NUM; band++)
+			regd->txpwr_regd[band] = entry[2 + band] <
+			    RTW89_REGD_NUM ? entry[2 + band] : RTW89_NA;
+	}
+	return 0;
+}
+
+/*
+ * One element (an entry of rtw89's __fw_element_handlers). Returns 0 if
+ * it was recognized, 1 if it is ignored, or an error. DA (antenna gain)
+ * TX power limits are not taken: rtw89 only applies them with an ACPI
+ * antenna gain table (rtw89_can_apply_ant_gain).
+ */
+static int
+rtwb_fw_elm_handle(struct rtwb_softc *sc, const uint8_t *elm, uint32_t id,
+    uint32_t size)
+{
+	switch (id) {
+	case RTW89_FW_ELEMENT_ID_BB_REG:
+	case RTW89_FW_ELEMENT_ID_BB_GAIN:
+	case RTW89_FW_ELEMENT_ID_RADIO_A:
+	case RTW89_FW_ELEMENT_ID_RADIO_B:
+	case RTW89_FW_ELEMENT_ID_RADIO_C:
+	case RTW89_FW_ELEMENT_ID_RADIO_D:
+	case RTW89_FW_ELEMENT_ID_RF_NCTL:
+		return rtwb_fw_elm_phy_tbl(sc, elm, id, size);
+	case RTW89_FW_ELEMENT_ID_TXPWR_BYRATE:
+		return rtwb_fw_elm_txpwr(sc, elm, RTWB_TXPWR_BYRATE);
+	case RTW89_FW_ELEMENT_ID_TXPWR_LMT_2GHZ:
+		return rtwb_fw_elm_txpwr(sc, elm, RTWB_TXPWR_LMT_2GHZ);
+	case RTW89_FW_ELEMENT_ID_TXPWR_LMT_5GHZ:
+		return rtwb_fw_elm_txpwr(sc, elm, RTWB_TXPWR_LMT_5GHZ);
+	case RTW89_FW_ELEMENT_ID_TXPWR_LMT_RU_2GHZ:
+		return rtwb_fw_elm_txpwr(sc, elm, RTWB_TXPWR_LMT_RU_2GHZ);
+	case RTW89_FW_ELEMENT_ID_TXPWR_LMT_RU_5GHZ:
+		return rtwb_fw_elm_txpwr(sc, elm, RTWB_TXPWR_LMT_RU_5GHZ);
+	case RTW89_FW_ELEMENT_ID_TX_SHAPE_LMT:
+		return rtwb_fw_elm_txpwr(sc, elm, RTWB_TXPWR_TX_SHAPE_LMT);
+	case RTW89_FW_ELEMENT_ID_TX_SHAPE_LMT_RU:
+		return rtwb_fw_elm_txpwr(sc, elm, RTWB_TXPWR_TX_SHAPE_LMT_RU);
+	case RTW89_FW_ELEMENT_ID_TXPWR_TRK:
+		return rtwb_fw_elm_txpwr_trk(sc, elm, size);
+	case RTW89_FW_ELEMENT_ID_REGD:
+		return rtwb_fw_elm_regd(sc, elm);
+	default:
+		return 1;
+	}
+}
+
+/*
+ * rtw89_fw_recognize_elements: walk the 16-byte aligned elements after
+ * the firmware images. Needs the efuse RFE type, so it runs after the
+ * efuse is parsed. The file buffer is malloc(9)-aligned, so the register
+ * pairs are 32-bit aligned.
+ *
+ * rtw89 tolerates missing elements on this chip (it is in transition) by
+ * falling back to built-in tables. rtwb has none of those tables and
+ * requires every element, plus a TXPWR element usable for our RFE type.
+ */
+int
 rtwb_fw_recognize_elements(struct rtwb_softc *sc)
 {
-	/* Needed elements; rtw89 falls back to a built-in BB gain table. */
-	const uint32_t needed = (1U << RTW89_FW_ELEMENT_ID_BB_REG) |
-	    (1U << RTW89_FW_ELEMENT_ID_BB_GAIN) |
-	    (1U << RTW89_FW_ELEMENT_ID_RADIO_A) |
-	    (1U << RTW89_FW_ELEMENT_ID_RADIO_B) |
-	    (1U << RTW89_FW_ELEMENT_ID_RF_NCTL);
+	/* The BB gain table is added: rtwb has no built-in fallback. */
+	const uint32_t needed = RTW89_AX_GEN_DEF_NEEDED_FW_ELEMENTS_NO_6GHZ |
+	    BIT(RTW89_FW_ELEMENT_ID_BB_GAIN);
 	struct rtwb_fw *fw = &sc->sc_fw;
 	const uint8_t *elm;
 	uint32_t found = 0, id, size;
 	size_t offset;
+	int error = 0, i;
+
+	if (sc->sc_txpwr == NULL)
+		sc->sc_txpwr = malloc(sizeof(*sc->sc_txpwr), M_DEVBUF,
+		    M_WAITOK | M_ZERO);
 
 	offset = roundup(rtwb_mfw_get_size(sc), RTW89_FW_ELEMENT_ALIGN);
 	while (offset + RTWB_FW_ELM_HDR_SIZE < fw->filesize) {
@@ -281,23 +462,38 @@ rtwb_fw_recognize_elements(struct rtwb_softc *sc)
 			    DEVNAME(sc));
 			break;
 		}
-		if (rtwb_fw_elm_phy_tbl(sc, elm, id, size) == 0)
+		error = rtwb_fw_elm_handle(sc, elm, id, size);
+		if (error == 0)
 			found |= 1U << id;
+		else if (error != 1)
+			goto fail;
 		offset = roundup(offset + RTWB_FW_ELM_HDR_SIZE + size,
 		    RTW89_FW_ELEMENT_ALIGN);
 	}
 
+	error = ENOENT;
 	if ((found & needed) != needed) {
 		printf("%s: firmware elements 0x%08x are missing\n",
 		    DEVNAME(sc), needed & ~found);
-		memset(&fw->elm, 0, sizeof(fw->elm));
-		return ENOENT;
+		goto fail;
+	}
+	for (i = 0; i < RTWB_TXPWR_CONF_NUM; i++) {
+		if (sc->sc_txpwr->conf[i].data == NULL) {
+			printf("%s: no TX power table %d for RFE type %u\n",
+			    DEVNAME(sc), i, sc->sc_efuse.rfe_type);
+			goto fail;
+		}
 	}
 	DPRINTF(("%s: PHY tables: BB %u, gain %u, radio A %u, radio B %u, "
 	    "NCTL %u\n", DEVNAME(sc), fw->elm.bb_tbl.n_regs,
 	    fw->elm.bb_gain.n_regs, fw->elm.rf_radio[0].n_regs,
 	    fw->elm.rf_radio[1].n_regs, fw->elm.rf_nctl.n_regs));
 	return 0;
+
+fail:
+	memset(&fw->elm, 0, sizeof(fw->elm));
+	rtwb_txpwr_free(sc);
+	return error;
 }
 
 /* request_firmware + rtw89_fw_recognize (normal firmware only) */
@@ -323,8 +519,6 @@ rtwb_fw_load(struct rtwb_softc *sc)
 		error = rtwb_mfw_recognize(sc, RTW89_FW_NORMAL);
 	if (error == 0)
 		error = rtwb_fw_hdr_parse(sc);
-	if (error == 0)
-		error = rtwb_fw_recognize_elements(sc);
 	if (error) {
 		printf("%s: invalid firmware %s (%d)\n", DEVNAME(sc),
 		    RTWB_FW_NAME, error);
@@ -906,6 +1100,10 @@ rtwb_mac_c2h_handle(struct rtwb_softc *sc, const uint8_t *buf, uint32_t len,
 			return;		/* rtw89_mac_c2h_bcn_cnt is empty */
 		}
 		break;
+	case RTW89_MAC_C2H_CLASS_OFLD:
+		if (func == RTW89_MAC_C2H_FUNC_MACID_PAUSE)
+			return;		/* rtw89_mac_c2h_macid_pause is empty */
+		break;
 	case RTW89_MAC_C2H_CLASS_FWDBG:
 	case RTW89_MAC_C2H_CLASS_ROLE:
 		sc->sc_stats.c2h_other++;
@@ -993,4 +1191,207 @@ rtwb_fw_c2h_work(void *arg)
 		m_freem(m);
 	}
 	splx(s);
+}
+
+/* rtw89_fw_h2c_macid_pause (struct rtw89_fw_macid_pause_grp) */
+int
+rtwb_fw_h2c_macid_pause(struct rtwb_softc *sc, uint8_t sh, uint8_t grp,
+    int pause)
+{
+	uint32_t h2c[8] = { 0 };	/* pause_grp[4], mask_grp[4] */
+
+	/* The 8852B firmware lacks MACID_PAUSE_SLEEP. */
+	h2c[4 + grp] = htole32(BIT(sh));
+	if (pause)
+		h2c[grp] = htole32(BIT(sh));
+
+	return rtwb_fw_h2c_send(sc, H2C_CAT_MAC, H2C_CL_MAC_FW_OFLD,
+	    H2C_FUNC_MAC_MACID_PAUSE, 1, 0, h2c, sizeof(h2c));
+}
+
+/* rtw89_fw_h2c_role_maintain, for the vif itself (no station). */
+int
+rtwb_fw_h2c_role_maintain(struct rtwb_softc *sc, uint8_t upd_mode)
+{
+	const struct rtwb_vif *vif = &sc->sc_vif;
+	uint32_t w0;
+
+	w0 = FIELD_PREP(RTW89_H2C_ROLE_MAINTAIN_W0_MACID, vif->mac_id) |
+	    FIELD_PREP(RTW89_H2C_ROLE_MAINTAIN_W0_SELF_ROLE, vif->self_role) |
+	    FIELD_PREP(RTW89_H2C_ROLE_MAINTAIN_W0_UPD_MODE, upd_mode) |
+	    FIELD_PREP(RTW89_H2C_ROLE_MAINTAIN_W0_WIFI_ROLE, vif->wifi_role) |
+	    FIELD_PREP(RTW89_H2C_ROLE_MAINTAIN_W0_BAND, vif->mac_idx) |
+	    FIELD_PREP(RTW89_H2C_ROLE_MAINTAIN_W0_PORT, vif->port);
+	w0 = htole32(w0);
+
+	return rtwb_fw_h2c_send(sc, H2C_CAT_MAC, H2C_CL_MAC_MEDIA_RPT,
+	    H2C_FUNC_MAC_FWROLE_MAINTAIN, 0, 1, &w0, sizeof(w0));
+}
+
+/*
+ * rtw89_fw_h2c_join_info (AX format), for the vif itself. The WMM index,
+ * trigger and HE fields are 0: rtwb has one vif and no association.
+ */
+int
+rtwb_fw_h2c_join_info(struct rtwb_softc *sc, int dis_conn)
+{
+	const struct rtwb_vif *vif = &sc->sc_vif;
+	uint32_t w0;
+
+	w0 = FIELD_PREP(RTW89_H2C_JOININFO_W0_MACID, vif->mac_id) |
+	    FIELD_PREP(RTW89_H2C_JOININFO_W0_OP, dis_conn ? 1 : 0) |
+	    FIELD_PREP(RTW89_H2C_JOININFO_W0_BAND, vif->mac_idx) |
+	    FIELD_PREP(RTW89_H2C_JOININFO_W0_PORT_ID, vif->port) |
+	    FIELD_PREP(RTW89_H2C_JOININFO_W0_NET_TYPE, vif->net_type) |
+	    FIELD_PREP(RTW89_H2C_JOININFO_W0_WIFI_ROLE, vif->wifi_role) |
+	    FIELD_PREP(RTW89_H2C_JOININFO_W0_SELF_ROLE, vif->self_role);
+	w0 = htole32(w0);
+
+	return rtwb_fw_h2c_send(sc, H2C_CAT_MAC, H2C_CL_MAC_MEDIA_RPT,
+	    H2C_FUNC_MAC_JOININFO, 0, 1, &w0, sizeof(w0));
+}
+
+/* rtw89_cam_addr_hash */
+static uint8_t
+rtwb_cam_addr_hash(uint8_t start, const uint8_t *addr)
+{
+	uint8_t hash = 0;
+	int i;
+
+	for (i = start; i < ETHER_ADDR_LEN; i++)
+		hash ^= addr[i];
+	return hash;
+}
+
+/*
+ * rtw89_fw_h2c_cam (struct rtw89_h2c_addr_cam_v0, as on all AX chips) with
+ * rtw89_cam_fill_addr_cam_info and rtw89_cam_fill_bssid_cam_info, for the
+ * vif itself: the transmitter address is the BSSID. The address mask,
+ * beacon hit rules, wake-on-LAN and security entries are all 0 for a vif
+ * without association or keys, and so are the AID and BSS color.
+ */
+int
+rtwb_fw_h2c_cam(struct rtwb_softc *sc)
+{
+	const struct rtwb_vif *vif = &sc->sc_vif;
+	const struct rtwb_addr_cam_entry *addr_cam = &vif->addr_cam;
+	const struct rtwb_bssid_cam_entry *bssid_cam = &vif->bssid_cam;
+	const uint8_t *sma = vif->mac_addr, *tma = vif->bssid;
+	uint32_t h2c[15] = { 0 };
+	int i;
+
+	h2c[1] = FIELD_PREP(ADDR_CAM_W1_IDX, addr_cam->addr_cam_idx) |
+	    FIELD_PREP(ADDR_CAM_W1_OFFSET, addr_cam->offset) |
+	    FIELD_PREP(ADDR_CAM_W1_LEN, addr_cam->len);
+	h2c[2] = FIELD_PREP(ADDR_CAM_W2_VALID, addr_cam->valid ? 1 : 0) |
+	    FIELD_PREP(ADDR_CAM_W2_NET_TYPE, vif->net_type) |
+	    FIELD_PREP(ADDR_CAM_W2_BB_SEL, vif->phy_idx) |
+	    FIELD_PREP(ADDR_CAM_W2_MASK_SEL, RTW89_NO_MSK) |
+	    FIELD_PREP(ADDR_CAM_W2_SMA_HASH, rtwb_cam_addr_hash(0, sma)) |
+	    FIELD_PREP(ADDR_CAM_W2_TMA_HASH, rtwb_cam_addr_hash(0, tma));
+	h2c[3] = FIELD_PREP(ADDR_CAM_W3_BSSID_CAM_IDX,
+	    addr_cam->bssid_cam_idx);
+	h2c[4] = FIELD_PREP(ADDR_CAM_W4_SMA0, sma[0]) |
+	    FIELD_PREP(ADDR_CAM_W4_SMA1, sma[1]) |
+	    FIELD_PREP(ADDR_CAM_W4_SMA2, sma[2]) |
+	    FIELD_PREP(ADDR_CAM_W4_SMA3, sma[3]);
+	h2c[5] = FIELD_PREP(ADDR_CAM_W5_SMA4, sma[4]) |
+	    FIELD_PREP(ADDR_CAM_W5_SMA5, sma[5]) |
+	    FIELD_PREP(ADDR_CAM_W5_TMA0, tma[0]) |
+	    FIELD_PREP(ADDR_CAM_W5_TMA1, tma[1]);
+	h2c[6] = FIELD_PREP(ADDR_CAM_W6_TMA2, tma[2]) |
+	    FIELD_PREP(ADDR_CAM_W6_TMA3, tma[3]) |
+	    FIELD_PREP(ADDR_CAM_W6_TMA4, tma[4]) |
+	    FIELD_PREP(ADDR_CAM_W6_TMA5, tma[5]);
+	h2c[8] = FIELD_PREP(ADDR_CAM_W8_PORT_INT, vif->port) |
+	    FIELD_PREP(ADDR_CAM_W8_TSF_SYNC, vif->port) |
+	    FIELD_PREP(ADDR_CAM_W8_MACID, vif->mac_id);
+	h2c[9] = FIELD_PREP(ADDR_CAM_W9_SEC_ENT_MODE, addr_cam->sec_ent_mode);
+
+	/* rtw89_cam_fill_bssid_cam_info: not a nontransmitted BSSID */
+	h2c[12] = FIELD_PREP(ADDR_CAM_W12_BSSID_IDX, bssid_cam->bssid_cam_idx) |
+	    FIELD_PREP(ADDR_CAM_W12_BSSID_OFFSET, bssid_cam->offset) |
+	    FIELD_PREP(ADDR_CAM_W12_BSSID_LEN, bssid_cam->len);
+	h2c[13] = FIELD_PREP(ADDR_CAM_W13_BSSID_VALID, bssid_cam->valid ? 1 : 0) |
+	    FIELD_PREP(ADDR_CAM_W13_BSSID_MASK, RTW89_BSSID_MATCH_ALL) |
+	    FIELD_PREP(ADDR_CAM_W13_BSSID_BB_SEL, bssid_cam->phy_idx) |
+	    FIELD_PREP(ADDR_CAM_W13_BSSID_BSSID0, bssid_cam->bssid[0]) |
+	    FIELD_PREP(ADDR_CAM_W13_BSSID_BSSID1, bssid_cam->bssid[1]);
+	h2c[14] = FIELD_PREP(ADDR_CAM_W14_BSSID_BSSID2, bssid_cam->bssid[2]) |
+	    FIELD_PREP(ADDR_CAM_W14_BSSID_BSSID3, bssid_cam->bssid[3]) |
+	    FIELD_PREP(ADDR_CAM_W14_BSSID_BSSID4, bssid_cam->bssid[4]) |
+	    FIELD_PREP(ADDR_CAM_W14_BSSID_BSSID5, bssid_cam->bssid[5]);
+
+	for (i = 0; i < nitems(h2c); i++)
+		h2c[i] = htole32(h2c[i]);
+
+	return rtwb_fw_h2c_send(sc, H2C_CAT_MAC, H2C_CL_MAC_ADDR_CAM_UPDATE,
+	    H2C_FUNC_MAC_ADDR_CAM_UPD, 0, 1, h2c, sizeof(h2c));
+}
+
+/*
+ * CMAC control table fields (SET_CMC_TBL_*): word w holds the value and
+ * word w + 8 the mask of the fields the firmware should update.
+ */
+#define H2C_CMC_TBL_LEN		68
+#define CMC_TBL_SET(tbl, w, mask, val)	do {			\
+	(tbl)[(w)] |= FIELD_PREP((mask), (val));		\
+	(tbl)[(w) + 8] |= (mask);				\
+} while (0)
+
+/*
+ * rtw89_fw_h2c_default_cmac_tbl, for the vif itself (H2C_FUNC_MAC_
+ * CCTLINFO_UD), with __rtw89_fw_h2c_set_tx_path. PCIe has no TX reports
+ * on the management queue (hci.tx_rpt_enabled).
+ */
+int
+rtwb_fw_h2c_default_cmac_tbl(struct rtwb_softc *sc)
+{
+	uint32_t tbl[H2C_CMC_TBL_LEN / 4] = { 0 };
+	uint8_t ntx_path, map_b;
+	int i;
+
+	ntx_path = sc->sc_antenna_tx ? sc->sc_antenna_tx : RF_AB;
+	map_b = ntx_path == RF_AB ? 1 : 0;
+
+	tbl[0] = FIELD_PREP(GENMASK(6, 0), sc->sc_vif.mac_id) | BIT(7);
+	CMC_TBL_SET(tbl, 5, GENMASK(11, 9), 0);		/* TXPWR_MODE */
+	CMC_TBL_SET(tbl, 6, GENMASK(19, 16), ntx_path);	/* NTX_PATH_EN */
+	CMC_TBL_SET(tbl, 6, GENMASK(21, 20), 0);	/* PATH_MAP_A */
+	CMC_TBL_SET(tbl, 6, GENMASK(23, 22), map_b);	/* PATH_MAP_B */
+	CMC_TBL_SET(tbl, 6, GENMASK(25, 24), 0);	/* PATH_MAP_C */
+	CMC_TBL_SET(tbl, 6, GENMASK(27, 26), 0);	/* PATH_MAP_D */
+	CMC_TBL_SET(tbl, 6, BIT(28), 0);		/* ANTSEL_A */
+	CMC_TBL_SET(tbl, 6, BIT(29), 0);		/* ANTSEL_B */
+	CMC_TBL_SET(tbl, 6, BIT(30), 0);		/* ANTSEL_C */
+	CMC_TBL_SET(tbl, 6, BIT(31), 0);		/* ANTSEL_D */
+	CMC_TBL_SET(tbl, 1, BIT(21), 0);		/* MGQ_RPT_EN */
+	CMC_TBL_SET(tbl, 7, GENMASK(19, 18), 0);	/* DOPPLER_CTRL */
+	CMC_TBL_SET(tbl, 7, GENMASK(27, 24), 0);	/* TXPWR_TOLERENCE */
+
+	for (i = 0; i < nitems(tbl); i++)
+		tbl[i] = htole32(tbl[i]);
+
+	return rtwb_fw_h2c_send(sc, H2C_CAT_MAC, H2C_CL_MAC_FR_EXCHG,
+	    H2C_FUNC_MAC_CCTLINFO_UD, 0, 1, tbl, sizeof(tbl));
+}
+
+/*
+ * rtw89_fw_h2c_rf_ntfy_mcc (struct rtw89_fw_h2c_rf_get_mccch; the v0
+ * format is for the 8852C only).
+ */
+int
+rtwb_fw_h2c_rf_ntfy_mcc(struct rtwb_softc *sc)
+{
+	const struct rtwb_rfk_mcc_info *mcc = &sc->sc_rfk.mcc;
+	uint32_t h2c[5];
+
+	h2c[0] = htole32(mcc->ch[0]);		/* ch_0_0 */
+	h2c[1] = htole32(mcc->ch[0]);		/* ch_0_1 */
+	h2c[2] = htole32(mcc->ch[1]);		/* ch_1_0 */
+	h2c[3] = htole32(mcc->ch[1]);		/* ch_1_1 */
+	h2c[4] = htole32(mcc->ch[mcc->table_idx]);
+
+	return rtwb_fw_h2c_send(sc, H2C_CAT_OUTSRC, H2C_CL_OUTSRC_RF_FW_NOTIFY,
+	    H2C_FUNC_OUTSRC_RF_GET_MCCCH, 0, 0, h2c, sizeof(h2c));
 }

@@ -290,14 +290,22 @@ rtwb_dm_physts_ie_bitmap_addr(int ie_page, uint32_t *addr)
 }
 
 /*
- * rtw89_physts_parsing_init (PHY_0). The interface is never in monitor
- * mode here, so the monitor-mode IEs are not added.
+ * rtw89_physts_parsing_init (PHY_0). rtw89 runs it at DM init and again
+ * when IEEE80211_CONF_MONITOR changes (rtw89_ops_config).
  */
-static void
+void
 rtwb_dm_physts_parsing_init(struct rtwb_softc *sc)
 {
+	uint32_t monitor_mode_mu_ies = 0, monitor_mode_su_ies = 0;
 	uint32_t addr, val;
 	int i;
+
+	/* AX chips are physt_gen 0. */
+	if (sc->sc_conf_monitor) {
+		monitor_mode_mu_ies = BIT(RTW89_PHYSTS_IE09_FTR_0) |
+		    BIT(RTW89_PHYSTS_IE10_FTR_PLCP_EXT);
+		monitor_mode_su_ies = BIT(RTW89_PHYSTS_IE09_FTR_0);
+	}
 
 	/* rtw89_physts_enable_fail_report(false) */
 	rtwb_phy_write32_set(sc, R_PLCP_HISTOGRAM, B_STS_DIS_TRIG_BY_FAIL);
@@ -314,6 +322,7 @@ rtwb_dm_physts_parsing_init(struct rtwb_softc *sc)
 		val = rtwb_phy_read32(sc, addr);
 		if (i == RTW89_HE_MU || i == RTW89_VHT_MU) {
 			val |= BIT(RTW89_PHYSTS_IE13_DL_MU_DEF);
+			val |= monitor_mode_mu_ies;
 		} else if (i == RTW89_TRIG_BASE_PPDU) {
 			val |= BIT(RTW89_PHYSTS_IE13_DL_MU_DEF) |
 			    BIT(RTW89_PHYSTS_IE01_CMN_OFDM);
@@ -327,6 +336,9 @@ rtwb_dm_physts_parsing_init(struct rtwb_softc *sc)
 				val |= BIT(
 				    RTW89_PHYSTS_IE20_DBG_OFDM_FD_USER_SEG_0);
 		}
+
+		if (i == RTW89_HE_PKT || i == RTW89_VHT_PKT)
+			val |= monitor_mode_su_ies;
 
 		/* rtw89_physts_set_ie_bitmap */
 		rtwb_phy_write32_mask(sc, addr, MASKDWORD, val);
@@ -610,7 +622,7 @@ rtwb_dm_bb_cal_txpwr_ref(int16_t ref, uint16_t pwr_ofst_decrease)
  * rtw8852bx_set_txpwr_ref (PHY_0). @pwr_ofst (unit: 1/8 dBm): power of
  * path A minus power of path B.
  */
-static void
+void
 rtwb_dm_set_txpwr_ref(struct rtwb_softc *sc, int16_t pwr_ofst)
 {
 	static const uint32_t addr[RTWB_RF_PATH_NUM] = { 0x5800, 0x7800 };

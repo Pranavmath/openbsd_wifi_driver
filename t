@@ -29,11 +29,56 @@ def cmd_boot(args):
                 t.sh("ifconfig rtwb0 up && sleep 3 && ifconfig rtwb0 && "
                      "ifconfig rtwb0 down && sleep 1", timeout=60)
             t.sh("dmesg | diff /tmp/dmesg.boot - | sed -n 's/^> //p'")
+        if args.monitor:
+            monitor_test(t)
         if args.shell:
             os.system(f"ssh -i {config.SSH_KEY} -p {config.TEST_SSH_PORT} "
                       "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "
                       "-o LogLevel=ERROR root@127.0.0.1")
     return 0
+
+
+# Same channel order as linuxref.MONITOR_SCRIPT, so traces line up.
+MONITOR_CHANNELS = [36, 6, 36, 1]
+# Frames to capture per channel, and how long to wait for them.
+MONITOR_FRAMES, MONITOR_SECS = 50, 20
+
+
+def _capture(t, chan):
+    """Capture radiotap frames on rtwb0 for a bounded time; print a summary."""
+    r = t.sh(f"timeout {MONITOR_SECS} tcpdump -n -e -v -i rtwb0 "
+             f"-y IEEE802_11_RADIO -c {MONITOR_FRAMES} 2>&1", check=False,
+             capture=True, timeout=MONITOR_SECS + 30)
+    out = r.stdout.decode(errors="replace")
+    frames = [l for l in out.splitlines() if " MHz" in l or "dBm" in l]
+    ssids = sorted({l.split("ssid (", 1)[1].split(")", 1)[0]
+                    for l in out.splitlines() if "ssid (" in l})
+    print(f"   chan {chan}: {len(frames)} frames, SSIDs {ssids}")
+    for l in frames[:3]:
+        print(f"     {l[:160]}")
+    return out
+
+
+def monitor_test(t):
+    """Monitor mode, receive only: tune, capture beacons, retune, capture."""
+    t.sh("dmesg > /tmp/dmesg.boot")
+    log = []
+    print("== monitor: up on channel 1")
+    t.sh("ifconfig rtwb0 mediaopt monitor chan 1 up && sleep 2", timeout=60)
+    log.append(_capture(t, 1))
+    for c in MONITOR_CHANNELS:
+        print(f"== monitor: channel {c}")
+        t.sh(f"ifconfig rtwb0 chan {c} && ifconfig rtwb0 | grep -E 'media|chan'",
+             timeout=60)
+        log.append(_capture(t, c))
+    t.sh("ifconfig rtwb0 down && sleep 1", timeout=60)
+    print("== monitor: up directly on channel 36")
+    t.sh("ifconfig rtwb0 mediaopt monitor chan 36 up && sleep 2", timeout=60)
+    log.append(_capture(t, 36))
+    t.sh("ifconfig rtwb0 down -mediaopt monitor", timeout=60)
+    with open(os.path.join(config.RUN, "test", "monitor.log"), "w") as f:
+        f.write("\n".join(log))
+    t.sh("dmesg | diff /tmp/dmesg.boot - | sed -n 's/^> //p'")
 
 
 def cmd_trace_linux(args):
@@ -42,6 +87,8 @@ def cmd_trace_linux(args):
         script = ""
     elif args.updown:
         script = linuxref.UPDOWN_SCRIPT
+    elif args.monitor:
+        script = linuxref.MONITOR_SCRIPT
     else:
         script = linuxref.SCRIPT
     img = linuxref.build_initramfs(script=script)
@@ -115,18 +162,31 @@ def cmd_updowncmp(args):
     return 0
 
 
+def cmd_chancmp(args):
+    """Compare our last monitor trace with Linux's, write by write."""
+    from rtwbt import chancmp
+    ours = args.trace or os.path.join(config.RUN, "test", "qemu.log")
+    linux = os.path.join(config.VM, "ref", "traces", "linux-monitor.log")
+    chancmp.compare(linux, ours, args.segment, verbose=args.segment is not None)
+    return 0
+
+
 def main():
     p = argparse.ArgumentParser(prog="t")
     p.add_argument("-v", "--verbose", action="store_true",
                    help="echo VM serial consoles to stdout")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("make-base", help="install OpenBSD into vm/base.qcow2 (once)")
+    sub.add_parser("check", help="compile-check the driver on the host (seconds)")
     sub.add_parser("build", help="build the RTWB kernel in the build VM")
     sub.add_parser("build-down", help="shut down the build VM")
     b = sub.add_parser("boot", help="boot the test VM with the card and inspect it")
     b.add_argument("--stock", action="store_true", help="stock GENERIC.MP kernel from disk")
     b.add_argument("--no-card", action="store_true", help="don't pass the card through")
     b.add_argument("--trace", action="store_true", help="record MMIO trace in qemu.log")
+    b.add_argument("--monitor", action="store_true",
+                   help="monitor mode on channels 1, 36, 6, 36, 1, capturing "
+                        "beacons (receive only)")
     b.add_argument("--shell", action="store_true", help="interactive ssh before shutdown")
     b.add_argument("--updown", type=int, metavar="N", default=0,
                    help="run N scripted `ifconfig rtwb0 up/down` cycles")
@@ -136,6 +196,8 @@ def main():
                     help="only load the driver (attach path), no interface bring-up")
     tl.add_argument("--updown", action="store_true",
                     help="interface up/down cycles only (no scan, no connect)")
+    tl.add_argument("--monitor", action="store_true",
+                    help="monitor mode on channels 36, 6, 36, 1 (nothing transmitted)")
     tl.add_argument("--timeout", type=int, default=240)
     sub.add_parser("host-restore", help="give the card back to Linux rtw89")
     tc = sub.add_parser("tracecheck", help="check last test trace against Linux allowlist")
@@ -144,10 +206,18 @@ def main():
                         help="compare last `boot --updown 3` trace with Linux's")
     uc.add_argument("--cycle", type=int, help="list the differences of one cycle")
     uc.add_argument("trace", nargs="?")
+    cc = sub.add_parser("chancmp",
+                        help="compare last `boot --trace --monitor` trace "
+                             "with Linux's (vif setup, set_channel)")
+    cc.add_argument("--segment", help="list the differences of one segment "
+                    "(vif, or 0-4 for set_channel up/36/6/36/1)")
+    cc.add_argument("trace", nargs="?")
     args = p.parse_args()
 
     if args.cmd == "make-base":
         install.make_base(echo=args.verbose)
+    elif args.cmd == "check":
+        return 0 if build.check() else 1
     elif args.cmd == "build":
         build.kernel()
     elif args.cmd == "build-down":
@@ -160,6 +230,8 @@ def main():
         return cmd_tracecheck(args)
     elif args.cmd == "updowncmp":
         return cmd_updowncmp(args)
+    elif args.cmd == "chancmp":
+        return cmd_chancmp(args)
     elif args.cmd == "host-restore":
         card.to_host()
         print(f"card bound to {card.driver()}")

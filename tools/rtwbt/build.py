@@ -38,6 +38,40 @@ def down():
             daemon_kill(NAME)
 
 
+# Kernel warning flags (sys/arch/amd64/conf/Makefile.amd64, CWARNFLAGS).
+CWARNFLAGS = ["-Werror", "-Wall", "-Wpointer-arith", "-Wmissing-prototypes",
+              "-Wno-uninitialized", "-Wno-pointer-sign",
+              "-Wno-address-of-packed-member", "-Wno-constant-conversion",
+              "-Wframe-larger-than=2047", "-Wno-unused-but-set-variable",
+              "-Wno-gnu-folding-constant"]
+
+
+def check():
+    """Compile the driver sources on the host against the OpenBSD headers in
+    vm/ref/obsd (syntax and warnings only, seconds instead of a VM build)."""
+    obsd = os.path.join(config.VM, "ref", "obsd", "sys")
+    inc = os.path.join(config.VM, "hostinc")
+    machine = os.path.join(inc, "machine")
+    if not os.path.islink(machine):
+        os.makedirs(inc, exist_ok=True)
+        os.symlink(os.path.join(obsd, "arch", "amd64", "include"), machine)
+    # config(8) generates the pseudo-device counts; GENERIC has bpfilter.
+    with open(os.path.join(inc, "bpfilter.h"), "w") as f:
+        f.write("#define NBPFILTER 1\n")
+    drv = os.path.join(config.ROOT, "sys", "dev", "pci")
+    srcs = sorted(os.path.join(drv, f) for f in os.listdir(drv)
+                  if f.endswith(".c") and "rtwb" in f)
+    ok = True
+    for src in srcs:
+        r = subprocess.run(["clang", "-fsyntax-only", "-std=gnu99", "-nostdinc",
+                            "-ffreestanding", "-D_KERNEL", "-DRTWB_DEBUG",
+                            "-I", inc, "-I", os.path.join(config.ROOT, "sys"),
+                            "-I", obsd] + CWARNFLAGS + [src])
+        ok = ok and r.returncode == 0
+    print("check: OK" if ok else "check: FAILED")
+    return ok
+
+
 def kernel():
     """Sync sources, build the RTWB kernel, copy it to vm/tftp-test/bsd."""
     up()

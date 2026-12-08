@@ -275,6 +275,34 @@ multi-line macros and implicitly numbered enums.
 - Next: PHY (BB/RF tables, gain, TX power unit), BTC/DM/RFK, interrupts
   and RX/C2H, then net80211 attach and scanning.
 
+### M2 status (2026-12-07): receive works
+
+- Full bring-up port: PHY tables, coex init, DM init, RFK (DACK/RCK/
+  RX DCK/IQK/DPK/TSSI), interface up/down, MSI interrupts, RX/RPQ rings,
+  C2H dispatch (every init H2C that requests an ack is acked, ret 0),
+  vif setup, set_channel on 2.4 and 5 GHz, per-channel TX power
+  registers.
+- Monitor mode on hardware: beacons and data from Stanford, eduroam,
+  Stanford Visitor and others on ch1/6/36/149..., with radiotap
+  rate/channel/RSSI. Stress test of channel switches plus up/down is
+  clean.
+- TX power registers (byrate, limits, RU limits, txpwr_diff) are
+  identical to Linux's on every channel compared (regulatory domain WW,
+  same as Linux in the VM).
+- Before anything transmits:
+  1. ACPI SAR. The laptop's ACPI (\_SB_.PC00.RP03.PXSX RWRD/RWSI/RWGS)
+     caps TX at 19 dBm (2.4 GHz) / 15 dBm (5 GHz) under bare-metal
+     Linux. Port rtw89's ACPI SAR path. Inject the same methods into the
+     test VMs (tools/rtwbt/sarssdt.py) so the Linux reference applies
+     them too.
+  2. Channel list and passive flags derived from the source
+     (cfg80211/rtw89 regulatory), not from memory.
+  3. TSSI alignment (`_tssi_alimentk`): rtw89 runs it on every channel
+     switch and it sends PMAC test packets, so it was deferred while
+     the driver was receive-only.
+  4. Coex BT-report handling (the firmware reports BT on; we still treat
+     BT as off).
+
 ## 7. Risks and open questions
 
 - **VFIO quirks**: some Realtek PCIe devices misbehave after reset in

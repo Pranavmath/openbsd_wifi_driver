@@ -1999,6 +1999,66 @@ rtwb_coex_ntfy_wl_rfk(struct rtwb_softc *sc, uint8_t phy_map, uint8_t type,
 	rtwb_coex_run(sc, BTC_RSN_NTFY_WL_RFK);
 }
 
+/*
+ * rtw89_btc_ntfy_switch_band. Without DBCC this only counts and reruns
+ * the coex mechanism.
+ */
+void
+rtwb_coex_ntfy_switch_band(struct rtwb_softc *sc, uint8_t band)
+{
+	rtwb_coex_run(sc, BTC_RSN_NTFY_SWBAND);
+}
+
+/*
+ * rtw89_btc_ntfy_role_info and _ntfy_role_info for the states of an
+ * interface without a link: BTC_ROLE_START and BTC_ROLE_STOP record the
+ * role and return without running coex.
+ */
+void
+rtwb_coex_ntfy_role_info(struct rtwb_softc *sc, uint8_t state)
+{
+	const struct rtwb_vif *vif = &sc->sc_vif;
+	const struct rtwb_chan *chan = &sc->sc_chan;
+	struct rtwb_btc_wl_link_info *r;
+
+	if (vif->wifi_role >= RTW89_WIFI_ROLE_MLME_MAX ||
+	    vif->port >= nitems(sc->sc_btc.wl.rlink_info))
+		return;
+	if (state != BTC_ROLE_START && state != BTC_ROLE_STOP)
+		return;
+
+	r = &sc->sc_btc.wl.rlink_info[vif->port];
+	memset(r, 0, sizeof(*r));
+	r->role = vif->wifi_role;
+	r->phy = vif->phy_idx;
+	r->pid = vif->port;
+	r->band = chan->band_type;
+	r->ch = chan->channel;
+	r->bw = chan->band_width;
+	r->connected = MLME_NO_LINK;
+	r->active = state == BTC_ROLE_START;
+}
+
+/* rtw89_btc_ntfy_conn_rfk */
+void
+rtwb_coex_ntfy_conn_rfk(struct rtwb_softc *sc, int state)
+{
+	sc->sc_btc.wl.rfk_info.con_rfk = state;
+}
+
+/*
+ * rtw89_btc_ntfy_preserve_bt_time: give BT airtime between calibrations
+ * while it streams A2DP. rtw89 also learns of A2DP from BT info reports,
+ * which are not parsed here; the scoreboard bit is the same state.
+ */
+void
+rtwb_coex_ntfy_preserve_bt_time(struct rtwb_softc *sc, uint32_t ms)
+{
+	if (!sc->sc_btc.bt0.a2dp_exist)
+		return;
+	delay(ms * 1000);
+}
+
 /* rtw89_btc_phymap */
 uint8_t
 rtwb_coex_phymap(struct rtwb_softc *sc, int phy_idx, uint8_t paths)

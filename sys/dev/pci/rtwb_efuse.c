@@ -41,10 +41,6 @@
  * Layout of the 8852B logical efuse map (struct rtw8852bx_efuse).
  * Only the fields this driver uses are named.
  */
-#define TSSI_CCK_CH_GROUP_NUM		6
-#define TSSI_MCS_2G_CH_GROUP_NUM	5
-#define TSSI_MCS_5G_CH_GROUP_NUM	14
-
 struct rtwb_efuse_tssi_offset {
 	uint8_t	cck_tssi[TSSI_CCK_CH_GROUP_NUM];
 	uint8_t	bw40_tssi[TSSI_MCS_2G_CH_GROUP_NUM];
@@ -300,7 +296,30 @@ rtwb_efuse_parse_gain_offset(struct rtwb_softc *sc,
 	gain->offset_valid = valid;
 }
 
-/* __rtw8852bx_read_efuse (TSSI offsets are not parsed yet) */
+/* rtw8852bx_efuse_parsing_tssi */
+static void
+rtwb_efuse_parse_tssi(struct rtwb_softc *sc, const struct rtwb_efuse_map *map)
+{
+	struct rtwb_tssi_info *tssi = &sc->sc_rfk.tssi;
+	const struct rtwb_efuse_tssi_offset *ofst[] = {
+		&map->path_a_tssi, &map->path_b_tssi
+	};
+	int i;
+
+	tssi->thermal[RF_PATH_A] = map->path_a_therm;
+	tssi->thermal[RF_PATH_B] = map->path_b_therm;
+
+	for (i = 0; i < RTWB_RF_PATH_NUM; i++) {
+		memcpy(tssi->tssi_cck[i], ofst[i]->cck_tssi,
+		    sizeof(ofst[i]->cck_tssi));
+		memcpy(tssi->tssi_mcs[i], ofst[i]->bw40_tssi,
+		    sizeof(ofst[i]->bw40_tssi));
+		memcpy(tssi->tssi_mcs[i] + TSSI_MCS_2G_CH_GROUP_NUM,
+		    ofst[i]->bw40_1s_tssi_5g, sizeof(ofst[i]->bw40_1s_tssi_5g));
+	}
+}
+
+/* __rtw8852bx_read_efuse */
 static void
 rtwb_efuse_parse_log_map(struct rtwb_softc *sc)
 {
@@ -309,10 +328,40 @@ rtwb_efuse_parse_log_map(struct rtwb_softc *sc)
 
 	ef->country_code[0] = map->country_code[0];
 	ef->country_code[1] = map->country_code[1];
+	rtwb_efuse_parse_tssi(sc, map);
 	rtwb_efuse_parse_gain_offset(sc, map);
 	memcpy(ef->addr, map->mac_addr, ETHER_ADDR_LEN);
 	ef->rfe_type = map->rfe_type;
 	ef->xtal_cap = map->xtal_k;
+}
+
+/* rtw8852bx_phycap_parsing_tssi */
+static void
+rtwb_efuse_parse_tssi_trim(struct rtwb_softc *sc)
+{
+	/* Addresses are in decreasing order. */
+	static const uint32_t tssi_trim_addr[RTWB_RF_PATH_NUM] = {
+		0x5D6, 0x5AB
+	};
+	struct rtwb_tssi_info *tssi = &sc->sc_rfk.tssi;
+	const uint8_t *phycap_map = sc->sc_efuse.phycap_map;
+	uint32_t ofst;
+	int i, j, pg = 0;
+
+	for (i = 0; i < RTWB_RF_PATH_NUM; i++) {
+		for (j = 0; j < TSSI_TRIM_CH_GROUP_NUM; j++) {
+			ofst = tssi_trim_addr[i] - RTWB_PHYCAP_ADDR - j;
+			tssi->tssi_trim[i][j] = phycap_map[ofst];
+			if (phycap_map[ofst] != 0xff)
+				pg = 1;
+		}
+	}
+
+	if (!pg) {
+		memset(tssi->tssi_trim, 0, sizeof(tssi->tssi_trim));
+		DPRINTF(("%s: [TSSI][TRIM] no PG, set all trim info to 0\n",
+		    DEVNAME(sc)));
+	}
 }
 
 /* rtw8852bx_phycap_parsing_thermal_trim */
@@ -437,7 +486,7 @@ rtwb_efuse_parse(struct rtwb_softc *sc)
 	if (ef->phycap_map[RTWB_PWR_K_CHK_OFFSET - RTWB_PHYCAP_ADDR] ==
 	    RTWB_PWR_K_CHK_VALUE)
 		ef->power_k_valid = 1;
-	/* rtw8852bx_phycap_parsing_tssi is not ported yet. */
+	rtwb_efuse_parse_tssi_trim(sc);
 	rtwb_efuse_parse_thermal_trim(sc);
 	rtwb_efuse_parse_pa_bias_trim(sc);
 	rtwb_efuse_parse_gain_comp(sc);

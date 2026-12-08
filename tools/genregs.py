@@ -16,15 +16,15 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, "vm", "ref", "linux", "drivers", "net", "wireless",
                    "realtek", "rtw89")
 HEADERS = ["reg.h", "pci.h", "mac.h", "txrx.h", "fw.h", "core.h", "phy.h",
-           "efuse.h", "rtw8852b_common.h", "rtw8852b.h", "coex.h", "coex.c"]
+           "efuse.h", "cam.h", "rtw8852b_common.h", "rtw8852b.h", "coex.h", "coex.c"]
 DRV = os.path.join(ROOT, "sys", "dev", "pci")
 OUT = os.path.join(DRV, "if_rtwbreg.h")
 
-TOKEN = re.compile(r"\b[A-Z][A-Z0-9_]{2,}\b")
-DEFINE = re.compile(r"^#define\s+([A-Z][A-Z0-9_]+)\s+(.+?)\s*$")
+TOKEN = re.compile(r"\b(?:__)?[A-Z][A-Z0-9_]{2,}\b")
+DEFINE = re.compile(r"^#define\s+((?:__)?[A-Z][A-Z0-9_]+)\s+(.+?)\s*$")
 # Enumerators with explicit values ("\tXTAL_SI_CV = 0x41,") become #defines.
-ENUMVAL = re.compile(r"^\s+([A-Z][A-Z0-9_]+)\s*=\s*([^,/]+?)\s*(?:,|/|$)")
-ENUMIMPL = re.compile(r"^\s+([A-Z][A-Z0-9_]+)\s*(?:,|/|$)")
+ENUMVAL = re.compile(r"^\s+((?:__)?[A-Z][A-Z0-9_]+)\s*=\s*([^,/]+?)\s*(?:,|/|$)")
+ENUMIMPL = re.compile(r"^\s+((?:__)?[A-Z][A-Z0-9_]+)\s*(?:,|/|$)")
 # Function-like macros and things we provide ourselves.
 PROVIDED = {"BIT", "GENMASK", "BIT_ULL", "GENMASK_ULL"}
 
