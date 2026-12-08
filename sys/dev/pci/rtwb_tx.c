@@ -361,6 +361,7 @@ rtwb_tx(struct rtwb_softc *sc, struct mbuf *m, struct ieee80211_node *ni)
 	struct rtwb_tx_desc_info desc;
 	int error;
 
+	rtwb_traffic_stats_accu(sc, m, 1);
 	rtwb_core_tx_update_desc_info(sc, &desc, m, ni);
 	if ((error = rtwb_pci_tx_write(sc, m, ni, &desc)) != 0) {
 		printf("%s: failed to transmit skb to HCI\n", DEVNAME(sc));

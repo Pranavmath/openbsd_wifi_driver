@@ -386,27 +386,38 @@ then a light `./t bench` (~5 min, one round of each driver). Also `--scan 2`/`sc
 `--monitor`/`chancmp`, `--updown 3`/`updowncmp` for regressions.
 
 **Next:**
-1. Port rtw89's 2 s `track_work` (only SAR tracking is ported): traffic
-   stats, RA update, DIG, CFO tracking, env monitor/stat track, RFK
-   track (8852B DPK/TSSI thermal tracking), EDCCA, coex WL status,
-   interrupt-mitigation recalc, beacon track. Without it, long-running
-   links get no thermal recalibration or gain/CFO tracking. Port each
-   piece verbatim and check it against the Linux connect trace (the
-   20 s ping phase holds ~10 iterations).
+1. Continue porting rtw89's 2 s `track_work`. Done (step 1a): traffic
+   stats + TP offload (FW_OFLD 0x20), interrupt-mitigation recalc on
+   traffic-level change, periodic RA update, SAR; plus the beacon filter
+   (FW_OFLD 0x1e at assoc/disassoc) and per-beacon RSSI offload (0x1f).
+   The firmware rejects 0x1f/0x20 with ret 4 unless the beacon filter is
+   on: check C2H done-ack return codes, not just H2C counts (Linux's
+   are in the connect-h2c console's c2h kprobe lines). Remaining, in
+   rtw89 order: 1b coex WL status (btc_ntfy_wl_sta, on traffic-level
+   change), 2 phy_stat_track/env_monitor/DIG, 3 RFK track (8852B DPK
+   thermal), 4 CFO track (XTAL SI writes are invisible to the MMIO
+   allowlist: decode and compare against Linux exactly), 5 EDCCA, beacon
+   track. Port each verbatim and check it against the Linux connect
+   trace (the 20 s ping phase holds ~10 iterations).
 2. 40/80 MHz: rtwb advertises VHT (80 MHz implied) and SGI80 but tunes
    20 MHz and marks no channel 40/80-capable, so net80211 negotiates
    20 MHz. That is safe, but wide home networks run at 20 MHz. Port the
    bandwidth paths of set_channel and mark channels, or drop SGI80.
 3. M5 (WPA2-PSK, hardware CCMP via rtw89 sec_cam), then M6.
 
+**Beacon loss:** the firmware reports 60 missed beacons (BCNFLTR_RPT);
+rtwb sends a directed probe as iwx/iwm do, and net80211's management
+timer (now driven by `rtwb_watchdog`; before 2026-12-08 there was no
+if_watchdog, so a lost auth/assoc frame hung the join forever) drops to
+SCAN if the AP is gone.
+
 **Tooling debt:** `tools/genregs.py` no longer reproduces the committed
 `if_rtwbreg.h` (earlier hand fixes, e.g. RTW89_COEX_BT_DEVINFO_WORK_PERIOD
 in seconds, and macros only referenced through other macros are dropped).
 Add new definitions by hand until it is fixed.
 
-**Not ported yet** (Linux does these, we don't): track_work (above),
-LPS/IPS power save, beacon filter + RSSI offload (FW_OFLD 0x1e/0x1f), TP
-offload, LED, mac80211 default-WMM EDCA at disconnect, USR_EDCA, HE
+**Not ported yet** (Linux does these, we don't): the rest of
+track_work (above), LPS/IPS power save, LED, mac80211 default-WMM EDCA at disconnect, USR_EDCA, HE
 (net80211 has no 11ax), cfg80211 beacon hints, HT/VHT IEs in probe
 requests, BAR on TX failure. Coex runs; its BT-enabled state depends on
 how many BT scoreboard C2Hs arrive before radio-off (same logic as rtw89).

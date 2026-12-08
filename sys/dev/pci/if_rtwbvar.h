@@ -1122,6 +1122,25 @@ struct rtwb_txpwr_info {
 };
 
 /* What the driver has received, for debugging (no rtw89 counterpart). */
+/*
+ * Unicast data traffic (struct rtw89_traffic_stats, the fields the DM
+ * code reads), counted per 2 s track period. rtw89 keeps one for the
+ * device and one per vif; with a single station vif they see the same
+ * frames, so rtwb keeps one.
+ */
+struct rtwb_traffic_stats {
+	uint64_t	tx_unicast;	/* bytes in this period */
+	uint64_t	rx_unicast;
+	uint32_t	tx_cnt;		/* frames in this period */
+	uint32_t	rx_cnt;
+	unsigned long	tx_ewma_tp;	/* DECLARE_EWMA(tp, 10, 2) */
+	unsigned long	rx_ewma_tp;
+	uint32_t	tx_throughput;	/* Mbps, averaged */
+	uint32_t	rx_throughput;
+	uint8_t		tx_tfc_lv;	/* RTW89_TFC_* */
+	uint8_t		rx_tfc_lv;
+};
+
 struct rtwb_stats {
 	uint32_t	intr;
 	uint32_t	rx_wifi;	/* 802.11 frames */
@@ -1249,6 +1268,7 @@ struct rtwb_softc {
 				    struct ieee80211_rxinfo *, int);
 
 	struct rtwb_stats	sc_stats;
+	struct rtwb_traffic_stats sc_tfc;
 
 	uint8_t			sc_cv;		/* chip cut version */
 	uint8_t			sc_acv;		/* analog cut version */
@@ -1598,6 +1618,9 @@ int	rtwb_fw_h2c_scan_list_offload(struct rtwb_softc *,
 int	rtwb_fw_h2c_scan_offload(struct rtwb_softc *, int);
 int	rtwb_fw_h2c_assoc_cmac_tbl(struct rtwb_softc *);
 int	rtwb_fw_h2c_ra(struct rtwb_softc *, const struct rtwb_ra_info *, int);
+int	rtwb_fw_h2c_set_bcn_fltr_cfg(struct rtwb_softc *, int);
+int	rtwb_fw_h2c_tp_offload(struct rtwb_softc *);
+int	rtwb_fw_h2c_rssi_offload(struct rtwb_softc *, uint8_t, uint8_t);
 int	rtwb_fw_h2c_set_edca(struct rtwb_softc *, uint8_t, uint32_t);
 int	rtwb_fw_h2c_ba_cam(struct rtwb_softc *, int, uint8_t, uint16_t,
 	    uint16_t);
@@ -1626,6 +1649,7 @@ int	rtwb_phy_init_rf_reg(struct rtwb_softc *);
 int	rtwb_phy_init_rf_nctl(struct rtwb_softc *);
 int	rtwb_sta_has_beamformer_cap(const struct rtwb_sta *);
 void	rtwb_phy_ra_assoc(struct rtwb_softc *);
+void	rtwb_phy_ra_update(struct rtwb_softc *);
 void	rtwb_phy_ra_recalc_agg_limit(struct rtwb_softc *);
 void	rtwb_phy_c2h_ra_rpt(struct rtwb_softc *, const uint8_t *, uint32_t);
 
@@ -1691,6 +1715,7 @@ void	rtwb_regd_task(void *);
 void	rtwb_sar_init(struct rtwb_softc *);
 int8_t	rtwb_sar_query(struct rtwb_softc *, const struct rtwb_sar_parm *);
 int	rtwb_sar_track(struct rtwb_softc *);
+void	rtwb_traffic_stats_accu(struct rtwb_softc *, struct mbuf *, int);
 
 /* rtwb_efuse.c */
 int	rtwb_efuse_read_fw_secure(struct rtwb_softc *);

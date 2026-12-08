@@ -1056,6 +1056,27 @@ rtwb_phy_ra_recalc_agg_limit(struct rtwb_softc *sc)
 	    B_AX_RA_TRY_RATE_AGG_LMT_MASK, agg_num);
 }
 
+/*
+ * rtw89_phy_ra_update (rtw89_phy_ra_update_sta with
+ * IEEE80211_RC_SUPP_RATES_CHANGED), every track period: rebuild the RA
+ * parameters, which follow the RSSI, and hand them to the firmware.
+ * mac80211 iterates the stations it has added to the driver; the AP
+ * gets its rate parameters at association, so rtwb starts then.
+ */
+void
+rtwb_phy_ra_update(struct rtwb_softc *sc)
+{
+	struct rtwb_sta *sta = &sc->sc_sta;
+	struct rtwb_ra_info *ra = &sta->ra;
+
+	if (!sta->assoc)
+		return;
+
+	rtwb_phy_ra_sta_update(sc, 0);
+	ra->upd_mask = 1;
+	rtwb_fw_h2c_ra(sc, ra, 0);
+}
+
 /* rtw89_phy_ra_assoc */
 void
 rtwb_phy_ra_assoc(struct rtwb_softc *sc)

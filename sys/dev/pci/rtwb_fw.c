@@ -724,12 +724,17 @@ rtwb_fw_h2c_send(struct rtwb_softc *sc, uint8_t cat, uint8_t class,
 	uint8_t *buf;
 	size_t buflen = H2C_HEADER_LEN + len;
 	uint32_t hdr0, hdr1;
-	int error;
+	int error, s;
 
 	buf = malloc(buflen, M_DEVBUF, M_NOWAIT);
 	if (buf == NULL)
 		return ENOMEM;
 
+	/*
+	 * The RX path sends commands too (rtwb_fw_h2c_rssi_offload), so
+	 * the sequence number and the ring are only touched at IPL_NET.
+	 */
+	s = splnet();
 	if (sc->sc_h2c_seq % 4 == 0)
 		rack = 1;
 	hdr0 = FIELD_PREP(H2C_HDR_DEL_TYPE, FWCMD_TYPE_H2C) |
@@ -751,6 +756,7 @@ rtwb_fw_h2c_send(struct rtwb_softc *sc, uint8_t cat, uint8_t class,
 		rtwb_fw_dump_msg(sc, "h2c", buf, buflen);
 		error = rtwb_pci_h2c_tx(sc, buf, buflen, 0);
 	}
+	splx(s);
 	if (error)
 		printf("%s: failed to send H2C %u/%u/%u (%d)\n", DEVNAME(sc),
 		    cat, class, func, error);
@@ -1372,6 +1378,42 @@ rtwb_fw_log_dump(struct rtwb_softc *sc, const uint8_t *buf, uint32_t len)
 	printf("%s: C2H log: %.*s\n", DEVNAME(sc), (int)len, buf);
 }
 
+/*
+ * rtw89_mac_c2h_bcn_fltr_rpt. Of the reports, only beacon loss leads to
+ * action; signal reports feed mac80211's CQM, which net80211 lacks. On
+ * beacon loss mac80211 probes the AP (ieee80211_beacon_loss); rtwb does
+ * what OpenBSD drivers do on a firmware beacon miss: send a directed
+ * probe request, after which net80211's management timer moves to SCAN
+ * unless the AP answers. Then the filter is set up again, as in rtw89.
+ */
+static void
+rtwb_mac_c2h_bcn_fltr_rpt(struct rtwb_softc *sc, const uint8_t *buf,
+    uint32_t len)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	uint32_t w2;
+
+	if (len < RTW89_C2H_HEADER_LEN + 4)
+		return;
+	w2 = lemtoh32((const uint32_t *)(buf + RTW89_C2H_HEADER_LEN));
+	if (!sc->sc_sta.assoc ||
+	    FIELD_GET(RTW89_C2H_MAC_BCNFLTR_RPT_W2_MACID, w2) !=
+	    sc->sc_vif.mac_id ||
+	    FIELD_GET(RTW89_C2H_MAC_BCNFLTR_RPT_W2_TYPE, w2) !=
+	    RTW89_BCN_FLTR_BEACON_LOSS)
+		return;
+
+	if (ic->ic_state == IEEE80211_S_RUN && ic->ic_mgt_timer == 0) {
+		if (ic->ic_if.if_flags & IFF_DEBUG)
+			printf("%s: receiving no beacons from %s; checking if "
+			    "this AP is still responding to probe requests\n",
+			    DEVNAME(sc), ether_sprintf(ic->ic_bss->ni_macaddr));
+		IEEE80211_SEND_MGMT(ic, ic->ic_bss,
+		    IEEE80211_FC0_SUBTYPE_PROBE_REQ, 0);
+	}
+	rtwb_fw_h2c_set_bcn_fltr_cfg(sc, 1);
+}
+
 /* rtw89_mac_c2h_handle, for the handlers ported so far. */
 static void
 rtwb_mac_c2h_handle(struct rtwb_softc *sc, const uint8_t *buf, uint32_t len,
@@ -1403,6 +1445,9 @@ rtwb_mac_c2h_handle(struct rtwb_softc *sc, const uint8_t *buf, uint32_t len,
 			return;
 		case RTW89_MAC_C2H_FUNC_MACID_PAUSE:
 			return;		/* rtw89_mac_c2h_macid_pause is empty */
+		case RTW89_MAC_C2H_FUNC_BCNFLTR_RPT:
+			rtwb_mac_c2h_bcn_fltr_rpt(sc, buf, len);
+			return;
 		}
 		break;
 	case RTW89_MAC_C2H_CLASS_FWDBG:
@@ -1847,6 +1892,79 @@ rtwb_fw_h2c_ra(struct rtwb_softc *sc, const struct rtwb_ra_info *ra, int csi)
 
 	return rtwb_fw_h2c_send(sc, H2C_CAT_OUTSRC, H2C_CL_OUTSRC_RA,
 	    H2C_FUNC_OUTSRC_RA_MACIDCFG, 0, 0, h2c, sizeof(h2c));
+}
+
+/* rtw89_fw_h2c_tp_offload: the link's throughput, every track period. */
+int
+rtwb_fw_h2c_tp_offload(struct rtwb_softc *sc)
+{
+	struct rtwb_traffic_stats *stats = &sc->sc_tfc;
+	uint32_t h2c;
+
+	if (sc->sc_vif.net_type != RTW89_NET_TYPE_INFRA)
+		return EINVAL;
+
+	h2c = htole32(FIELD_PREP(RTW89_H2C_OFLD_W0_MAC_ID, sc->sc_vif.mac_id) |
+	    FIELD_PREP(RTW89_H2C_OFLD_W0_TX_TP, stats->tx_throughput) |
+	    FIELD_PREP(RTW89_H2C_OFLD_W0_RX_TP, stats->rx_throughput));
+
+	return rtwb_fw_h2c_send(sc, H2C_CAT_MAC, H2C_CL_MAC_FW_OFLD,
+	    H2C_FUNC_OFLD_TP, 0, 1, &h2c, sizeof(h2c));
+}
+
+/*
+ * rtw89_fw_h2c_set_bcn_fltr_cfg: have the firmware watch our AP's
+ * beacons (connect) or stop (!connect). It reports beacon loss after
+ * RTW89_BCN_LOSS_CNT missed beacons (firmware 0.29.29.15 and later has
+ * RTW89_FW_FEATURE_BEACON_LOSS_COUNT_V1, a 7-bit count), and the signal
+ * against mac80211's default CQM threshold. The firmware rejects RSSI
+ * and throughput offloads while this is off.
+ */
+int
+rtwb_fw_h2c_set_bcn_fltr_cfg(struct rtwb_softc *sc, int connect)
+{
+	uint32_t h2c;
+	uint8_t cnt = RTW89_BCN_LOSS_CNT;
+
+	if (sc->sc_vif.net_type != RTW89_NET_TYPE_INFRA)
+		return EINVAL;
+
+	connect = !!connect;
+	h2c = htole32(FIELD_PREP(RTW89_H2C_BCNFLTR_W0_MON_RSSI, connect) |
+	    FIELD_PREP(RTW89_H2C_BCNFLTR_W0_MON_BCN, connect) |
+	    FIELD_PREP(RTW89_H2C_BCNFLTR_W0_MON_EN, connect) |
+	    FIELD_PREP(RTW89_H2C_BCNFLTR_W0_MODE,
+	    RTW89_BCN_FLTR_OFFLOAD_MODE_DEFAULT) |
+	    FIELD_PREP(RTW89_H2C_BCNFLTR_W0_BCN_LOSS_CNT_H3, cnt >> 4) |
+	    FIELD_PREP(RTW89_H2C_BCNFLTR_W0_BCN_LOSS_CNT_L4, cnt & 0xf) |
+	    FIELD_PREP(RTW89_H2C_BCNFLTR_W0_RSSI_HYST, RTW89_DEFAULT_CQM_HYST) |
+	    FIELD_PREP(RTW89_H2C_BCNFLTR_W0_RSSI_THRESHOLD,
+	    RTW89_DEFAULT_CQM_THOLD + MAX_RSSI) |
+	    FIELD_PREP(RTW89_H2C_BCNFLTR_W0_MAC_ID, sc->sc_vif.mac_id));
+
+	return rtwb_fw_h2c_send(sc, H2C_CAT_MAC, H2C_CL_MAC_FW_OFLD,
+	    H2C_FUNC_CFG_BCNFLTR, 0, 1, &h2c, sizeof(h2c));
+}
+
+/*
+ * rtw89_fw_h2c_rssi_offload: the signal of a beacon from our AP, sent
+ * from the RX path for each one (firmware 0.29.29.7 and later has
+ * RTW89_FW_FEATURE_BEACON_FILTER). rssi_avg is the PHY status' value,
+ * in RSSI_FACTOR units.
+ */
+int
+rtwb_fw_h2c_rssi_offload(struct rtwb_softc *sc, uint8_t mac_id,
+    uint8_t rssi_avg)
+{
+	uint32_t h2c[2];
+
+	h2c[0] = htole32(FIELD_PREP(RTW89_H2C_OFLD_RSSI_W0_MACID, mac_id) |
+	    FIELD_PREP(RTW89_H2C_OFLD_RSSI_W0_NUM, 1));
+	h2c[1] = htole32(FIELD_PREP(RTW89_H2C_OFLD_RSSI_W1_VAL,
+	    (uint8_t)(rssi_avg >> RSSI_FACTOR)));
+
+	return rtwb_fw_h2c_send(sc, H2C_CAT_MAC, H2C_CL_MAC_FW_OFLD,
+	    H2C_FUNC_OFLD_RSSI, 0, 1, h2c, sizeof(h2c));
 }
 
 /* rtw89_fw_h2c_set_edca: one access category's parameters (USR_EDCA). */

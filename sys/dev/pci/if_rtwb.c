@@ -54,6 +54,7 @@ void	rtwb_attach(struct device *, struct device *, void *);
 void	rtwb_attachhook(struct device *);
 void	rtwb_ifattach(struct rtwb_softc *);
 int	rtwb_ioctl(struct ifnet *, u_long, caddr_t);
+void	rtwb_watchdog(struct ifnet *);
 int	rtwb_media_change(struct ifnet *);
 int	rtwb_init(struct ifnet *);
 void	rtwb_stop(struct ifnet *);
@@ -311,6 +312,7 @@ rtwb_ifattach(struct rtwb_softc *sc)
 	ifp->if_flags = IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST;
 	ifp->if_ioctl = rtwb_ioctl;
 	ifp->if_start = rtwb_start;
+	ifp->if_watchdog = rtwb_watchdog;
 	memcpy(ifp->if_xname, DEVNAME(sc), IFNAMSIZ);
 
 	if_attach(ifp);
@@ -328,6 +330,18 @@ rtwb_ifattach(struct rtwb_softc *sc)
 	ic->ic_ampdu_tx_stop = rtwb_ampdu_tx_stop;
 	ieee80211_media_init(ifp, rtwb_media_change, ieee80211_media_status);
 	sc->sc_flags |= RTWB_F_ATTACHED;
+}
+
+/*
+ * net80211's management timer: authentication and association time out
+ * into SCAN, as do directed probes after beacon loss. mac80211 runs
+ * these timers itself; rtw89 has no TX watchdog of its own.
+ */
+void
+rtwb_watchdog(struct ifnet *ifp)
+{
+	ifp->if_timer = 0;
+	ieee80211_watchdog(ifp);
 }
 
 int
@@ -741,6 +755,7 @@ rtwb_core_sta_link_assoc(struct rtwb_softc *sc, struct ieee80211_node *ni)
 	rtwb_coex_ntfy_role_info(sc, BTC_ROLE_MSTS_STA_CONN_END);
 	if ((error = rtwb_fw_h2c_general_pkt(sc, ni)) != 0)
 		return error;
+	rtwb_fw_h2c_set_bcn_fltr_cfg(sc, 1);
 	rtwb_dm_dig_resume(sc, 0);
 	sc->sc_sta.assoc = 1;
 	return 0;
@@ -779,8 +794,8 @@ rtwb_bss_assoc(struct rtwb_softc *sc)
  * ASSOC: authenticated, associating; RUN), as mac80211 does when it
  * disconnects: flush the station's frames (rtw89_ops_flush with drop),
  * end its Block Ack sessions (IEEE80211_AMPDU_RX_STOP, _TX_STOP_FLUSH),
- * take it down from associated (rtw89_core_sta_link_disassoc; rtwb
- * never enables the beacon filter), authenticated
+ * take it down from associated (rtw89_core_sta_link_disassoc),
+ * authenticated
  * (rtw89_core_sta_link_disconnect) and existing
  * (rtw89_core_sta_link_remove), then clear the BSSID.
  *
@@ -802,6 +817,7 @@ rtwb_bss_leave(struct rtwb_softc *sc, enum ieee80211_state ostate)
 			sta->ampdu_map = 0;
 			rtwb_phy_ra_recalc_agg_limit(sc);
 		}
+		rtwb_fw_h2c_set_bcn_fltr_cfg(sc, 0);
 		sta->assoc = 0;
 	}
 	if (ostate >= IEEE80211_S_ASSOC) {
@@ -1176,6 +1192,91 @@ rtwb_print_link_stats(struct rtwb_softc *sc)
 #endif
 }
 
+/*
+ * rtw89_traffic_stats_accu: count a unicast data frame, as mac80211
+ * hands it over (802.11 header included; on receive, FCS included).
+ * rtw89 keeps device and per-interface statistics; with one interface
+ * they count the same frames, so rtwb keeps one set.
+ */
+void
+rtwb_traffic_stats_accu(struct rtwb_softc *sc, struct mbuf *m, int tx)
+{
+	struct rtwb_traffic_stats *stats = &sc->sc_tfc;
+	const struct ieee80211_frame *wh;
+
+	if (m->m_len < sizeof(*wh))
+		return;
+	wh = mtod(m, const struct ieee80211_frame *);
+	if ((wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) !=
+	    IEEE80211_FC0_TYPE_DATA || IEEE80211_IS_MULTICAST(wh->i_addr1))
+		return;
+
+	if (tx) {
+		stats->tx_cnt++;
+		stats->tx_unicast += m->m_pkthdr.len;
+	} else {
+		stats->rx_cnt++;
+		stats->rx_unicast += m->m_pkthdr.len;
+	}
+}
+
+/* rtw89_get_traffic_level for RTW89_TFC_INTERVAL_2SEC */
+static uint8_t
+rtwb_traffic_level(uint32_t throughput, uint32_t cnt)
+{
+	if (cnt < 100)
+		return RTW89_TFC_IDLE;
+	if (throughput > 50)
+		return RTW89_TFC_HIGH;
+	if (throughput > 10)
+		return RTW89_TFC_MID;
+	if (throughput > 2)
+		return RTW89_TFC_LOW;
+	return RTW89_TFC_ULTRA_LOW;
+}
+
+/*
+ * ewma_tp_add of DECLARE_EWMA(tp, 10, 2): fixed point with 10 fraction
+ * bits, each sample weighted 1/2; the first sample seeds the average.
+ */
+static uint32_t
+rtwb_ewma_tp_add(unsigned long *avg, uint32_t val)
+{
+	if (*avg == 0)
+		*avg = (unsigned long)val << 10;
+	else
+		*avg = (*avg + ((unsigned long)val << 10)) >> 1;
+	return *avg >> 10;
+}
+
+/*
+ * rtw89_traffic_stats_calc for RTW89_TFC_INTERVAL_2SEC: the period's
+ * throughput (bytes >> 18 is Mbps over two seconds) and traffic levels.
+ * Returns whether a level changed.
+ */
+static int
+rtwb_traffic_stats_calc(struct rtwb_softc *sc)
+{
+	struct rtwb_traffic_stats *stats = &sc->sc_tfc;
+	uint8_t tx_lv = stats->tx_tfc_lv, rx_lv = stats->rx_tfc_lv;
+	int s;
+
+	s = splnet();	/* the TX and RX paths count at IPL_NET */
+	stats->tx_throughput = rtwb_ewma_tp_add(&stats->tx_ewma_tp,
+	    stats->tx_unicast >> 18);
+	stats->rx_throughput = rtwb_ewma_tp_add(&stats->rx_ewma_tp,
+	    stats->rx_unicast >> 18);
+	stats->tx_tfc_lv = rtwb_traffic_level(stats->tx_throughput,
+	    stats->tx_cnt);
+	stats->rx_tfc_lv = rtwb_traffic_level(stats->rx_throughput,
+	    stats->rx_cnt);
+	stats->tx_unicast = stats->rx_unicast = 0;
+	stats->tx_cnt = stats->rx_cnt = 0;
+	splx(s);
+
+	return tx_lv != stats->tx_tfc_lv || rx_lv != stats->rx_tfc_lv;
+}
+
 void
 rtwb_track_timeout(void *arg)
 {
@@ -1186,13 +1287,17 @@ rtwb_track_timeout(void *arg)
 
 /*
  * rtw89_track_work, every RTW89_TRACK_WORK_PERIOD while the core runs.
- * Of its steps only rtw89_sar_track is ported so far.
+ * Ported so far: traffic statistics and their offload, interrupt
+ * mitigation, rate adaptation update, SAR. Not yet: coex WL status,
+ * BF monitor, beacon tracking, PHY statistics, environment monitor,
+ * DIG, RF calibration tracking, CFO, EDCCA. LPS is never enabled.
  */
 void
 rtwb_track_task(void *arg)
 {
 	struct rtwb_softc *sc = arg;
 	struct ieee80211com *ic = &sc->sc_ic;
+	int tfc_changed;
 
 	rw_enter_write(&sc->sc_ioctl_rwl);
 	if (!(sc->sc_flags & RTWB_F_RUNNING))
@@ -1200,9 +1305,16 @@ rtwb_track_task(void *arg)
 
 	timeout_add_sec(&sc->sc_track_to, RTWB_TRACK_WORK_PERIOD);
 
+	/* rtw89_traffic_stats_track */
+	tfc_changed = rtwb_traffic_stats_calc(sc);
+	rtwb_fw_h2c_tp_offload(sc);
+
 	if (ic->ic_state == IEEE80211_S_SCAN)	/* rtwdev->scanning */
 		goto out;
 
+	if (tfc_changed)
+		rtwb_pci_recalc_int_mit(sc);
+	rtwb_phy_ra_update(sc);
 	if (rtwb_sar_track(sc))
 		rtwb_core_set_chip_txpwr(sc);
 out:

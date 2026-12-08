@@ -180,7 +180,8 @@ static const uint8_t rtwb_rx_physt_ie_len[32] = {
 };
 
 static void
-rtwb_rx_to_mac80211(struct rtwb_softc *, struct rtwb_rx_status *,
+rtwb_rx_to_mac80211(struct rtwb_softc *, const struct rtwb_rx_phy_ppdu *,
+    struct rtwb_rx_status *,
     struct mbuf *);
 
 /* rtw89_hw_to_rate_info_bw, in MHz */
@@ -585,7 +586,7 @@ rtwb_rx_pending_skb(struct rtwb_softc *sc, const struct rtwb_rx_phy_ppdu *phy,
 		if (rtwb_rx_ppdu_match(sc, desc, &p->st))
 			rtwb_rx_query_ppdu(phy, &p->st);
 		rtwb_rx_correct_cck_chan(sc, &p->st);
-		rtwb_rx_to_mac80211(sc, &p->st, p->m);
+		rtwb_rx_to_mac80211(sc, phy, &p->st, p->m);
 	}
 }
 
@@ -762,6 +763,35 @@ rtwb_rx_update_rx_freq_from_ie(struct rtwb_softc *sc, struct mbuf *m,
 }
 
 /*
+ * rtw89_core_rx_stats, the parts that act: count unicast data
+ * (rtw89_traffic_stats_accu) and, in station mode, report the signal of
+ * each beacon from our BSS to the firmware (rtw89_vif_rx_stats_iter).
+ * The frame still has its FCS, as in rtw89. rtw89 reports even when no
+ * PPDU status came with the beacon; the command then fails without being
+ * sent (rtw89_fw_h2c_rssi_offload).
+ */
+static void
+rtwb_rx_stats_frame(struct rtwb_softc *sc, const struct rtwb_rx_phy_ppdu *phy,
+    struct mbuf *m)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	const struct ieee80211_frame *wh;
+
+	rtwb_traffic_stats_accu(sc, m, 0);
+
+	if (phy == NULL || ic->ic_opmode != IEEE80211_M_STA ||
+	    ic->ic_state < IEEE80211_S_AUTH || m->m_len < sizeof(*wh))
+		return;
+	wh = mtod(m, const struct ieee80211_frame *);
+	if ((wh->i_fc[0] & (IEEE80211_FC0_TYPE_MASK |
+	    IEEE80211_FC0_SUBTYPE_MASK)) !=
+	    (IEEE80211_FC0_TYPE_MGT | IEEE80211_FC0_SUBTYPE_BEACON) ||
+	    !IEEE80211_ADDR_EQ(wh->i_addr3, ic->ic_bss->ni_bssid))
+		return;
+	rtwb_fw_h2c_rssi_offload(sc, phy->mac_id, phy->rssi_avg);
+}
+
+/*
  * rtw89_core_rx_to_mac80211, with the part of mac80211 that applies:
  * drop frames with a rate it rejects, strip the FCS (rtw89 sets
  * RX_INCLUDES_FCS), tap, and pass the frame to net80211. rxi_rssi is the
@@ -769,8 +799,8 @@ rtwb_rx_update_rx_freq_from_ie(struct rtwb_softc *sc, struct mbuf *m,
  * (rtw89_core_validate_rx_signal).
  */
 static void
-rtwb_rx_to_mac80211(struct rtwb_softc *sc, struct rtwb_rx_status *st,
-    struct mbuf *m)
+rtwb_rx_to_mac80211(struct rtwb_softc *sc, const struct rtwb_rx_phy_ppdu *phy,
+    struct rtwb_rx_status *st, struct mbuf *m)
 {
 	struct ieee80211com *ic = &sc->sc_ic;
 	struct ifnet *ifp = &ic->ic_if;
@@ -785,6 +815,7 @@ rtwb_rx_to_mac80211(struct rtwb_softc *sc, struct rtwb_rx_status *st,
 		m_freem(m);
 		return;
 	}
+	rtwb_rx_stats_frame(sc, phy, m);
 	m_adj(m, -IEEE80211_CRC_LEN);
 	rtwb_rx_update_rx_freq_from_ie(sc, m, st);
 
@@ -829,7 +860,7 @@ rtwb_rx_flush_ppdu_rx_queue(struct rtwb_softc *sc)
 	n = ri->rx_queue_len;
 	ri->rx_queue_len = 0;
 	for (i = 0; i < n; i++)
-		rtwb_rx_to_mac80211(sc, &ri->rx_queue[i].st,
+		rtwb_rx_to_mac80211(sc, NULL, &ri->rx_queue[i].st,
 		    ri->rx_queue[i].m);
 }
 
@@ -942,7 +973,7 @@ rtwb_rx(struct rtwb_softc *sc, struct rtwb_rx_desc_info *desc,
 		ri->rx_queue[ri->rx_queue_len].st = st;
 		ri->rx_queue_len++;
 	} else
-		rtwb_rx_to_mac80211(sc, &st, m);
+		rtwb_rx_to_mac80211(sc, NULL, &st, m);
 }
 
 /*
