@@ -62,11 +62,15 @@ def _capture(t, chan):
              f"-y IEEE802_11_RADIO -c {MONITOR_FRAMES} 2>&1", check=False,
              capture=True, timeout=MONITOR_SECS + 30)
     out = r.stdout.decode(errors="replace")
-    frames = [l for l in out.splitlines() if " MHz" in l or "dBm" in l]
+    # Every frame's line carries the radiotap channel; only frames with
+    # PHY status (not ACK/CTS) carry a signal.
+    frames = [l for l in out.splitlines() if "radiotap" in l]
+    signal = [l for l in frames if "dBm" in l]
     ssids = sorted({l.split("ssid (", 1)[1].split(")", 1)[0]
                     for l in out.splitlines() if "ssid (" in l})
-    print(f"   chan {chan}: {len(frames)} frames, SSIDs {ssids}")
-    for l in frames[:3]:
+    print(f"   chan {chan}: {len(frames)} frames ({len(signal)} with signal), "
+          f"SSIDs {ssids}")
+    for l in signal[:3]:
         print(f"     {l[:160]}")
     return out
 

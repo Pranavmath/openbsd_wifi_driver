@@ -464,10 +464,10 @@ then a light `./t bench` (~5 min, one round of each driver). Also `--scan 2`/`sc
    station path (rtwb_bss_chan, RA at 40/80) is untested on air
    until M5. Stanford connect, tracecheck and bench are unchanged
    (103/103 Mbps, RA bw 20).
-   Observation (pre-existing, any width): in monitor mode we capture
-   ~1-2 frames/s on channel 36, while Linux counts ~100/s there
-   (2.4 GHz is fine, and so is station mode at 5 GHz). Worth a look
-   some time (monitor RX filter? FCS-error frames?).
+   (A suspected monitor-mode RX gap on 5 GHz was a test artefact: the
+   capture summary counted only frames with a signal, and most 5 GHz
+   frames are ACK/CTS, which have no PHY status. Plain tcpdump sees
+   ~680 frames/s on channel 36; the summary now counts all frames.)
 3. M5 (WPA2-PSK, hardware CCMP via rtw89 sec_cam), then M6.
 
 **Beacon loss:** the firmware reports 60 missed beacons (BCNFLTR_RPT);
