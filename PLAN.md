@@ -418,9 +418,10 @@ then a light `./t bench` (~5 min, one round of each driver). Also `--scan 2`/`sc
    re-inits the env monitor on every LPS exit (rtw89_phy_dm_reinit),
    which zeroes ccx_period, so its idle DIG sees a 0 false-alarm ratio;
    ours sees the real one. The PD threshold is capped by the AP's RSSI
-   either way. Remaining, in
-   rtw89 order: 3 RFK track (8852B DPK
-   thermal), 4 CFO track (XTAL SI writes are invisible to the MMIO
+   either way. Step 3 done: DPK thermal track (DPD power scaling
+   factor per path, R_DPD_BND); inputs checked with a temporary print,
+   the values follow the thermal drift exactly as Linux's do. Remaining,
+   in rtw89 order: 4 CFO track (XTAL SI writes are invisible to the MMIO
    allowlist: decode and compare against Linux exactly), 5 EDCCA, beacon
    track. Port each verbatim and check it against the Linux connect
    trace (the 20 s ping phase holds ~10 iterations).

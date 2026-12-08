@@ -1294,8 +1294,8 @@ rtwb_track_timeout(void *arg)
  * rtw89_track_work, every RTW89_TRACK_WORK_PERIOD while the core runs.
  * Ported so far: traffic statistics and their offload, interrupt
  * mitigation, coex WL status, PHY statistics, environment monitor, DIG,
- * rate adaptation update, SAR. Not yet: BF monitor, beacon tracking,
- * RF calibration tracking, CFO, EDCCA. LPS is never enabled.
+ * RF calibration (DPK) tracking, rate adaptation update, SAR. Not yet:
+ * BF monitor, beacon tracking, CFO, EDCCA. LPS is never enabled.
  */
 void
 rtwb_track_task(void *arg)
@@ -1324,6 +1324,7 @@ rtwb_track_task(void *arg)
 	rtwb_dm_stat_track(sc);
 	rtwb_dm_env_monitor_track(sc);
 	rtwb_dm_dig(sc);
+	rtwb_rfk_dpk_track(sc);	/* rtw89_core_rfk_track */
 	rtwb_phy_ra_update(sc);
 	if (rtwb_sar_track(sc))
 		rtwb_core_set_chip_txpwr(sc);

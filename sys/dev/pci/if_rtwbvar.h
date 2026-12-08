@@ -1691,6 +1691,7 @@ void	rtwb_dm_dig_resume(struct rtwb_softc *, int);
 void	rtwb_dm_stat_track(struct rtwb_softc *);
 void	rtwb_dm_env_monitor_track(struct rtwb_softc *);
 void	rtwb_dm_dig(struct rtwb_softc *);
+void	rtwb_rfk_dpk_track(struct rtwb_softc *);
 void	rtwb_dm_config_edcca(struct rtwb_softc *, int);
 
 /* rtwb_coex.c */

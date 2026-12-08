@@ -1167,6 +1167,8 @@
 #define B_DCOF8_V	GENMASK(4, 1)
 #define B_DPD_BF_OFDM	GENMASK(16, 12)
 #define B_DPD_BF_SCA	GENMASK(6, 0)
+#define B_DPD_BND_0	GENMASK(8, 0)
+#define B_DPD_BND_1	GENMASK(24, 16)
 #define B_DPD_CFG	GENMASK(22, 0)
 #define B_DPD_COM_OF	BIT(15)
 #define B_DPD_ORDER_V1	GENMASK(26, 25)
@@ -1174,6 +1176,7 @@
 #define B_DPD_REF	GENMASK(8, 0)
 #define B_DPD_TSSI_CW	GENMASK(26, 18)
 #define B_DPK_CFG2_ST	BIT(14)
+#define B_DPK_TRK_DIS	BIT(31)
 #define B_DRCK_LAT	BIT(9)
 #define B_DRCK_RS_DONE	BIT(3)
 #define B_DRCK_RS_LPS	GENMASK(19, 15)
@@ -1287,6 +1290,7 @@
 #define B_P0_TSSI_OFT_EN	BIT(28)
 #define B_P0_TSSI_RFC	GENMASK(28, 27)
 #define B_P0_TSSI_TRK_EN	BIT(30)
+#define B_P0_TXDPD	GENMASK(31, 28)
 #define B_P0_TXPW_RSTB_MANON	BIT(30)
 #define B_P0_TXPW_RSTB_TSSI	BIT(31)
 #define B_P1_DBGMOD_ON	BIT(30)
@@ -1389,6 +1393,7 @@
 #define B_TPG_MOD_F	GENMASK(2, 1)
 #define B_TSSI_CWRPT	GENMASK(8, 0)
 #define B_TSSI_CWRPT_RDY	BIT(16)
+#define B_TXAGC_TP	GENMASK(2, 0)
 #define B_TXFIR_C01	GENMASK(23, 0)
 #define B_TXFIR_C23	GENMASK(23, 0)
 #define B_TXFIR_C45	GENMASK(23, 0)
@@ -1765,7 +1770,9 @@
 #define RR_TM2_OFF	GENMASK(19, 16)
 #define RR_TM_TRI	BIT(19)
 #define RR_TM_VAL	GENMASK(6, 1)
+#define RR_TXA	0x5d
 #define RR_TXAGC	0x10001
+#define RR_TXA_TRK	GENMASK(19, 14)
 #define RR_TXG1	0x51
 #define RR_TXG1_ATT1	BIT(11)
 #define RR_TXG1_ATT2	BIT(19)
@@ -2778,6 +2785,7 @@
 #define R_DPD_V1	0x81a0
 #define R_DPK_CFG2	0x80BC
 #define R_DPK_CFG3	0x80C0
+#define R_DPK_TRK	0x80f0
 #define R_DRCK_FH	0xC094
 #define R_DRCK_RS	0xC0D0
 #define R_DRCK_V1	0xC0CC
@@ -2835,6 +2843,7 @@
 #define R_P0_TSSI_BASE	0x5C00
 #define R_P0_TSSI_MV_AVG	0x58E4
 #define R_P0_TSSI_TRK	0x5818
+#define R_P0_TXDPD	0x58D4
 #define R_P0_TXPW_RSTB	0x58DC
 #define R_P1_AGC_RSVD	0x4AD8
 #define R_P1_DBGMOD	0x32B8
@@ -2912,7 +2921,9 @@
 #define R_TSSI_PA_K5	0x5638
 #define R_TSSI_PA_K8	0x5644
 #define R_TSSI_THOF	0x7C00
+#define R_TXAGC_BB	0x1C60
 #define R_TXAGC_RFK	0x81C4
+#define R_TXAGC_TP	0x1C04
 #define R_TXFIR0	0x2300
 #define R_TXFIR2	0x2304
 #define R_TXFIR4	0x2308

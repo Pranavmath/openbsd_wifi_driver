@@ -1082,3 +1082,84 @@ rtwb_rfk_dpk(struct rtwb_softc *sc)
 	rtwb_mac_resume_sch_tx(sc, tx_en);
 	rtwb_coex_ntfy_wl_rfk(sc, phy_map, BTC_WRFKT_DPK, BTC_WRFK_STOP);
 }
+
+/*
+ * _dpk_track (rtw8852b_dpk_track, from the track task): follow the
+ * thermal drift since the calibration by rescaling each path's DPD power
+ * scaling factor, as rtw89 does every RTW89_TRACK_WORK_PERIOD. The
+ * arithmetic keeps rtw89's types (s8 deltas and offsets, u16 factors).
+ */
+void
+rtwb_rfk_dpk_track(struct rtwb_softc *sc)
+{
+	struct rtwb_dpk_info *dpk = &sc->sc_rfk.dpk;
+	struct rtwb_dpk_bkup_para *bp;
+	int8_t txagc_bb, txagc_bb_tp, ini_diff = 0, txagc_ofst;
+	int8_t delta_ther[RTWB_RF_PATH_NUM] = { 0 };
+	uint8_t txagc_rf, cur_ther, kidx;
+	uint16_t pwsf[2];
+	uint32_t tmp;
+	int path;
+
+	for (path = 0; path < RTWB_RF_PATH_NUM; path++) {
+		kidx = dpk->cur_idx[path];
+		bp = &dpk->bp[path][kidx];
+
+		/* ewma_thermal_read */
+		cur_ther = sc->sc_phystat.avg_thermal[path] >> 4;
+
+		if (bp->ch && cur_ther)
+			delta_ther[path] = bp->ther_dpk - cur_ther;
+
+		if (bp->band == RTW89_BAND_2G)
+			delta_ther[path] = delta_ther[path] * 3 / 2;
+		else
+			delta_ther[path] = delta_ther[path] * 5 / 2;
+
+		txagc_rf = rtwb_phy_read32_mask(sc, R_TXAGC_BB + (path << 13),
+		    0x0000003f);
+
+		if (sc->sc_rfk.is_tssi_mode[path]) {
+			txagc_bb = rtwb_phy_read32_mask(sc,
+			    R_TXAGC_BB + (path << 13), MASKBYTE2);
+			txagc_bb_tp = rtwb_phy_read32_mask(sc,
+			    R_TXAGC_TP + (path << 13), B_TXAGC_TP);
+			txagc_ofst = rtwb_phy_read32_mask(sc,
+			    R_TXAGC_BB + (path << 13), MASKBYTE3);
+
+			/* HW TX AGC offset mode */
+			tmp = rtwb_phy_read32_mask(sc, R_DPD_COM + (path << 8),
+			    B_DPD_COM_OF);
+			if (tmp == 0x1)
+				txagc_ofst = 0;
+
+			if (txagc_rf && cur_ther)
+				ini_diff = txagc_ofst + delta_ther[path];
+
+			tmp = rtwb_phy_read32_mask(sc,
+			    R_P0_TXDPD + (path << 13), B_P0_TXDPD);
+			if (tmp == 0x0) {
+				pwsf[0] = bp->pwsf + txagc_bb_tp - txagc_bb +
+				    ini_diff;
+				pwsf[1] = bp->pwsf + txagc_bb_tp - txagc_bb +
+				    ini_diff;
+			} else {
+				pwsf[0] = bp->pwsf + ini_diff;
+				pwsf[1] = bp->pwsf + ini_diff;
+			}
+		} else {
+			pwsf[0] = (bp->pwsf + delta_ther[path]) & 0x1ff;
+			pwsf[1] = (bp->pwsf + delta_ther[path]) & 0x1ff;
+		}
+
+		tmp = rtwb_phy_read32_mask(sc, R_DPK_TRK, B_DPK_TRK_DIS);
+		if (!tmp && txagc_rf) {
+			rtwb_phy_write32_mask(sc,
+			    R_DPD_BND + (path << 8) + (kidx << 2),
+			    B_DPD_BND_0, pwsf[0]);
+			rtwb_phy_write32_mask(sc,
+			    R_DPD_BND + (path << 8) + (kidx << 2),
+			    B_DPD_BND_1, pwsf[1]);
+		}
+	}
+}
