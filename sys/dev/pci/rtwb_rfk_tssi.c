@@ -22,12 +22,10 @@
  * rtw8852b_rfk_table.c.
  *
  * rtw89 runs rtw8852b_tssi() with hwtx_en on every channel switch, which
- * includes TSSI alignment (_tssi_alimentk): it makes the PMAC transmit
- * test packets and reads back the TSSI code words. Those packets go out on
- * the air, so rtwb never runs the alignment. The alignment registers
- * keep the defaults written by _tssi_alignment_default, as they would be
- * on a band rtw89 has not aligned yet, and rtw8852b_tssi_scan's
- * "alignment done" branch (_tssi_alimentk_done) is unreachable.
+ * includes TSSI alignment (_tssi_alimentk): the PMAC transmits test
+ * packets and the TSSI code words read back correct the alignment
+ * offsets. The results are kept per channel and per band and restored
+ * by later channel switches and scans, as in rtw89.
  *
  * The thermal tracking tables come from the firmware's TXPWR_TRK element
  * (sc_fw.elm.txpwr_trk). rtw89 falls back to built-in tables when the
@@ -1085,14 +1083,600 @@ rtwb_tssi_set_efuse_to_de(struct rtwb_softc *sc,
 	}
 }
 
+/* _tssi_ch_to_idx */
+static uint8_t
+rtwb_tssi_ch_to_idx(uint8_t channel)
+{
+	if (channel >= 1 && channel <= 14)
+		return channel - 1;
+	if (channel >= 36 && channel <= 64)
+		return (channel - 36) / 2 + 14;
+	if (channel >= 100 && channel <= 144)
+		return ((channel - 100) / 2) + 15 + 14;
+	if (channel >= 149 && channel <= 177)
+		return ((channel - 149) / 2) + 38 + 14;
+	return 0;
+}
+
+/* The TSSI_ALIMK_* band of a channel, as the 8852B TSSI code picks it. */
+static int
+rtwb_tssi_alimk_band(uint8_t channel)
+{
+	if (channel >= 1 && channel <= 14)
+		return TSSI_ALIMK_2G;
+	if (channel >= 36 && channel <= 64)
+		return TSSI_ALIMK_5GL;
+	if (channel >= 100 && channel <= 144)
+		return TSSI_ALIMK_5GM;
+	if (channel >= 149 && channel <= 177)
+		return TSSI_ALIMK_5GH;
+	return TSSI_ALIMK_2G;
+}
+
+/* sign_extend32 */
+static int32_t
+rtwb_tssi_sign_extend32(uint32_t value, int index)
+{
+	int shift = 31 - index;
+
+	return (int32_t)(value << shift) >> shift;
+}
+
 /*
- * rtw8852b_tssi (RTW89_PHY_0, RTW89_CHANCTX_0) without TSSI alignment:
- * rtw89 passes hwtx_en = true and runs _tssi_alimentk for each path
- * between the TX pause and resume, which transmits on the air (see the
- * comment at the top of this file).
+ * _tssi_alimentk_dump_result: rtw89 reads the alignment registers back
+ * for a debug message.
  */
-void
-rtwb_rfk_tssi(struct rtwb_softc *sc)
+static void
+rtwb_tssi_alimentk_dump_result(struct rtwb_softc *sc, int path)
+{
+	static const uint32_t regs[] = {
+		R_TSSI_PA_K1, R_TSSI_PA_K2, R_P0_TSSI_ALIM1, R_P0_TSSI_ALIM3,
+		R_TSSI_PA_K5, R_P0_TSSI_ALIM2, R_P0_TSSI_ALIM4, R_TSSI_PA_K8
+	};
+	uint32_t v;
+	int i;
+
+	for (i = 0; i < nitems(regs); i++) {
+		v = rtwb_phy_read32_mask(sc, regs[i] + (path << 13), MASKDWORD);
+		DPRINTF(("%s: [TSSI PA K] 0x%x = 0x%08x\n", DEVNAME(sc),
+		    regs[i] + (path << 13), v));
+	}
+}
+
+/* _tssi_alimentk_done: restore the alignment of the channel's band. */
+static void
+rtwb_tssi_alimentk_done(struct rtwb_softc *sc, int path,
+    const struct rtwb_chan *chan)
+{
+	struct rtwb_tssi_info *tssi = &sc->sc_rfk.tssi;
+	int band = rtwb_tssi_alimk_band(chan->channel);
+
+	if (tssi->alignment_done[path][band]) {
+		rtwb_phy_write32_mask(sc, R_P0_TSSI_ALIM1 + (path << 13),
+		    MASKDWORD, tssi->alignment_value[path][band][0]);
+		rtwb_phy_write32_mask(sc, R_P0_TSSI_ALIM3 + (path << 13),
+		    MASKDWORD, tssi->alignment_value[path][band][1]);
+		rtwb_phy_write32_mask(sc, R_P0_TSSI_ALIM2 + (path << 13),
+		    MASKDWORD, tssi->alignment_value[path][band][2]);
+		rtwb_phy_write32_mask(sc, R_P0_TSSI_ALIM4 + (path << 13),
+		    MASKDWORD, tssi->alignment_value[path][band][3]);
+	}
+
+	rtwb_tssi_alimentk_dump_result(sc, path);
+}
+
+/* rtw8852bx_pmac_ht20_mcs7_tbl (struct rtw89_reg3_def) */
+static const struct rtwb_reg5_def rtw8852bx_pmac_ht20_mcs7_tbl[] = {
+	RFK_WM(0x4580, 0x0000ffff, 0x0),
+	RFK_WM(0x4580, 0xffff0000, 0x0),
+	RFK_WM(0x4584, 0x0000ffff, 0x0),
+	RFK_WM(0x4584, 0xffff0000, 0x0),
+	RFK_WM(0x4580, 0x0000ffff, 0x1),
+	RFK_WM(0x4578, 0x00ffffff, 0x2018b),
+	RFK_WM(0x4570, 0x03ffffff, 0x7),
+	RFK_WM(0x4574, 0x03ffffff, 0x32407),
+	RFK_WM(0x45b8, 0x00000010, 0x0),
+	RFK_WM(0x45b8, 0x00000100, 0x0),
+	RFK_WM(0x45b8, 0x00000080, 0x0),
+	RFK_WM(0x45b8, 0x00000008, 0x0),
+	RFK_WM(0x45a0, 0x0000ff00, 0x0),
+	RFK_WM(0x45a0, 0xff000000, 0x1),
+	RFK_WM(0x45a4, 0x0000ff00, 0x2),
+	RFK_WM(0x45a4, 0xff000000, 0x3),
+	RFK_WM(0x45b8, 0x00000020, 0x0),
+	RFK_WM(0x4568, 0xe0000000, 0x0),
+	RFK_WM(0x45b8, 0x00000002, 0x1),
+	RFK_WM(0x456c, 0xe0000000, 0x0),
+	RFK_WM(0x45b4, 0x00006000, 0x0),
+	RFK_WM(0x45b4, 0x00001800, 0x1),
+	RFK_WM(0x45b8, 0x00000040, 0x0),
+	RFK_WM(0x45b8, 0x00000004, 0x0),
+	RFK_WM(0x45b8, 0x00000200, 0x0),
+	RFK_WM(0x4598, 0xf8000000, 0x0),
+	RFK_WM(0x45b8, 0x00100000, 0x0),
+	RFK_WM(0x45a8, 0x00000fc0, 0x0),
+	RFK_WM(0x45b8, 0x00200000, 0x0),
+	RFK_WM(0x45b0, 0x00000038, 0x0),
+	RFK_WM(0x45b0, 0x000001c0, 0x0),
+	RFK_WM(0x45a0, 0x000000ff, 0x0),
+	RFK_WM(0x45b8, 0x00400000, 0x0),
+	RFK_WM(0x4590, 0x000007ff, 0x0),
+	RFK_WM(0x45b0, 0x00000e00, 0x0),
+	RFK_WM(0x45ac, 0x0000001f, 0x0),
+	RFK_WM(0x45b8, 0x00800000, 0x0),
+	RFK_WM(0x45a8, 0x0003f000, 0x0),
+	RFK_WM(0x45b8, 0x01000000, 0x0),
+	RFK_WM(0x45b0, 0x00007000, 0x0),
+	RFK_WM(0x45b0, 0x00038000, 0x0),
+	RFK_WM(0x45a0, 0x00ff0000, 0x0),
+	RFK_WM(0x45b8, 0x02000000, 0x0),
+	RFK_WM(0x4590, 0x003ff800, 0x0),
+	RFK_WM(0x45b0, 0x001c0000, 0x0),
+	RFK_WM(0x45ac, 0x000003e0, 0x0),
+	RFK_WM(0x45b8, 0x04000000, 0x0),
+	RFK_WM(0x45a8, 0x00fc0000, 0x0),
+	RFK_WM(0x45b8, 0x08000000, 0x0),
+	RFK_WM(0x45b0, 0x00e00000, 0x0),
+	RFK_WM(0x45b0, 0x07000000, 0x0),
+	RFK_WM(0x45a4, 0x000000ff, 0x0),
+	RFK_WM(0x45b8, 0x10000000, 0x0),
+	RFK_WM(0x4594, 0x000007ff, 0x0),
+	RFK_WM(0x45b0, 0x38000000, 0x0),
+	RFK_WM(0x45ac, 0x00007c00, 0x0),
+	RFK_WM(0x45b8, 0x20000000, 0x0),
+	RFK_WM(0x45a8, 0x3f000000, 0x0),
+	RFK_WM(0x45b8, 0x40000000, 0x0),
+	RFK_WM(0x45b4, 0x00000007, 0x0),
+	RFK_WM(0x45b4, 0x00000038, 0x0),
+	RFK_WM(0x45a4, 0x00ff0000, 0x0),
+	RFK_WM(0x45b8, 0x80000000, 0x0),
+	RFK_WM(0x4594, 0x003ff800, 0x0),
+	RFK_WM(0x45b4, 0x000001c0, 0x0),
+	RFK_WM(0x4598, 0xf8000000, 0x0),
+	RFK_WM(0x45b8, 0x00100000, 0x0),
+	RFK_WM(0x45a8, 0x00000fc0, 0x7),
+	RFK_WM(0x45b8, 0x00200000, 0x0),
+	RFK_WM(0x45b0, 0x00000038, 0x0),
+	RFK_WM(0x45b0, 0x000001c0, 0x0),
+	RFK_WM(0x45a0, 0x000000ff, 0x0),
+	RFK_WM(0x45b4, 0x06000000, 0x0),
+	RFK_WM(0x45b0, 0x00000007, 0x0),
+	RFK_WM(0x45b8, 0x00080000, 0x0),
+	RFK_WM(0x45a8, 0x0000003f, 0x0),
+	RFK_WM(0x457c, 0xffe00000, 0x1),
+	RFK_WM(0x4530, 0xffffffff, 0x0),
+	RFK_WM(0x4588, 0x00003fff, 0x0),
+	RFK_WM(0x4598, 0x000001ff, 0x0),
+	RFK_WM(0x4534, 0xffffffff, 0x0),
+	RFK_WM(0x4538, 0xffffffff, 0x0),
+	RFK_WM(0x453c, 0xffffffff, 0x0),
+	RFK_WM(0x4588, 0x0fffc000, 0x0),
+	RFK_WM(0x4598, 0x0003fe00, 0x0),
+	RFK_WM(0x4540, 0xffffffff, 0x0),
+	RFK_WM(0x4544, 0xffffffff, 0x0),
+	RFK_WM(0x4548, 0xffffffff, 0x0),
+	RFK_WM(0x458c, 0x00003fff, 0x0),
+	RFK_WM(0x4598, 0x07fc0000, 0x0),
+	RFK_WM(0x454c, 0xffffffff, 0x0),
+	RFK_WM(0x4550, 0xffffffff, 0x0),
+	RFK_WM(0x4554, 0xffffffff, 0x0),
+	RFK_WM(0x458c, 0x0fffc000, 0x0),
+	RFK_WM(0x459c, 0x000001ff, 0x0),
+	RFK_WM(0x4558, 0xffffffff, 0x0),
+	RFK_WM(0x455c, 0xffffffff, 0x0),
+	RFK_WM(0x4530, 0xffffffff, 0x4e790001),
+	RFK_WM(0x4588, 0x00003fff, 0x0),
+	RFK_WM(0x4598, 0x000001ff, 0x1),
+	RFK_WM(0x4534, 0xffffffff, 0x0),
+	RFK_WM(0x4538, 0xffffffff, 0x4b),
+	RFK_WM(0x45ac, 0x38000000, 0x7),
+	RFK_WM(0x4588, 0xf0000000, 0x0),
+	RFK_WM(0x459c, 0x7e000000, 0x0),
+	RFK_WM(0x45b8, 0x00040000, 0x0),
+	RFK_WM(0x45b8, 0x00020000, 0x0),
+	RFK_WM(0x4590, 0xffc00000, 0x0),
+	RFK_WM(0x45b8, 0x00004000, 0x0),
+	RFK_WM(0x4578, 0xff000000, 0x0),
+	RFK_WM(0x45b8, 0x00000400, 0x0),
+	RFK_WM(0x45b8, 0x00000800, 0x0),
+	RFK_WM(0x45b8, 0x00001000, 0x0),
+	RFK_WM(0x45b8, 0x00002000, 0x0),
+	RFK_WM(0x45b4, 0x00018000, 0x0),
+	RFK_WM(0x45ac, 0x07800000, 0x0),
+	RFK_WM(0x45b4, 0x00000600, 0x2),
+	RFK_WM(0x459c, 0x0001fe00, 0x80),
+	RFK_WM(0x45ac, 0x00078000, 0x3),
+	RFK_WM(0x459c, 0x01fe0000, 0x1),
+};
+
+/* rtw8852bx_bb_set_plcp_tx (__rtw8852bx_bb_set_plcp_tx) */
+static void
+rtwb_tssi_bb_set_plcp_tx(struct rtwb_softc *sc)
+{
+	rtwb_rfk_parser(sc, rtw8852bx_pmac_ht20_mcs7_tbl);
+}
+
+/* rtw8852bx_bb_cfg_tx_path (__rtw8852bx_bb_cfg_tx_path) */
+static void
+rtwb_tssi_bb_cfg_tx_path(struct rtwb_softc *sc, int tx_path)
+{
+	rtwb_phy_write32_mask(sc, R_MAC_SEL, B_MAC_SEL_MOD, 7);
+
+	if (tx_path == RF_PATH_A) {
+		rtwb_phy_write32_mask(sc, R_TXPATH_SEL, B_TXPATH_SEL_MSK, 1);
+		rtwb_phy_write32_mask(sc, R_TXNSS_MAP, B_TXNSS_MAP_MSK, 0);
+	} else if (tx_path == RF_PATH_B) {
+		rtwb_phy_write32_mask(sc, R_TXPATH_SEL, B_TXPATH_SEL_MSK, 2);
+		rtwb_phy_write32_mask(sc, R_TXNSS_MAP, B_TXNSS_MAP_MSK, 0);
+	} else if (tx_path == RF_PATH_AB) {
+		rtwb_phy_write32_mask(sc, R_TXPATH_SEL, B_TXPATH_SEL_MSK, 3);
+		rtwb_phy_write32_mask(sc, R_TXNSS_MAP, B_TXNSS_MAP_MSK, 4);
+	}
+}
+
+/* rtw8852bx_bb_set_power (__rtw8852bx_bb_set_power), in 0.25 dBm */
+static void
+rtwb_tssi_bb_set_power(struct rtwb_softc *sc, int16_t pwr_dbm)
+{
+	rtwb_phy_write32_mask(sc, R_MAC_SEL, B_MAC_SEL_PWR_EN, 1);
+	rtwb_phy_write32_mask(sc, R_TXPWR, B_TXPWR_MSK, (uint16_t)pwr_dbm);
+}
+
+/*
+ * rtw8852bx_bb_set_pmac_pkt_tx (__rtw8852bx_bb_set_pmac_pkt_tx) and
+ * rtw8852bx_bb_set_pmac_tx for PKTS_TX mode, not CCK: send tx_cnt PMAC
+ * test packets, one every period us, or stop.
+ */
+static void
+rtwb_tssi_bb_set_pmac_pkt_tx(struct rtwb_softc *sc, int enable,
+    uint16_t tx_cnt, uint16_t period, const struct rtwb_chan *chan)
+{
+	if (!enable) {
+		/* rtw8852bx_stop_pmac_tx */
+		rtwb_phy_write32_mask(sc, R_PMAC_TX_PRD, B_PMAC_PTX_EN, 0);
+		rtwb_phy_write32_mask(sc, R_PD_CTRL, B_PD_HIT_DIS, 0);
+		if (chan->band_type == RTW89_BAND_2G)
+			rtwb_phy_write32_clr(sc, R_RXCCA, B_RXCCA_DIS);
+		return;
+	}
+
+	rtwb_phy_write32_mask(sc, R_PMAC_GNT, B_PMAC_GNT_TXEN, 1);
+	rtwb_phy_write32_mask(sc, R_PMAC_GNT, B_PMAC_GNT_RXEN, 1);
+	rtwb_phy_write32_mask(sc, R_PMAC_RX_CFG1, B_PMAC_OPT1_MSK, 0x3f);
+	rtwb_phy_write32_mask(sc, R_RSTB_ASYNC, B_RSTB_ASYNC_ALL, 0);
+	rtwb_phy_write32_mask(sc, R_PD_CTRL, B_PD_HIT_DIS, 1);
+	rtwb_phy_write32_set(sc, R_RXCCA, B_RXCCA_DIS);
+	rtwb_phy_write32_mask(sc, R_RSTB_ASYNC, B_RSTB_ASYNC_ALL, 1);
+
+	/* rtw8852bx_start_pmac_tx */
+	rtwb_phy_write32_mask(sc, R_PMAC_TX_PRD, B_PMAC_PTX_EN, 1);
+	rtwb_phy_write32_mask(sc, R_PMAC_TX_PRD, B_PMAC_TX_PRD_MSK, period);
+	rtwb_phy_write32_mask(sc, R_PMAC_TX_CNT, B_PMAC_TX_CNT_MSK, tx_cnt);
+	rtwb_phy_write32_mask(sc, R_PMAC_TX_CTRL, B_PMAC_TXEN_DIS, 1);
+	rtwb_phy_write32_mask(sc, R_PMAC_TX_CTRL, B_PMAC_TXEN_DIS, 0);
+}
+
+/* rtw8852bx_bb_tx_mode_switch (__rtw8852bx_bb_tx_mode_switch), mode 0 */
+static void
+rtwb_tssi_bb_tx_mode_switch(struct rtwb_softc *sc)
+{
+	rtwb_phy_write32_mask(sc, R_PMAC_GNT, B_PMAC_GNT_TXEN, 0);
+	rtwb_phy_write32_mask(sc, R_PMAC_GNT, B_PMAC_GNT_RXEN, 0);
+	rtwb_phy_write32_mask(sc, R_PMAC_RX_CFG1, B_PMAC_OPT1_MSK, 0);
+	rtwb_phy_write32_mask(sc, R_PMAC_RXMOD, B_PMAC_RXMOD_MSK, 0);
+	rtwb_phy_write32_mask(sc, R_MAC_SEL, B_MAC_SEL_DPD_EN, 0);
+	rtwb_phy_write32_mask(sc, R_MAC_SEL, B_MAC_SEL_MOD, 0);
+	rtwb_phy_write32_mask(sc, R_MAC_SEL, B_MAC_SEL_PWR_EN, 0);
+}
+
+/* struct rtw8852bx_bb_tssi_bak */
+struct rtwb_tssi_bb_bak {
+	uint8_t		tx_path;
+	uint8_t		rx_path;
+	uint32_t	p0_rfmode;
+	uint32_t	p0_rfmode_ftm;
+	uint32_t	p1_rfmode;
+	uint32_t	p1_rfmode_ftm;
+	int16_t		tx_pwr;
+};
+
+/* rtw8852bx_bb_backup_tssi (__rtw8852bx_bb_backup_tssi) */
+static void
+rtwb_tssi_bb_backup(struct rtwb_softc *sc, struct rtwb_tssi_bb_bak *bak)
+{
+	uint32_t tmp;
+
+	bak->tx_path = rtwb_phy_read32_mask(sc, R_TXPATH_SEL,
+	    B_TXPATH_SEL_MSK);
+	bak->rx_path = rtwb_phy_read32_mask(sc, R_CHBW_MOD_V1, B_ANT_RX_SEG0);
+	bak->p0_rfmode = rtwb_phy_read32_mask(sc, R_P0_RFMODE, MASKDWORD);
+	bak->p0_rfmode_ftm = rtwb_phy_read32_mask(sc, R_P0_RFMODE_FTM_RX,
+	    MASKDWORD);
+	bak->p1_rfmode = rtwb_phy_read32_mask(sc, R_P1_RFMODE, MASKDWORD);
+	bak->p1_rfmode_ftm = rtwb_phy_read32_mask(sc, R_P1_RFMODE_FTM_RX,
+	    MASKDWORD);
+	tmp = rtwb_phy_read32_mask(sc, R_TXPWR, B_TXPWR_MSK);
+	bak->tx_pwr = rtwb_tssi_sign_extend32(tmp, 8);
+}
+
+/* rtw8852bx_bb_restore_tssi (__rtw8852bx_bb_restore_tssi) */
+static void
+rtwb_tssi_bb_restore(struct rtwb_softc *sc,
+    const struct rtwb_tssi_bb_bak *bak)
+{
+	rtwb_phy_write32_mask(sc, R_TXPATH_SEL, B_TXPATH_SEL_MSK,
+	    bak->tx_path);
+	if (bak->tx_path == RF_AB)
+		rtwb_phy_write32_mask(sc, R_TXNSS_MAP, B_TXNSS_MAP_MSK, 0x4);
+	else
+		rtwb_phy_write32_mask(sc, R_TXNSS_MAP, B_TXNSS_MAP_MSK, 0x0);
+	rtwb_phy_write32_mask(sc, R_CHBW_MOD_V1, B_ANT_RX_SEG0, bak->rx_path);
+	rtwb_phy_write32_mask(sc, R_MAC_SEL, B_MAC_SEL_PWR_EN, 1);
+	rtwb_phy_write32_mask(sc, R_P0_RFMODE, MASKDWORD, bak->p0_rfmode);
+	rtwb_phy_write32_mask(sc, R_P0_RFMODE_FTM_RX, MASKDWORD,
+	    bak->p0_rfmode_ftm);
+	rtwb_phy_write32_mask(sc, R_P1_RFMODE, MASKDWORD, bak->p1_rfmode);
+	rtwb_phy_write32_mask(sc, R_P1_RFMODE_FTM_RX, MASKDWORD,
+	    bak->p1_rfmode_ftm);
+	rtwb_phy_write32_mask(sc, R_TXPWR, B_TXPWR_MSK,
+	    (uint16_t)bak->tx_pwr);
+}
+
+/* _tssi_hw_tx (cnt 100, period 5000, as _tssi_get_cw_report calls it) */
+static void
+rtwb_tssi_hw_tx(struct rtwb_softc *sc, int path, int16_t pwr_dbm,
+    int enable, const struct rtwb_chan *chan)
+{
+	uint8_t rx_path;
+
+	if (path == RF_PATH_A)
+		rx_path = RF_A;
+	else if (path == RF_PATH_B)
+		rx_path = RF_B;
+	else if (path == RF_PATH_AB)
+		rx_path = RF_AB;
+	else
+		rx_path = RF_ABCD; /* don't change path, but still set others */
+
+	if (enable) {
+		rtwb_tssi_bb_set_plcp_tx(sc);
+		rtwb_tssi_bb_cfg_tx_path(sc, path);
+		rtwb_dm_bb_ctrl_rx_path(sc, rx_path);
+		rtwb_tssi_bb_set_power(sc, pwr_dbm);
+	}
+
+	rtwb_tssi_bb_set_pmac_pkt_tx(sc, enable, 100, 5000, chan);
+}
+
+/*
+ * _tssi_get_cw_report: transmit at each of the first two power levels
+ * and read the TSSI code word the hardware measured.
+ */
+static int
+rtwb_tssi_get_cw_report(struct rtwb_softc *sc, int path,
+    const int16_t *power, uint32_t *tssi_cw_rpt, const struct rtwb_chan *chan)
+{
+	static const uint32_t _tssi_trigger[RTW8852B_TSSI_PATH_NR] = {
+		0x5820, 0x7820
+	};
+	static const uint32_t _tssi_cw_rpt_addr[RTW8852B_TSSI_PATH_NR] = {
+		0x1c18, 0x3c18
+	};
+	const int retry = 100;
+	uint32_t tx_counter, tx_counter_tmp, tmp;
+	int j, k;
+
+	for (j = 0; j < RTW8852B_TSSI_PATH_NR; j++) {
+		rtwb_phy_write32_mask(sc, _tssi_trigger[path], B_P0_TSSI_EN,
+		    0x0);
+		rtwb_phy_write32_mask(sc, _tssi_trigger[path], B_P0_TSSI_EN,
+		    0x1);
+
+		tx_counter = rtwb_phy_read32_mask(sc, R_TX_COUNTER, MASKLWORD);
+
+		/* rtw89 reads the trigger register for a debug message. */
+		tmp = rtwb_phy_read32_mask(sc, _tssi_trigger[path], MASKDWORD);
+		DPRINTF(("%s: [TSSI PA K] 0x%x = 0x%08x path=%d\n",
+		    DEVNAME(sc), _tssi_trigger[path], tmp, path));
+
+		if (j == 0)
+			rtwb_tssi_hw_tx(sc, path, power[j], 1, chan);
+		else
+			rtwb_tssi_hw_tx(sc, RF_PATH_ABCD, power[j], 1, chan);
+
+		tx_counter_tmp = rtwb_phy_read32_mask(sc, R_TX_COUNTER,
+		    MASKLWORD) - tx_counter;
+		DPRINTF(("%s: [TSSI PA K] First HWTXcounter=%d path=%d\n",
+		    DEVNAME(sc), tx_counter_tmp, path));
+
+		for (k = 0; k < retry; k++) {
+			tmp = rtwb_phy_read32_mask(sc, _tssi_cw_rpt_addr[path],
+			    B_TSSI_CWRPT_RDY);
+			if (tmp)
+				break;
+
+			delay(30);
+
+			tx_counter_tmp = rtwb_phy_read32_mask(sc,
+			    R_TX_COUNTER, MASKLWORD) - tx_counter;
+			DPRINTF(("%s: [TSSI PA K] Flow k = %d HWTXcounter=%d "
+			    "path=%d\n", DEVNAME(sc), k, tx_counter_tmp, path));
+		}
+
+		if (k >= retry) {
+			printf("%s: TSSI alignment: no code word report on "
+			    "path %d\n", DEVNAME(sc), path);
+			rtwb_tssi_hw_tx(sc, path, power[j], 0, chan);
+			return 0;
+		}
+
+		tssi_cw_rpt[j] = rtwb_phy_read32_mask(sc,
+		    _tssi_cw_rpt_addr[path], B_TSSI_CWRPT);
+
+		rtwb_tssi_hw_tx(sc, path, power[j], 0, chan);
+
+		tx_counter_tmp = rtwb_phy_read32_mask(sc, R_TX_COUNTER,
+		    MASKLWORD) - tx_counter;
+		DPRINTF(("%s: [TSSI PA K] Final HWTXcounter=%d path=%d\n",
+		    DEVNAME(sc), tx_counter_tmp, path));
+	}
+
+	return 1;
+}
+
+/*
+ * _tssi_alimentk: TSSI alignment. The PMAC transmits test packets at
+ * 12 and 5 dBm (power[] is in 0.25 dB) and the measured TSSI code words
+ * correct the alignment offsets. The result is kept per channel and per
+ * band; a channel aligned before is restored without transmitting.
+ */
+static void
+rtwb_tssi_alimentk(struct rtwb_softc *sc, int path,
+    const struct rtwb_chan *chan)
+{
+	static const uint32_t bb_reg[8] = {
+		0x5820, 0x7820, 0x4978, 0x58e4, 0x78e4, 0x49c0, 0x0d18, 0x0d80
+	};
+	static const int16_t power_2g[4] = { 48, 20, 4, 4 };
+	static const int16_t power_5g[4] = { 48, 20, 4, 4 };
+	static const uint32_t
+	    _tssi_cw_default_addr[RTW8852B_TSSI_PATH_NR][4] = {
+		{ 0x5634, 0x5630, 0x5630, 0x5630 },
+		{ 0x7634, 0x7630, 0x7630, 0x7630 }
+	};
+	static const uint32_t _tssi_cw_default_mask[4] = {
+		0x000003ff, 0x3ff00000, 0x000ffc00, 0x000003ff
+	};
+	struct rtwb_tssi_info *tssi = &sc->sc_rfk.tssi;
+	uint32_t tssi_cw_rpt[RTW8852B_TSSI_PATH_NR] = { 0 };
+	uint32_t bb_reg_backup[8] = { 0 };
+	uint8_t channel = chan->channel;
+	uint8_t ch_idx = rtwb_tssi_ch_to_idx(channel);
+	int32_t tssi_alim_offset_1, tssi_alim_offset_2, tssi_alim_offset_3;
+	int32_t aliment_diff, tssi_cw_default;
+	struct rtwb_tssi_bb_bak tssi_bak;
+	const int16_t *power;
+	uint32_t ofst[4], tmp;
+	int band, i;
+
+	if (tssi->check_backup_aligmk[path][ch_idx]) {
+		rtwb_phy_write32_mask(sc, R_P0_TSSI_ALIM1 + (path << 13),
+		    MASKDWORD, tssi->alignment_backup_by_ch[path][ch_idx][0]);
+		rtwb_phy_write32_mask(sc, R_P0_TSSI_ALIM3 + (path << 13),
+		    MASKDWORD, tssi->alignment_backup_by_ch[path][ch_idx][1]);
+		rtwb_phy_write32_mask(sc, R_P0_TSSI_ALIM2 + (path << 13),
+		    MASKDWORD, tssi->alignment_backup_by_ch[path][ch_idx][2]);
+		rtwb_phy_write32_mask(sc, R_P0_TSSI_ALIM4 + (path << 13),
+		    MASKDWORD, tssi->alignment_backup_by_ch[path][ch_idx][3]);
+		rtwb_tssi_alimentk_dump_result(sc, path);
+		return;
+	}
+
+	if (chan->band_type == RTW89_BAND_2G)
+		power = power_2g;
+	else
+		power = power_5g;
+	band = rtwb_tssi_alimk_band(channel);
+
+	rtwb_tssi_bb_backup(sc, &tssi_bak);
+	for (i = 0; i < nitems(bb_reg); i++)	/* _tssi_backup_bb_registers */
+		bb_reg_backup[i] = rtwb_phy_read32_mask(sc, bb_reg[i],
+		    MASKDWORD);
+
+	rtwb_phy_write32_mask(sc, R_P0_TSSI_AVG, B_P0_TSSI_AVG, 0x8);
+	rtwb_phy_write32_mask(sc, R_P1_TSSI_AVG, B_P1_TSSI_AVG, 0x8);
+	rtwb_phy_write32_mask(sc, R_P0_TSSI_MV_AVG, B_P0_TSSI_MV_AVG, 0x2);
+	rtwb_phy_write32_mask(sc, R_P1_TSSI_MV_AVG, B_P1_TSSI_MV_AVG, 0x2);
+
+	if (!rtwb_tssi_get_cw_report(sc, path, power, tssi_cw_rpt, chan))
+		goto out;
+
+	DPRINTF(("%s: [TSSI PA K] path %d tssi_cw_rpt %u %u\n", DEVNAME(sc),
+	    path, tssi_cw_rpt[0], tssi_cw_rpt[1]));
+
+	tmp = rtwb_phy_read32_mask(sc, _tssi_cw_default_addr[path][1],
+	    _tssi_cw_default_mask[1]);
+	tssi_cw_default = rtwb_tssi_sign_extend32(tmp, 8);
+	tssi_alim_offset_1 = tssi_cw_rpt[0] - ((power[0] - power[1]) * 2) -
+	    tssi_cw_rpt[1] + tssi_cw_default;
+	aliment_diff = tssi_alim_offset_1 - tssi_cw_default;
+
+	tmp = rtwb_phy_read32_mask(sc, _tssi_cw_default_addr[path][2],
+	    _tssi_cw_default_mask[2]);
+	tssi_cw_default = rtwb_tssi_sign_extend32(tmp, 8);
+	tssi_alim_offset_2 = tssi_cw_default + aliment_diff;
+
+	tmp = rtwb_phy_read32_mask(sc, _tssi_cw_default_addr[path][3],
+	    _tssi_cw_default_mask[3]);
+	tssi_cw_default = rtwb_tssi_sign_extend32(tmp, 8);
+	tssi_alim_offset_3 = tssi_cw_default + aliment_diff;
+
+	tmp = FIELD_PREP(B_P1_TSSI_ALIM11, (uint32_t)tssi_alim_offset_1) |
+	    FIELD_PREP(B_P1_TSSI_ALIM12, (uint32_t)tssi_alim_offset_2) |
+	    FIELD_PREP(B_P1_TSSI_ALIM13, (uint32_t)tssi_alim_offset_3);
+
+	if (path == RF_PATH_A) {
+		rtwb_phy_write32_mask(sc, R_P0_TSSI_ALIM1,
+		    B_P0_TSSI_ALIM1, tmp);
+		rtwb_phy_write32_mask(sc, R_P0_TSSI_ALIM2,
+		    B_P0_TSSI_ALIM2, tmp);
+	} else {
+		rtwb_phy_write32_mask(sc, R_P1_TSSI_ALIM1,
+		    B_P1_TSSI_ALIM1, tmp);
+		rtwb_phy_write32_mask(sc, R_P1_TSSI_ALIM2,
+		    B_P1_TSSI_ALIM2, tmp);
+	}
+
+	/* rtw89 reads the offsets back for a debug message. */
+	ofst[0] = rtwb_phy_read32_mask(sc, R_P0_TSSI_ALIM3 + (path << 13),
+	    B_P0_TSSI_ALIM31);
+	ofst[1] = rtwb_phy_read32_mask(sc, R_P0_TSSI_ALIM1 + (path << 13),
+	    B_P0_TSSI_ALIM11);
+	ofst[2] = rtwb_phy_read32_mask(sc, R_P0_TSSI_ALIM1 + (path << 13),
+	    B_P0_TSSI_ALIM12);
+	ofst[3] = rtwb_phy_read32_mask(sc, R_P0_TSSI_ALIM1 + (path << 13),
+	    B_P0_TSSI_ALIM13);
+	DPRINTF(("%s: [TSSI PA K] tssi_alim_offset = 0x%x 0x%x 0x%x 0x%x\n",
+	    DEVNAME(sc), ofst[0], ofst[1], ofst[2], ofst[3]));
+
+	tssi->alignment_done[path][band] = 1;
+	tssi->alignment_value[path][band][0] = rtwb_phy_read32_mask(sc,
+	    R_P0_TSSI_ALIM1 + (path << 13), MASKDWORD);
+	tssi->alignment_value[path][band][1] = rtwb_phy_read32_mask(sc,
+	    R_P0_TSSI_ALIM3 + (path << 13), MASKDWORD);
+	tssi->alignment_value[path][band][2] = rtwb_phy_read32_mask(sc,
+	    R_P0_TSSI_ALIM2 + (path << 13), MASKDWORD);
+	tssi->alignment_value[path][band][3] = rtwb_phy_read32_mask(sc,
+	    R_P0_TSSI_ALIM4 + (path << 13), MASKDWORD);
+
+	tssi->check_backup_aligmk[path][ch_idx] = 1;
+	tssi->alignment_backup_by_ch[path][ch_idx][0] = rtwb_phy_read32_mask(sc,
+	    R_P0_TSSI_ALIM1 + (path << 13), MASKDWORD);
+	tssi->alignment_backup_by_ch[path][ch_idx][1] = rtwb_phy_read32_mask(sc,
+	    R_P0_TSSI_ALIM3 + (path << 13), MASKDWORD);
+	tssi->alignment_backup_by_ch[path][ch_idx][2] = rtwb_phy_read32_mask(sc,
+	    R_P0_TSSI_ALIM2 + (path << 13), MASKDWORD);
+	tssi->alignment_backup_by_ch[path][ch_idx][3] = rtwb_phy_read32_mask(sc,
+	    R_P0_TSSI_ALIM4 + (path << 13), MASKDWORD);
+
+	DPRINTF(("%s: [TSSI PA K] path %d band %d alignment 0x%08x 0x%08x "
+	    "0x%08x 0x%08x\n", DEVNAME(sc), path, band,
+	    tssi->alignment_value[path][band][0],
+	    tssi->alignment_value[path][band][1],
+	    tssi->alignment_value[path][band][2],
+	    tssi->alignment_value[path][band][3]));
+
+out:
+	for (i = 0; i < nitems(bb_reg); i++)	/* _tssi_reload_bb_registers */
+		rtwb_phy_write32_mask(sc, bb_reg[i], MASKDWORD,
+		    bb_reg_backup[i]);
+	rtwb_tssi_bb_restore(sc, &tssi_bak);
+	rtwb_tssi_bb_tx_mode_switch(sc);
+}
+
+/* rtw8852b_tssi (RTW89_PHY_0, RTW89_CHANCTX_0) */
+static void
+rtwb_rfk_tssi_hwtx(struct rtwb_softc *sc, int hwtx_en)
 {
 	const struct rtwb_chan *chan = &sc->sc_chan;
 	uint8_t phy_map = rtwb_coex_phymap(sc, RTW89_PHY_0, RF_AB);
@@ -1118,7 +1702,8 @@ rtwb_rfk_tssi(struct rtwb_softc *sc)
 
 		rtwb_mac_stop_sch_tx(sc, &tx_en);
 		rtwb_rfk_tmac_tx_pause(sc, 1);
-		/* _tssi_alimentk is not run: it transmits. */
+		if (hwtx_en)
+			rtwb_tssi_alimentk(sc, i, chan);
 		rtwb_rfk_tmac_tx_pause(sc, 0);
 		rtwb_mac_resume_sch_tx(sc, tx_en);
 	}
@@ -1130,15 +1715,19 @@ rtwb_rfk_tssi(struct rtwb_softc *sc)
 	    BTC_WRFK_ONESHOT_STOP);
 }
 
-/*
- * rtw8852b_tssi_scan (RTW89_PHY_0, current channel). alignment_done is
- * only set by _tssi_alimentk, which rtwb never runs, so every band takes
- * the _tssi_alignment_default branch.
- */
+/* rtw8852b_tssi as rtw8852b_rfk_channel calls it: hwtx_en = true */
+void
+rtwb_rfk_tssi(struct rtwb_softc *sc)
+{
+	rtwb_rfk_tssi_hwtx(sc, 1);
+}
+
+/* rtw8852b_tssi_scan (RTW89_PHY_0, current channel) */
 void
 rtwb_rfk_tssi_scan(struct rtwb_softc *sc)
 {
 	const struct rtwb_chan *chan = &sc->sc_chan;
+	int band = rtwb_tssi_alimk_band(chan->channel);
 	int i;
 
 	rtwb_tssi_disable(sc);
@@ -1147,9 +1736,52 @@ rtwb_rfk_tssi_scan(struct rtwb_softc *sc)
 		rtwb_tssi_rf_setting(sc, i, chan);
 		rtwb_tssi_set_sys(sc, i, chan);
 		rtwb_tssi_set_tmeter_tbl(sc, i, chan);
-		rtwb_tssi_alignment_default(sc, i, chan);
+
+		if (sc->sc_rfk.tssi.alignment_done[i][band])
+			rtwb_tssi_alimentk_done(sc, i, chan);
+		else
+			rtwb_tssi_alignment_default(sc, i, chan);
 	}
 
 	rtwb_tssi_enable(sc);
 	rtwb_tssi_set_efuse_to_de(sc, chan);
+}
+
+/*
+ * rtw8852b_rfk_scan: rtw8852b_wifi_scan_notify and
+ * rtw8852b_tssi_default_txagc (RTW89_PHY_0, RTW89_CHANCTX_0).
+ */
+void
+rtwb_rfk_scan(struct rtwb_softc *sc, int start)
+{
+	const struct rtwb_chan *chan = &sc->sc_chan;
+	uint32_t v0, v1;
+
+	if (start) {
+		if (!sc->sc_rfk.is_tssi_mode[RF_PATH_A] &&
+		    !sc->sc_rfk.is_tssi_mode[RF_PATH_B])
+			rtwb_rfk_tssi_hwtx(sc, 1);
+		return;
+	}
+
+	/* rtw89 reads the offsets for a debug message, before and after. */
+	v0 = rtwb_phy_read32_mask(sc, R_P0_TSSI_TRK, B_P0_TSSI_OFT);
+	v1 = rtwb_phy_read32_mask(sc, R_P1_TSSI_TRK, B_P1_TSSI_OFT);
+	DPRINTF(("%s: SCAN_END 0x5818[7:0]=0x%x 0x7818[7:0]=0x%x\n",
+	    DEVNAME(sc), v0, v1));
+
+	rtwb_phy_write32_mask(sc, R_P0_TSSI_TRK, B_P0_TSSI_OFT, 0xc0);
+	rtwb_phy_write32_mask(sc, R_P1_TSSI_TRK, B_P1_TSSI_OFT, 0xc0);
+	rtwb_phy_write32_mask(sc, R_P0_TSSI_TRK, B_P0_TSSI_OFT_EN, 0x0);
+	rtwb_phy_write32_mask(sc, R_P0_TSSI_TRK, B_P0_TSSI_OFT_EN, 0x1);
+	rtwb_phy_write32_mask(sc, R_P1_TSSI_TRK, B_P1_TSSI_OFT_EN, 0x0);
+	rtwb_phy_write32_mask(sc, R_P1_TSSI_TRK, B_P1_TSSI_OFT_EN, 0x1);
+
+	rtwb_tssi_alimentk_done(sc, RF_PATH_A, chan);
+	rtwb_tssi_alimentk_done(sc, RF_PATH_B, chan);
+
+	v0 = rtwb_phy_read32_mask(sc, R_P0_TSSI_TRK, B_P0_TSSI_OFT);
+	v1 = rtwb_phy_read32_mask(sc, R_P1_TSSI_TRK, B_P1_TSSI_OFT);
+	DPRINTF(("%s: SCAN_END 0x5818[7:0]=0x%x 0x7818[7:0]=0x%x\n",
+	    DEVNAME(sc), v0, v1));
 }

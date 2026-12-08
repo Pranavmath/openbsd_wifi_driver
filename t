@@ -3,6 +3,7 @@
 
 import argparse
 import os
+import re
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools"))
@@ -31,6 +32,8 @@ def cmd_boot(args):
             t.sh("dmesg | diff /tmp/dmesg.boot - | sed -n 's/^> //p'")
         if args.monitor:
             monitor_test(t)
+        if args.scan:
+            scan_test(t, args.scan)
         if args.shell:
             os.system(f"ssh -i {config.SSH_KEY} -p {config.TEST_SSH_PORT} "
                       "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "
@@ -63,8 +66,11 @@ def monitor_test(t):
     """Monitor mode, receive only: tune, capture beacons, retune, capture."""
     t.sh("dmesg > /tmp/dmesg.boot")
     log = []
+    # ifconfig applies media options last, so monitor mode is set first:
+    # a station would start scanning on `up'.
     print("== monitor: up on channel 1")
-    t.sh("ifconfig rtwb0 mediaopt monitor chan 1 up && sleep 2", timeout=60)
+    t.sh("ifconfig rtwb0 mediaopt monitor && ifconfig rtwb0 chan 1 up && "
+         "sleep 2", timeout=60)
     log.append(_capture(t, 1))
     for c in MONITOR_CHANNELS:
         print(f"== monitor: channel {c}")
@@ -73,12 +79,50 @@ def monitor_test(t):
         log.append(_capture(t, c))
     t.sh("ifconfig rtwb0 down && sleep 1", timeout=60)
     print("== monitor: up directly on channel 36")
-    t.sh("ifconfig rtwb0 mediaopt monitor chan 36 up && sleep 2", timeout=60)
+    t.sh("ifconfig rtwb0 mediaopt monitor && ifconfig rtwb0 chan 36 up && "
+         "sleep 2", timeout=60)
     log.append(_capture(t, 36))
     t.sh("ifconfig rtwb0 down -mediaopt monitor", timeout=60)
     with open(os.path.join(config.RUN, "test", "monitor.log"), "w") as f:
         f.write("\n".join(log))
     t.sh("dmesg | diff /tmp/dmesg.boot - | sed -n 's/^> //p'")
+
+
+def _scan_summary(out):
+    """Per SSID: the channels and signal levels `ifconfig scan' lists."""
+    nets = {}
+    for l in out.splitlines():
+        m = re.search(r"nwid (\S+|\"[^\"]*\") chan (\d+) bssid \S+ (-?\d+)(?:dBm|%)", l)
+        if m:
+            nets.setdefault(m[1], []).append((int(m[2]), int(m[3])))
+    print(f"   {sum(map(len, nets.values()))} BSSs, {len(nets)} SSIDs")
+    for ssid, l in sorted(nets.items()):
+        chans = sorted({c for c, _ in l})
+        print(f"     {ssid}: {len(l)} BSSs, channels {chans}, "
+              f"signal {min(r for _, r in l)}..{max(r for _, r in l)}%")
+
+
+def scan_test(t, cycles):
+    """Station mode: each `up' starts net80211's scans (probe requests on
+    active channels); list the results, `down', repeat. Then scan for a
+    network that does not exist, which makes net80211 scan continuously."""
+    t.sh("dmesg > /tmp/dmesg.boot")
+    for i in range(1, cycles + 1):
+        print(f"== scan: up {i}")
+        r = t.sh(f"echo RTWB-STAGE up {i} > /dev/console; "
+                 "ifconfig rtwb0 debug up && sleep 8 && ifconfig rtwb0 scan",
+                 capture=True, timeout=90)
+        _scan_summary(r.stdout.decode(errors="replace"))
+        t.sh(f"echo RTWB-STAGE down {i} > /dev/console; "
+             "ifconfig rtwb0 down && sleep 1", timeout=60)
+    print("== scan: continuous (nwid of no network), 20s")
+    r = t.sh("echo RTWB-STAGE continuous > /dev/console; "
+             "ifconfig rtwb0 nwid rtwb-no-such-network up && sleep 20 && "
+             "ifconfig rtwb0 scan", capture=True, timeout=90)
+    _scan_summary(r.stdout.decode(errors="replace"))
+    t.sh("ifconfig rtwb0 down -nwid -debug", timeout=60)
+    t.sh("dmesg | diff /tmp/dmesg.boot - | sed -n 's/^> //p' | "
+         "grep -vE '^rtwb0: (h2c|c2h) ' | grep -vE 'hw scan: band' | tail -60")
 
 
 def cmd_trace_linux(args):
@@ -89,6 +133,8 @@ def cmd_trace_linux(args):
         script = linuxref.UPDOWN_SCRIPT
     elif args.monitor:
         script = linuxref.MONITOR_SCRIPT
+    elif args.scan:
+        script = linuxref.SCAN_SCRIPT
     else:
         script = linuxref.SCRIPT
     img = linuxref.build_initramfs(script=script)
@@ -171,6 +217,18 @@ def cmd_chancmp(args):
     return 0
 
 
+def cmd_scancmp(args):
+    """Compare our last scan test with Linux's (registers, firmware messages)."""
+    from rtwbt import scancmp
+    ref = os.path.join(config.VM, "ref", "traces")
+    scancmp.compare(os.path.join(ref, "linux-scan.log"),
+                    os.path.join(ref, "linux-scan.console"),
+                    os.path.join(config.RUN, "test", "qemu.log"),
+                    os.path.join(config.RUN, "test", "serial.log"),
+                    args.scan, verbose=args.scan is not None)
+    return 0
+
+
 def main():
     p = argparse.ArgumentParser(prog="t")
     p.add_argument("-v", "--verbose", action="store_true",
@@ -190,6 +248,9 @@ def main():
     b.add_argument("--shell", action="store_true", help="interactive ssh before shutdown")
     b.add_argument("--updown", type=int, metavar="N", default=0,
                    help="run N scripted `ifconfig rtwb0 up/down` cycles")
+    b.add_argument("--scan", type=int, metavar="N", default=0,
+                   help="station mode: N up/scan/down cycles, then continuous "
+                        "scanning (probe requests are transmitted)")
     tl = sub.add_parser("trace-linux", help="record Linux rtw89 reference trace")
     tl.add_argument("--no-trace", action="store_true")
     tl.add_argument("--probe-only", action="store_true",
@@ -198,6 +259,9 @@ def main():
                     help="interface up/down cycles only (no scan, no connect)")
     tl.add_argument("--monitor", action="store_true",
                     help="monitor mode on channels 36, 6, 36, 1 (nothing transmitted)")
+    tl.add_argument("--scan", action="store_true",
+                    help="up, scan, scan, down, up, scan, down; records H2C/C2H "
+                         "contents (probe requests are transmitted)")
     tl.add_argument("--timeout", type=int, default=240)
     sub.add_parser("host-restore", help="give the card back to Linux rtw89")
     tc = sub.add_parser("tracecheck", help="check last test trace against Linux allowlist")
@@ -212,6 +276,10 @@ def main():
     cc.add_argument("--segment", help="list the differences of one segment "
                     "(vif, or 0-4 for set_channel up/36/6/36/1)")
     cc.add_argument("trace", nargs="?")
+    sc = sub.add_parser("scancmp",
+                        help="compare last `boot --trace --scan N` with Linux's "
+                             "`trace-linux --scan`")
+    sc.add_argument("--scan", type=int, help="list the differences of one scan")
     args = p.parse_args()
 
     if args.cmd == "make-base":
@@ -232,6 +300,8 @@ def main():
         return cmd_updowncmp(args)
     elif args.cmd == "chancmp":
         return cmd_chancmp(args)
+    elif args.cmd == "scancmp":
+        return cmd_scancmp(args)
     elif args.cmd == "host-restore":
         card.to_host()
         print(f"card bound to {card.driver()}")

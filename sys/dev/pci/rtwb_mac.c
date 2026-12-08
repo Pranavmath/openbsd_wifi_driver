@@ -1799,6 +1799,18 @@ rtwb_mac_port_cfg_func_sw(struct rtwb_softc *sc)
 	rtwb_write32(sc, rtwb_port_reg(sc, R_AX_BCN_CNT_TMR_P0), 0);
 }
 
+/* rtw89_mac_port_cfg_rx_sync */
+void
+rtwb_mac_port_cfg_rx_sync(struct rtwb_softc *sc, int en)
+{
+	uint32_t port_cfg = rtwb_port_reg(sc, R_AX_PORT_CFG_P0);
+
+	if (en)
+		rtwb_write32_set(sc, port_cfg, B_AX_TSF_UDT_EN);
+	else
+		rtwb_write32_clr(sc, port_cfg, B_AX_TSF_UDT_EN);
+}
+
 /*
  * rtw89_mac_port_update, for a vif that is neither an AP nor associated
  * (net_type NO_LINK): beacon reports, BSSID filtering, TSF sync and
@@ -2031,6 +2043,21 @@ rtwb_mac_remove_vif(struct rtwb_softc *sc)
 }
 
 /*
+ * rtw89_mac_set_rx_fltr (MAC 0): B_AX_RX_FLTR_CFG_MASK is all but the
+ * register's maximum MPDU length, which is kept.
+ */
+void
+rtwb_mac_set_rx_fltr(struct rtwb_softc *sc, uint32_t rx_fltr)
+{
+	uint32_t val;
+
+	val = rtwb_read32(sc, R_AX_RX_FLTR_OPT);
+	val = (val & B_AX_RX_MPDU_MAX_LEN_MASK) |
+	    (rx_fltr & ~B_AX_RX_MPDU_MAX_LEN_MASK);
+	rtwb_write32(sc, R_AX_RX_FLTR_OPT, val);
+}
+
+/*
  * rtw89_ops_configure_filter (MAC 0, no DBCC) for rtwb's two cases.
  * In monitor mode net80211 wants every frame: mac80211 would ask for
  * FIF_OTHER_BSS and FIF_BCN_PRBRESP_PROMISC (but not FIF_FCSFAIL,
@@ -2040,8 +2067,6 @@ rtwb_mac_remove_vif(struct rtwb_softc *sc)
 void
 rtwb_mac_configure_filter(struct rtwb_softc *sc)
 {
-	uint32_t val;
-
 	if (sc->sc_conf_monitor) {
 		/* FIF_OTHER_BSS, FIF_BCN_PRBRESP_PROMISC */
 		sc->sc_rx_fltr &= ~(B_AX_A_A1_MATCH | B_AX_A_BCN_CHK_EN |
@@ -2053,9 +2078,5 @@ rtwb_mac_configure_filter(struct rtwb_softc *sc)
 		sc->sc_rx_fltr &= ~B_AX_SNIFFER_MODE;
 	}
 
-	/* rtw89_mac_set_rx_fltr: B_AX_RX_FLTR_CFG_MASK is ~MPDU_MAX_LEN. */
-	val = rtwb_read32(sc, R_AX_RX_FLTR_OPT);
-	val = (val & B_AX_RX_MPDU_MAX_LEN_MASK) |
-	    (sc->sc_rx_fltr & ~B_AX_RX_MPDU_MAX_LEN_MASK);
-	rtwb_write32(sc, R_AX_RX_FLTR_OPT, val);
+	rtwb_mac_set_rx_fltr(sc, sc->sc_rx_fltr);
 }

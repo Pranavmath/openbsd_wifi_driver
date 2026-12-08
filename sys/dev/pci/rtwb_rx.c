@@ -179,7 +179,7 @@ static const uint8_t rtwb_rx_physt_ie_len[32] = {
 };
 
 static void
-rtwb_rx_to_mac80211(struct rtwb_softc *, const struct rtwb_rx_status *,
+rtwb_rx_to_mac80211(struct rtwb_softc *, struct rtwb_rx_status *,
     struct mbuf *);
 
 /* rtw89_hw_to_rate_info_bw, in MHz */
@@ -238,9 +238,10 @@ rtwb_rx_data_rate(uint16_t data_rate, uint8_t *mode, uint8_t *idx)
 }
 
 /*
- * rtw89_core_update_rx_status. A single PHY and no scan offload: the
- * channel is the current one. A legacy rate stays the hardware rate index
- * until delivery, as in rtw89.
+ * rtw89_core_update_rx_status. A single PHY: the channel is the current
+ * one (rtw89_scan_chan_get while the firmware scans, which keeps it up to
+ * date). A legacy rate stays the hardware rate index until delivery, as
+ * in rtw89.
  */
 static void
 rtwb_rx_update_rx_status(struct rtwb_softc *sc,
@@ -680,6 +681,56 @@ rtwb_rx_tap(struct rtwb_softc *sc, const struct rtwb_rx_status *st,
 #endif
 
 /*
+ * rtw89_core_update_rx_freq_from_ie (rx_freq_from_ie): while the firmware
+ * scans, the channel of a beacon or probe response is the one its DS
+ * Parameter Set or HT Operation element names, if it has one
+ * (cfg80211_get_ies_channel_number looks at the first of each).
+ */
+static void
+rtwb_rx_update_rx_freq_from_ie(struct rtwb_softc *sc, struct mbuf *m,
+    struct rtwb_rx_status *st)
+{
+	const struct ieee80211_frame *wh;
+	const uint8_t *frm, *efrm, *ds = NULL, *htop = NULL;
+	uint8_t subtype;
+	int chan;
+
+	if (!sc->sc_scan.scanning)
+		return;
+
+	wh = mtod(m, const struct ieee80211_frame *);
+	if ((wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) != IEEE80211_FC0_TYPE_MGT)
+		return;
+	subtype = wh->i_fc[0] & IEEE80211_FC0_SUBTYPE_MASK;
+	if (subtype != IEEE80211_FC0_SUBTYPE_BEACON &&
+	    subtype != IEEE80211_FC0_SUBTYPE_PROBE_RESP)
+		return;
+
+	/* Elements follow timestamp, beacon interval and capabilities. */
+	if (m->m_len <= sizeof(*wh) + 12)
+		return;
+	frm = (const uint8_t *)&wh[1] + 12;
+	efrm = mtod(m, const uint8_t *) + m->m_len;
+	while (frm + 2 <= efrm && frm + 2 + frm[1] <= efrm) {
+		if (frm[0] == IEEE80211_ELEMID_DSPARMS && ds == NULL)
+			ds = frm;
+		else if (frm[0] == IEEE80211_ELEMID_HTOP && htop == NULL)
+			htop = frm;
+		frm += 2 + frm[1];
+	}
+
+	if (ds != NULL && ds[1] == 1)
+		chan = ds[2];
+	else if (htop != NULL && htop[1] >= 22)	/* ieee80211_ht_operation */
+		chan = htop[2];			/* primary_chan */
+	else
+		return;
+
+	st->band = chan > 14 ? RTW89_BAND_5G : RTW89_BAND_2G;
+	st->chan = chan;
+}
+
+/*
  * rtw89_core_rx_to_mac80211, with the part of mac80211 that applies:
  * drop frames with a rate it rejects, strip the FCS (rtw89 sets
  * RX_INCLUDES_FCS), tap, and pass the frame to net80211. rxi_rssi is the
@@ -687,7 +738,7 @@ rtwb_rx_tap(struct rtwb_softc *sc, const struct rtwb_rx_status *st,
  * (rtw89_core_validate_rx_signal).
  */
 static void
-rtwb_rx_to_mac80211(struct rtwb_softc *sc, const struct rtwb_rx_status *st,
+rtwb_rx_to_mac80211(struct rtwb_softc *sc, struct rtwb_rx_status *st,
     struct mbuf *m)
 {
 	struct ieee80211com *ic = &sc->sc_ic;
@@ -704,6 +755,7 @@ rtwb_rx_to_mac80211(struct rtwb_softc *sc, const struct rtwb_rx_status *st,
 		return;
 	}
 	m_adj(m, -IEEE80211_CRC_LEN);
+	rtwb_rx_update_rx_freq_from_ie(sc, m, st);
 
 	memset(&rxi, 0, sizeof(rxi));
 	if (st->signal != 0)

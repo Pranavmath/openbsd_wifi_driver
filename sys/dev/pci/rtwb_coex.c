@@ -24,11 +24,11 @@
  * the Wi-Fi side (H2C), sets the antenna grant lines and the PTA tables, and
  * picks a policy in _run_coex() whenever either side changes state.
  *
- * What is ported is what runs between interface start and the first
- * association: the init notification and the RF calibration notifications.
- * At that point no BT report (C2H) has been processed, so the BT side is
- * seen as off (_update_bt_scbd() reads an empty scoreboard), and Wi-Fi has
- * no link. Actions for other states are not ported yet and say so.
+ * The BT side is learned from the firmware's BT reports (scoreboard, BT
+ * info and coex reports, rtw89_btc_c2h_handle), the Wi-Fi side from the
+ * driver's notifications (init, radio state, calibrations, scans, roles).
+ * Wi-Fi link state beyond scanning (association, traffic, LPS) comes with
+ * association; the helpers that need it say what is missing.
  *
  * H2C formats depend on the firmware's coex version. They are those of
  * the rtw89 btc_ver entry for firmware 0.29.29.0 up to (not including)
@@ -80,9 +80,17 @@
 	 RTWB_CXDRVHDR_LEN)
 #define RTWB_CXDRVINFO_PORT_DATA_OFFSET	4
 
-/* t_def: TDMA parameters by type (only CXTD_OFF is used so far). */
-static const struct rtwb_btc_fbtc_tdma rtwb_btc_tdma_off = {
-	CXTDMA_OFF, CXFLC_OFF, CXTPS_OFF, 0, 0, 0, 0, 0
+/* t_def: TDMA parameters by type. */
+static const struct rtwb_btc_fbtc_tdma rtwb_btc_t_def[] = {
+	[CXTD_OFF]	= { CXTDMA_OFF,    CXFLC_OFF, CXTPS_OFF, 0, 0, 0, 0, 0 },
+	[CXTD_OFF_B2]	= { CXTDMA_OFF,    CXFLC_OFF, CXTPS_OFF, 0, 0, 1, 0, 0 },
+	[CXTD_OFF_EXT]	= { CXTDMA_OFF,    CXFLC_OFF, CXTPS_OFF, 0, 0, 2, 0, 0 },
+	[CXTD_FIX]	= { CXTDMA_FIX,    CXFLC_OFF, CXTPS_OFF, 0, 0, 0, 0, 0 },
+	[CXTD_PFIX]	= { CXTDMA_FIX,  CXFLC_NULLP,  CXTPS_ON, 0, 5, 0, 0, 0 },
+	[CXTD_AUTO]	= { CXTDMA_AUTO,   CXFLC_OFF, CXTPS_OFF, 0, 0, 0, 0, 0 },
+	[CXTD_PAUTO]	= { CXTDMA_AUTO, CXFLC_NULLP,  CXTPS_ON, 0, 5, 0, 0, 0 },
+	[CXTD_AUTO2]	= { CXTDMA_AUTO2,  CXFLC_OFF, CXTPS_OFF, 0, 0, 0, 0, 0 },
+	[CXTD_PAUTO2]	= { CXTDMA_AUTO2, CXFLC_NULLP, CXTPS_ON, 0, 5, 0, 0, 0 }
 };
 
 /* s_def: default slot table. */
@@ -671,6 +679,9 @@ rtwb_coex_fw_set_drv_info(struct rtwb_softc *sc, uint8_t index)
 	case CXDRVINFO_CTRL:
 		rtwb_coex_h2c_cxdrv_ctrl(sc);
 		break;
+	case CXDRVINFO_SCAN:
+		/* rtw89 has no case for it: nothing is sent. */
+		break;
 	default:
 		/* TRX, TXPWR, FDDT, MLO and OSI need newer coex versions. */
 		printf("%s: coex drv info %u not ported\n", DEVNAME(sc), index);
@@ -774,8 +785,7 @@ rtwb_coex_fw_rpt_ver(uint32_t rpt)
 }
 
 /*
- * _set_fw_report_map. Only BT0 exists (no dual BT); its link and version
- * fields stay empty until BT reports (C2H) are handled.
+ * _set_fw_report_map. Only BT0 exists (no dual BT).
  */
 static void
 rtwb_coex_set_fw_report_map(struct rtwb_softc *sc)
@@ -814,13 +824,13 @@ rtwb_coex_set_fw_report_map(struct rtwb_softc *sc)
 	bitmap = rtwb_coex_fw_rpt_ver(RPT_EN_BT_AFH_MAP) |
 	    rtwb_coex_fw_rpt_ver(RPT_EN_BT_AFH_MAP_LE) |
 	    rtwb_coex_fw_rpt_ver(RPT_EN_BT_TX_PWR_LVL);
-	if (bt0->link_cnt_now)
+	if (bt0->link_info.link_cnt_now)
 		rpt_map |= bitmap;
 	else
 		rpt_map &= ~bitmap;
 
 	bitmap = rtwb_coex_fw_rpt_ver(RPT_EN_BT_DEVICE_INFO);
-	if (bt0->a2dp_exist && bt0->a2dp_play_latency)
+	if (bt0->link_info.a2dp_exist && bt0->link_info.a2dp_play_latency)
 		rpt_map |= bitmap;
 	else
 		rpt_map &= ~bitmap;
@@ -881,7 +891,8 @@ rtwb_coex_update_bt_ctrl_lps(struct rtwb_softc *sc)
 		lps_ctrl = 0;
 	else if (bt0->whql_test)
 		lps_ctrl = 1;
-	else if (bt0->a2dp_exist || bt0->hfp_exist || bt0->pan_exist)
+	else if (bt0->link_info.a2dp_exist || bt0->link_info.hfp_exist ||
+	    bt0->link_info.pan_exist)
 		lps_ctrl = 1;
 
 	if (dm->lps_ctrl_scbd != lps_ctrl) {
@@ -900,7 +911,8 @@ rtwb_coex_reset_bt_info(struct rtwb_softc *sc)
 
 /*
  * _update_bt_scbd(BTC_BT_1ST): derive the BT state from the scoreboard
- * value the firmware last reported (zero until C2H handling exists).
+ * value the firmware last reported. Like rtw89, the reset on BT enable
+ * also clears the stored value; the state derived from it stays.
  */
 static void
 rtwb_coex_update_bt_scbd(struct rtwb_softc *sc)
@@ -920,7 +932,6 @@ rtwb_coex_update_bt_scbd(struct rtwb_softc *sc)
 	/* reset bt info if bt re-enable */
 	if (bt->enable_now && !bt->enable_last) {
 		rtwb_coex_reset_bt_info(sc);
-		bt->scbd_c2h = val;
 		bt->enable_now = 1;
 		bt->rf_band_map = BIT(RTW89_BAND_2G);
 		bt->link_weight[BTC_BT_B2G] = 5;	/* no-profile */
@@ -930,13 +941,13 @@ rtwb_coex_update_bt_scbd(struct rtwb_softc *sc)
 	bt->mbx_avl = (val & BTC_BSCB_ACT) != 0;
 	bt->whql_test = (val & BTC_BSCB_WHQL) != 0;
 	bt->btg_type = (val & BTC_BSCB_BT_S1) ? BTC_BT_BTG : BTC_BT_ALONE;
-	bt->a2dp_exist = (val & BTC_BSCB_A2DP_ACT) != 0;
-	bt->pan_exist = (val & BTC_BSCB_PAN_ACT) != 0;
-	bt->hfp_exist = (val & BTC_BSCB_HFP_ACT) != 0;
+	bt->link_info.a2dp_exist = (val & BTC_BSCB_A2DP_ACT) != 0;
+	bt->link_info.pan_exist = (val & BTC_BSCB_PAN_ACT) != 0;
+	bt->link_info.hfp_exist = (val & BTC_BSCB_HFP_ACT) != 0;
 	bt->lna_constrain = 4 + ((val & BTC_BSCB_BT_LNAB0) != 0) +
 	    ((val & BTC_BSCB_BT_LNAB1) != 0) * 2;
 	bt->hi_lna_rx = (val & BTC_BSCB_BT_HILNA) != 0;
-	bt->connect = (val & BTC_BSCB_BT_CONNECT) != 0;
+	bt->link_info.connect = (val & BTC_BSCB_BT_CONNECT) != 0;
 	bt->run_patch_code = (val & BTC_BSCB_PATCH_CODE) != 0;
 	bt->scbd = val;
 
@@ -1223,90 +1234,455 @@ rtwb_coex_set_tdma_bind(struct rtwb_softc *sc, int tdma_on)
 	 */
 }
 
+/* _slot_set */
+static void
+rtwb_coex_slot_set(struct rtwb_softc *sc, int sid, uint16_t dur,
+    uint32_t tbl, uint16_t type)
+{
+	struct rtwb_btc_fbtc_slot *slot = &sc->sc_btc.dm.slot[sid];
+
+	slot->dur = dur;
+	slot->cxtbl = tbl;
+	slot->cxtype = type;
+}
+
+/* _slot_set_tbl */
+static void
+rtwb_coex_slot_set_tbl(struct rtwb_softc *sc, int sid, uint32_t tbl)
+{
+	sc->sc_btc.dm.slot[sid].cxtbl = tbl;
+}
+
+/* The W1 (isolated) and B1 (mixed) slots of the TDMA policies. */
+static void
+rtwb_coex_slot_set_w1b1(struct rtwb_softc *sc, uint16_t w1_dur,
+    uint32_t w1_tbl, uint16_t b1_dur, uint32_t b1_tbl)
+{
+	rtwb_coex_slot_set(sc, CXST_W1, w1_dur, w1_tbl, SLOT_ISO);
+	rtwb_coex_slot_set(sc, CXST_B1, b1_dur, b1_tbl, SLOT_MIX);
+}
+
+/* The W1, B1 (BTC_B1_MAX) and B4 slots of the Auto-Slot2 policies. */
+static void
+rtwb_coex_slot_set_auto2(struct rtwb_softc *sc, uint16_t w1_dur,
+    uint32_t w1_tbl, uint32_t b1_tbl, uint16_t b4_dur, uint32_t b4_tbl)
+{
+	rtwb_coex_slot_set_w1b1(sc, w1_dur, w1_tbl, BTC_B1_MAX, b1_tbl);
+	rtwb_coex_slot_set(sc, CXST_B4, b4_dur, b4_tbl, SLOT_MIX);
+}
+
 /*
- * rtw89_btc_set_policy_v1. Only the TDMA-off policies are ported; the
- * others need BT profile state from firmware reports.
+ * rtw89_btc_set_policy_v1. The beacon-protect E-slot null-TX roles
+ * (eslot_ctrl) and the leak slot (leak_ap) are only set up for LE audio
+ * broadcast and for NULL-AP reports in newer report formats, neither of
+ * which this firmware's coex version produces. The slot sync error flag
+ * comes from slot reports, which are never enabled, and cli_h2c_cmd from
+ * debugfs.
  */
-static int
+static void
 rtwb_coex_set_policy_v1(struct rtwb_softc *sc, uint16_t policy_type)
 {
 	struct rtwb_btc *btc = &sc->sc_btc;
 	struct rtwb_btc_dm *dm = &btc->dm;
-	struct rtwb_btc_fbtc_slot *off = &dm->slot[CXST_OFF];
+	struct rtwb_btc_wl_info *wl = &btc->wl;
+	struct rtwb_btc_bt_link_info *b = &btc->bt0.link_info;
+	struct rtwb_btc_fbtc_slot *s = dm->slot;
+	const struct rtwb_btc_fbtc_slot *s_def = rtwb_btc_s_def;
+	const uint32_t *cxtbl = rtwb_btc_cxtbl;
+	uint32_t tbl_w1, tbl_b1, tbl_b4;
+	uint16_t dur_1 = 0, dur_2;
+	int tdma_on = 0;
 	uint8_t type;
 
-	if (btc->wl.lps) {
-		dm->slot[CXST_E2G] = rtwb_btc_s_def[CXST_E2G];
-		dm->slot[CXST_E5G] = rtwb_btc_s_def[CXST_E5G];
-		dm->slot[CXST_EBT] = rtwb_btc_s_def[CXST_EBT];
+	if (wl->lps) {
+		s[CXST_E2G] = s_def[CXST_E2G];
+		s[CXST_E5G] = s_def[CXST_E5G];
+		s[CXST_EBT] = s_def[CXST_EBT];
 	}
 
 	type = FIELD_GET(BTC_CXP_MASK, policy_type);
-	if (type != BTC_CXP_OFF) {
-		printf("%s: coex policy 0x%04x not ported\n", DEVNAME(sc),
-		    policy_type);
-		return EOPNOTSUPP;
+
+	if (btc->ant_type == BTC_ANT_SHARED) {
+		if (wl->_4way)
+			tbl_w1 = cxtbl[1];
+		else if (b->hid_exist && b->hid_type == BTC_HID_218)
+			tbl_w1 = cxtbl[7]; /* Ack/BA no break bt Hi-Pri-rx */
+		else
+			tbl_w1 = cxtbl[8];
+
+		if (b->hid_exist && b->hid_type == BTC_HID_218) {
+			tbl_b1 = cxtbl[4]; /* Ack/BA no break bt Hi-Pri-rx */
+			tbl_b4 = cxtbl[4];
+		} else {
+			tbl_b1 = cxtbl[2];
+			tbl_b4 = cxtbl[2];
+		}
+	} else {
+		tbl_b1 = cxtbl[17];
+		tbl_b4 = cxtbl[17];
+
+		if (wl->bg_mode)
+			tbl_w1 = cxtbl[8];
+		else if ((wl->traffic_dir & BIT(RTW89_TFC_UL)) &&
+		    b->hid_exist)
+			tbl_w1 = cxtbl[19];
+		else
+			tbl_w1 = cxtbl[16];
 	}
 
-	/* BTC_CXP_OFF: TDMA off */
-	dm->tdma = rtwb_btc_tdma_off;
-	*off = rtwb_btc_s_def[CXST_OFF];
+	switch (type) {
+	case BTC_CXP_USERDEF0:
+		btc->update_policy_force = 1;
+		dm->tdma = rtwb_btc_t_def[CXTD_OFF];
+		s[CXST_OFF] = s_def[CXST_OFF];
+		rtwb_coex_slot_set_tbl(sc, CXST_OFF, cxtbl[2]);
+		break;
+	case BTC_CXP_OFF: /* TDMA off */
+		tdma_on = 0;
+		dm->tdma = rtwb_btc_t_def[CXTD_OFF];
+		s[CXST_OFF] = s_def[CXST_OFF];
 
-	switch (policy_type) {
-	case BTC_CXP_OFF_BT:
-		off->cxtbl = rtwb_btc_cxtbl[2];
+		switch (policy_type) {
+		case BTC_CXP_OFF_BT:
+			rtwb_coex_slot_set_tbl(sc, CXST_OFF, cxtbl[2]);
+			break;
+		case BTC_CXP_OFF_WL:
+			rtwb_coex_slot_set_tbl(sc, CXST_OFF, cxtbl[1]);
+			break;
+		case BTC_CXP_OFF_WL2:
+			rtwb_coex_slot_set_tbl(sc, CXST_OFF, cxtbl[1]);
+			s[CXST_OFF].cxtype = SLOT_ISO;
+			break;
+		case BTC_CXP_OFF_EQ0:
+			rtwb_coex_slot_set_tbl(sc, CXST_OFF, cxtbl[0]);
+			s[CXST_OFF].cxtype = SLOT_ISO;
+			break;
+		case BTC_CXP_OFF_EQ1:
+			rtwb_coex_slot_set_tbl(sc, CXST_OFF, cxtbl[16]);
+			break;
+		case BTC_CXP_OFF_EQ2:
+			rtwb_coex_slot_set_tbl(sc, CXST_OFF, cxtbl[0]);
+			break;
+		case BTC_CXP_OFF_EQ3:
+			rtwb_coex_slot_set_tbl(sc, CXST_OFF, cxtbl[24]);
+			break;
+		case BTC_CXP_OFF_EQ4:
+			rtwb_coex_slot_set_tbl(sc, CXST_OFF, cxtbl[26]);
+			break;
+		case BTC_CXP_OFF_EQ5:
+			rtwb_coex_slot_set_tbl(sc, CXST_OFF, cxtbl[27]);
+			break;
+		case BTC_CXP_OFF_BWB0:
+			rtwb_coex_slot_set_tbl(sc, CXST_OFF, cxtbl[5]);
+			break;
+		case BTC_CXP_OFF_BWB1:
+			rtwb_coex_slot_set_tbl(sc, CXST_OFF, cxtbl[8]);
+			break;
+		case BTC_CXP_OFF_BWB2:
+			rtwb_coex_slot_set_tbl(sc, CXST_OFF, cxtbl[7]);
+			break;
+		case BTC_CXP_OFF_BWB3:
+			rtwb_coex_slot_set_tbl(sc, CXST_OFF, cxtbl[6]);
+			break;
+		default:
+			break;
+		}
 		break;
-	case BTC_CXP_OFF_WL:
-		off->cxtbl = rtwb_btc_cxtbl[1];
+	case BTC_CXP_OFFB: /* TDMA off + beacon protect */
+		tdma_on = 0;
+		dm->tdma = rtwb_btc_t_def[CXTD_OFF_B2];
+		s[CXST_OFF] = s_def[CXST_OFF];
+		rtwb_coex_slot_set(sc, CXST_B2, 10, cxtbl[1], SLOT_ISO);
+
+		switch (policy_type) {
+		case BTC_CXP_OFFB_BWB0:
+			rtwb_coex_slot_set_tbl(sc, CXST_OFF, cxtbl[5]);
+			break;
+		case BTC_CXP_OFFB_BWB1:
+			rtwb_coex_slot_set_tbl(sc, CXST_OFF, cxtbl[8]);
+			break;
+		case BTC_CXP_OFFB_BWB2:
+			rtwb_coex_slot_set_tbl(sc, CXST_OFF, cxtbl[7]);
+			break;
+		case BTC_CXP_OFFB_BWB3:
+			rtwb_coex_slot_set_tbl(sc, CXST_OFF, cxtbl[6]);
+			break;
+		case BTC_CXP_OFFB_BWB4:
+			rtwb_coex_slot_set_tbl(sc, CXST_OFF, cxtbl[2]);
+			break;
+		}
 		break;
-	case BTC_CXP_OFF_WL2:
-		off->cxtbl = rtwb_btc_cxtbl[1];
-		off->cxtype = SLOT_ISO;
+	case BTC_CXP_OFFE: /* TDMA off + beacon protect + Ext_control */
+		tdma_on = 1;
+		dm->tdma = rtwb_btc_t_def[CXTD_OFF_EXT];
+
+		/* To avoid wl-s0 tx break by hid/hfp tx */
+		if (b->hid_exist || b->hfp_exist)
+			tbl_w1 = cxtbl[16];
+
+		dur_2 = dm->e2g_slot_limit;
+
+		switch (policy_type) {
+		case BTC_CXP_OFFE_2GBWISOB: /* for normal-case */
+			rtwb_coex_slot_set(sc, CXST_E2G, dur_1, tbl_w1,
+			    SLOT_ISO);
+			s[CXST_EBT] = s_def[CXST_EBT];
+			s[CXST_EBT].dur = dur_2;
+			break;
+		case BTC_CXP_OFFE_2GISOB: /* for bt no-link */
+			rtwb_coex_slot_set(sc, CXST_E2G, dur_1, cxtbl[1],
+			    SLOT_ISO);
+			s[CXST_EBT] = s_def[CXST_EBT];
+			s[CXST_EBT].dur = dur_2;
+			break;
+		case BTC_CXP_OFFE_DEF:
+			s[CXST_E2G] = s_def[CXST_E2G];
+			s[CXST_E5G] = s_def[CXST_E5G];
+			s[CXST_EBT] = s_def[CXST_EBT];
+			s[CXST_ENULL] = s_def[CXST_ENULL];
+			s[CXST_EBT].dur = dur_2;
+			break;
+		case BTC_CXP_OFFE_DEF2:
+			rtwb_coex_slot_set(sc, CXST_E2G, 20, cxtbl[1],
+			    SLOT_ISO);
+			s[CXST_E5G] = s_def[CXST_E5G];
+			s[CXST_EBT] = s_def[CXST_EBT];
+			s[CXST_ENULL] = s_def[CXST_ENULL];
+			s[CXST_EBT].dur = dur_2;
+			break;
+		case BTC_CXP_OFFE_2GBWMIXB:
+			if (b->a2dp_exist)
+				rtwb_coex_slot_set(sc, CXST_E2G, dur_1,
+				    cxtbl[2], SLOT_MIX);
+			else
+				rtwb_coex_slot_set(sc, CXST_E2G, dur_1,
+				    tbl_w1, SLOT_MIX);
+			/* rtw89 sets 40 ms, then overrides it with dur_2. */
+			s[CXST_EBT] = s_def[CXST_EBT];
+			s[CXST_EBT].dur = dur_2;
+			break;
+		case BTC_CXP_OFFE_WL: /* for 4-way */
+			rtwb_coex_slot_set(sc, CXST_E2G, dur_1, cxtbl[1],
+			    SLOT_MIX);
+			rtwb_coex_slot_set(sc, CXST_EBT, dur_1, cxtbl[1],
+			    SLOT_MIX);
+			break;
+		default:
+			break;
+		}
+		s[CXST_E5G] = s_def[CXST_E5G];
+		s[CXST_OFF] = s_def[CXST_OFF];
 		break;
-	case BTC_CXP_OFF_EQ0:
-		off->cxtbl = rtwb_btc_cxtbl[0];
-		off->cxtype = SLOT_ISO;
+	case BTC_CXP_FIX: /* TDMA Fix-Slot */
+		tdma_on = 1;
+		dm->tdma = rtwb_btc_t_def[CXTD_FIX];
+
+		switch (policy_type) {
+		case BTC_CXP_FIX_TD3030:
+			rtwb_coex_slot_set_w1b1(sc, 30, tbl_w1, 30, tbl_b1);
+			break;
+		case BTC_CXP_FIX_TD5050:
+			rtwb_coex_slot_set_w1b1(sc, 50, tbl_w1, 50, tbl_b1);
+			break;
+		case BTC_CXP_FIX_TD2030:
+			rtwb_coex_slot_set_w1b1(sc, 20, tbl_w1, 30, tbl_b1);
+			break;
+		case BTC_CXP_FIX_TD4010:
+			rtwb_coex_slot_set_w1b1(sc, 40, tbl_w1, 10, tbl_b1);
+			break;
+		case BTC_CXP_FIX_TD4010ISO:
+			rtwb_coex_slot_set_w1b1(sc, 40, cxtbl[1], 10, tbl_b1);
+			break;
+		case BTC_CXP_FIX_TD4010ISO_DL:
+			rtwb_coex_slot_set(sc, CXST_W1, 40, cxtbl[25],
+			    SLOT_ISO);
+			rtwb_coex_slot_set(sc, CXST_B1, 10, cxtbl[25],
+			    SLOT_ISO);
+			break;
+		case BTC_CXP_FIX_TD4010ISO_UL:
+			rtwb_coex_slot_set_w1b1(sc, 40, cxtbl[20], 10,
+			    cxtbl[25]);
+			break;
+		case BTC_CXP_FIX_TD7010:
+			rtwb_coex_slot_set_w1b1(sc, 70, tbl_w1, 10, tbl_b1);
+			break;
+		case BTC_CXP_FIX_TD2060:
+			rtwb_coex_slot_set_w1b1(sc, 20, tbl_w1, 60, tbl_b1);
+			break;
+		case BTC_CXP_FIX_TD3060:
+			rtwb_coex_slot_set_w1b1(sc, 30, tbl_w1, 60, tbl_b1);
+			break;
+		case BTC_CXP_FIX_TD2080:
+			rtwb_coex_slot_set_w1b1(sc, 20, tbl_w1, 80, tbl_b1);
+			break;
+		case BTC_CXP_FIX_TDW1B1: /* W1:B1 = user-define */
+			rtwb_coex_slot_set_w1b1(sc, dm->slot_dur[CXST_W1],
+			    tbl_w1, dm->slot_dur[CXST_B1], tbl_b1);
+			break;
+		default:
+			break;
+		}
 		break;
-	case BTC_CXP_OFF_EQ1:
-		off->cxtbl = rtwb_btc_cxtbl[16];
+	case BTC_CXP_PFIX: /* PS-TDMA Fix-Slot */
+		tdma_on = 1;
+		dm->tdma = rtwb_btc_t_def[CXTD_PFIX];
+
+		switch (policy_type) {
+		case BTC_CXP_PFIX_TD3030:
+			rtwb_coex_slot_set_w1b1(sc, 30, tbl_w1, 30, tbl_b1);
+			break;
+		case BTC_CXP_PFIX_TD5050:
+			rtwb_coex_slot_set_w1b1(sc, 50, tbl_w1, 50, tbl_b1);
+			break;
+		case BTC_CXP_PFIX_TD2030:
+			rtwb_coex_slot_set_w1b1(sc, 20, tbl_w1, 30, tbl_b1);
+			break;
+		case BTC_CXP_PFIX_TD2060:
+			rtwb_coex_slot_set_w1b1(sc, 20, tbl_w1, 60, tbl_b1);
+			break;
+		case BTC_CXP_PFIX_TD3070:
+			rtwb_coex_slot_set_w1b1(sc, 30, tbl_w1, 60, tbl_b1);
+			break;
+		case BTC_CXP_PFIX_TD2080:
+			rtwb_coex_slot_set_w1b1(sc, 20, tbl_w1, 80, tbl_b1);
+			break;
+		case BTC_CXP_PFIX_TDW1B1: /* W1:B1 = user-define */
+			rtwb_coex_slot_set_w1b1(sc, dm->slot_dur[CXST_W1],
+			    tbl_w1, dm->slot_dur[CXST_B1], tbl_b1);
+			break;
+		default:
+			break;
+		}
 		break;
-	case BTC_CXP_OFF_EQ2:
-		off->cxtbl = rtwb_btc_cxtbl[0];
+	case BTC_CXP_AUTO: /* TDMA Auto-Slot */
+		tdma_on = 1;
+		dm->tdma = rtwb_btc_t_def[CXTD_AUTO];
+
+		switch (policy_type) {
+		case BTC_CXP_AUTO_TD50B1:
+			rtwb_coex_slot_set_w1b1(sc, 50, tbl_w1, BTC_B1_MAX,
+			    tbl_b1);
+			break;
+		case BTC_CXP_AUTO_TD60B1:
+			rtwb_coex_slot_set_w1b1(sc, 60, tbl_w1, BTC_B1_MAX,
+			    tbl_b1);
+			break;
+		case BTC_CXP_AUTO_TD20B1:
+			rtwb_coex_slot_set_w1b1(sc, 20, tbl_w1, BTC_B1_MAX,
+			    tbl_b1);
+			break;
+		case BTC_CXP_AUTO_TDW1B1: /* W1:B1 = user-define */
+			rtwb_coex_slot_set_w1b1(sc, dm->slot_dur[CXST_W1],
+			    tbl_w1, dm->slot_dur[CXST_B1], tbl_b1);
+			break;
+		default:
+			break;
+		}
 		break;
-	case BTC_CXP_OFF_EQ3:
-		off->cxtbl = rtwb_btc_cxtbl[24];
+	case BTC_CXP_PAUTO: /* PS-TDMA Auto-Slot */
+		tdma_on = 1;
+		dm->tdma = rtwb_btc_t_def[CXTD_PAUTO];
+
+		switch (policy_type) {
+		case BTC_CXP_PAUTO_TD50B1:
+			rtwb_coex_slot_set_w1b1(sc, 50, tbl_w1, BTC_B1_MAX,
+			    tbl_b1);
+			break;
+		case BTC_CXP_PAUTO_TD60B1:
+			rtwb_coex_slot_set_w1b1(sc, 60, tbl_w1, BTC_B1_MAX,
+			    tbl_b1);
+			break;
+		case BTC_CXP_PAUTO_TD20B1:
+			rtwb_coex_slot_set_w1b1(sc, 20, tbl_w1, BTC_B1_MAX,
+			    tbl_b1);
+			break;
+		case BTC_CXP_PAUTO_TDW1B1:
+			rtwb_coex_slot_set_w1b1(sc, dm->slot_dur[CXST_W1],
+			    tbl_w1, dm->slot_dur[CXST_B1], tbl_b1);
+			break;
+		default:
+			break;
+		}
 		break;
-	case BTC_CXP_OFF_EQ4:
-		off->cxtbl = rtwb_btc_cxtbl[26];
+	case BTC_CXP_AUTO2: /* TDMA Auto-Slot2 */
+		tdma_on = 1;
+		dm->tdma = rtwb_btc_t_def[CXTD_AUTO2];
+
+		switch (policy_type) {
+		case BTC_CXP_AUTO2_TD3050:
+			rtwb_coex_slot_set_auto2(sc, 30, tbl_w1, tbl_b1, 50,
+			    tbl_b4);
+			break;
+		case BTC_CXP_AUTO2_TD3070:
+			rtwb_coex_slot_set_auto2(sc, 30, tbl_w1, tbl_b1, 70,
+			    tbl_b4);
+			break;
+		case BTC_CXP_AUTO2_TD5050:
+			rtwb_coex_slot_set_auto2(sc, 50, tbl_w1, tbl_b1, 50,
+			    tbl_b4);
+			break;
+		case BTC_CXP_AUTO2_TD6060:
+			rtwb_coex_slot_set_auto2(sc, 60, tbl_w1, tbl_b1, 60,
+			    tbl_b4);
+			break;
+		case BTC_CXP_AUTO2_TD2080:
+			rtwb_coex_slot_set_auto2(sc, 20, tbl_w1, tbl_b1, 80,
+			    tbl_b4);
+			break;
+		case BTC_CXP_AUTO2_TDW1B4: /* W1:B1 = user-define */
+			rtwb_coex_slot_set_w1b1(sc, dm->slot_dur[CXST_W1],
+			    tbl_w1, dm->slot_dur[CXST_B1], tbl_b1);
+			rtwb_coex_slot_set(sc, CXST_B4, dm->slot_dur[CXST_B4],
+			    tbl_b4, SLOT_MIX);
+			break;
+		default:
+			break;
+		}
 		break;
-	case BTC_CXP_OFF_EQ5:
-		off->cxtbl = rtwb_btc_cxtbl[27];
-		break;
-	case BTC_CXP_OFF_BWB0:
-		off->cxtbl = rtwb_btc_cxtbl[5];
-		break;
-	case BTC_CXP_OFF_BWB1:
-		off->cxtbl = rtwb_btc_cxtbl[8];
-		break;
-	case BTC_CXP_OFF_BWB2:
-		off->cxtbl = rtwb_btc_cxtbl[7];
-		break;
-	case BTC_CXP_OFF_BWB3:
-		off->cxtbl = rtwb_btc_cxtbl[6];
-		break;
-	default:
+	case BTC_CXP_PAUTO2: /* PS-TDMA Auto-Slot2 */
+		tdma_on = 1;
+		dm->tdma = rtwb_btc_t_def[CXTD_PAUTO2];
+
+		switch (policy_type) {
+		case BTC_CXP_PAUTO2_TD3050:
+			rtwb_coex_slot_set_auto2(sc, 30, tbl_w1, tbl_b1, 50,
+			    tbl_b4);
+			break;
+		case BTC_CXP_PAUTO2_TD3070:
+			rtwb_coex_slot_set_auto2(sc, 30, tbl_w1, tbl_b1, 70,
+			    tbl_b4);
+			break;
+		case BTC_CXP_PAUTO2_TD5050:
+			rtwb_coex_slot_set_auto2(sc, 50, tbl_w1, tbl_b1, 50,
+			    tbl_b4);
+			break;
+		case BTC_CXP_PAUTO2_TD6060:
+			rtwb_coex_slot_set_auto2(sc, 60, tbl_w1, tbl_b1, 60,
+			    tbl_b4);
+			break;
+		case BTC_CXP_PAUTO2_TD2080:
+			rtwb_coex_slot_set_auto2(sc, 20, tbl_w1, tbl_b1, 80,
+			    tbl_b4);
+			break;
+		case BTC_CXP_PAUTO2_TDW1B4: /* W1:B1 = user-define */
+			rtwb_coex_slot_set_w1b1(sc, dm->slot_dur[CXST_W1],
+			    tbl_w1, dm->slot_dur[CXST_B1], tbl_b1);
+			rtwb_coex_slot_set(sc, CXST_B4, dm->slot_dur[CXST_B4],
+			    tbl_b4, SLOT_MIX);
+			break;
+		default:
+			break;
+		}
 		break;
 	}
 
-	/* The leak slot needs leak_ap, which only NULL-AP policies set. */
-
-	if (dm->tdma_instant_excute || dm->lps_ctrl_change) {
+	if (dm->tdma_instant_excute || dm->tdma_no_sync ||
+	    dm->lps_ctrl_change) {
 		dm->tdma.option_ctrl |= BIT(0);
 		btc->update_policy_force = 1;
 	}
 
-	rtwb_coex_set_tdma_bind(sc, 0);
-	return 0;
+	rtwb_coex_set_tdma_bind(sc, tdma_on);
 }
 
 /* _append_tdma (fcxtdma 3: struct rtw89_btc_fbtc_tdma_v3) */
@@ -1409,8 +1785,7 @@ static void
 rtwb_coex_set_policy(struct rtwb_softc *sc, uint16_t policy_type,
     uint8_t action)
 {
-	if (rtwb_coex_set_policy_v1(sc, policy_type) != 0)
-		return;
+	rtwb_coex_set_policy_v1(sc, policy_type);
 	rtwb_coex_fw_set_policy(sc, policy_type, action);
 }
 
@@ -1492,10 +1867,10 @@ rtwb_coex_set_wl_preagc_ctrl(struct rtwb_softc *sc)
 	else if (dm->tdd_bind.rf_band == BIT(RTW89_BAND_5G))
 		is_preagc = BTC_PREAGC_DISABLE;
 	else if (rinfo->link_mode == BTC_WLINK_NOLINK ||
-	    bt->link_cnt_now == 0)
+	    bt->link_info.link_cnt_now == 0)
 		is_preagc = BTC_PREAGC_DISABLE;
 	else if (dm->tdma_now.type != CXTDMA_OFF &&
-	    !bt->hfp_exist && !bt->hid_exist &&
+	    !bt->link_info.hfp_exist && !bt->link_info.hid_exist &&
 	    dm->fddt_train == BTC_FDDT_DISABLE)
 		is_preagc = BTC_PREAGC_DISABLE;
 	else if (rinfo->dbcc_en && rinfo->dbcc_2g_phy != RTW89_PHY_1)
@@ -1692,16 +2067,612 @@ rtwb_coex_action_wl_rfk(struct rtwb_softc *sc)
 	}
 }
 
+/* _action_wl_only */
+static void
+rtwb_coex_action_wl_only(struct rtwb_softc *sc)
+{
+	rtwb_coex_set_ant(sc, FC_EXEC, BTC_PHY_ALL, BTC_ANT_WONLY);
+	rtwb_coex_set_policy(sc, BTC_CXP_OFF_BT, BTC_ACT_WL_ONLY);
+}
+
+/* _action_freerun */
+static void
+rtwb_coex_action_freerun(struct rtwb_softc *sc)
+{
+	rtwb_coex_set_ant(sc, FC_EXEC, BTC_PHY_ALL, BTC_ANT_FREERUN);
+	rtwb_coex_set_policy(sc, BTC_CXP_OFF_BT, BTC_ACT_FREERUN);
+
+	sc->sc_btc.dm.freerun = 1;
+}
+
+/* _action_bt_whql */
+static void
+rtwb_coex_action_bt_whql(struct rtwb_softc *sc)
+{
+	rtwb_coex_set_ant(sc, FC_EXEC, BTC_PHY_ALL, BTC_ANT_W2G);
+	rtwb_coex_set_policy(sc, BTC_CXP_OFF_BT, BTC_ACT_BT_WHQL);
+}
+
+/* _action_bt_idle */
+static void
+rtwb_coex_action_bt_idle(struct rtwb_softc *sc)
+{
+	struct rtwb_btc *btc = &sc->sc_btc;
+
+	rtwb_coex_set_ant(sc, NM_EXEC, BTC_PHY_ALL, BTC_ANT_W2G);
+
+	if (btc->ant_type == BTC_ANT_SHARED) { /* shared-antenna */
+		switch (btc->state_map) {
+		case BTC_WBUSY_BNOSCAN: /* wl-busy + bt idle */
+		case BTC_WSCAN_BNOSCAN: /* wl-scan + bt-idle */
+			if (btc->bt0.link_info.connect)
+				rtwb_coex_set_policy(sc, BTC_CXP_FIX_TD4010,
+				    BTC_ACT_BT_IDLE);
+			else if (btc->wl.traffic_dir & BIT(RTW89_TFC_DL))
+				rtwb_coex_set_policy(sc,
+				    BTC_CXP_FIX_TD4010ISO_DL, BTC_ACT_BT_IDLE);
+			else
+				rtwb_coex_set_policy(sc,
+				    BTC_CXP_FIX_TD4010ISO_UL, BTC_ACT_BT_IDLE);
+			break;
+		case BTC_WBUSY_BSCAN: /* wl-busy + bt-inq */
+			rtwb_coex_set_policy(sc, BTC_CXP_PFIX_TD5050,
+			    BTC_ACT_BT_IDLE);
+			break;
+		case BTC_WSCAN_BSCAN: /* wl-scan + bt-inq */
+			rtwb_coex_set_policy(sc, BTC_CXP_FIX_TD5050,
+			    BTC_ACT_BT_IDLE);
+			break;
+		case BTC_WLINKING: /* wl-connecting + bt-inq or bt-idle */
+			rtwb_coex_set_policy(sc, BTC_CXP_FIX_TD7010,
+			    BTC_ACT_BT_IDLE);
+			break;
+		case BTC_WIDLE: /* wl-idle + bt-idle */
+			rtwb_coex_set_policy(sc, BTC_CXP_OFF_BWB1,
+			    BTC_ACT_BT_IDLE);
+			break;
+		}
+	} else { /* dedicated-antenna */
+		rtwb_coex_set_policy(sc, BTC_CXP_OFF_EQ0, BTC_ACT_BT_IDLE);
+	}
+}
+
+/* _action_bt_hfp */
+static void
+rtwb_coex_action_bt_hfp(struct rtwb_softc *sc)
+{
+	struct rtwb_btc *btc = &sc->sc_btc;
+	struct rtwb_btc_wl_info *wl = &btc->wl;
+
+	rtwb_coex_set_ant(sc, NM_EXEC, BTC_PHY_ALL, BTC_ANT_W2G);
+
+	if (btc->ant_type == BTC_ANT_SHARED) {
+		if (wl->_4way) {
+			rtwb_coex_set_policy(sc, BTC_CXP_OFF_WL,
+			    BTC_ACT_BT_HFP);
+		} else if (wl->traffic_dir & BIT(RTW89_TFC_UL)) {
+			btc->bt0.scan_rx_low_pri = 1;
+			rtwb_coex_set_policy(sc, BTC_CXP_OFF_BWB2,
+			    BTC_ACT_BT_HFP);
+		} else {
+			rtwb_coex_set_policy(sc, BTC_CXP_OFF_BWB1,
+			    BTC_ACT_BT_HFP);
+		}
+	} else {
+		if (wl->bg_mode)
+			rtwb_coex_set_policy(sc, BTC_CXP_OFF_BWB1,
+			    BTC_ACT_BT_HFP);
+		else if (wl->traffic_dir & BIT(RTW89_TFC_UL))
+			rtwb_coex_set_policy(sc, BTC_CXP_OFF_EQ5,
+			    BTC_ACT_BT_HFP);
+		else
+			rtwb_coex_set_policy(sc, BTC_CXP_OFF_EQ2,
+			    BTC_ACT_BT_HFP);
+	}
+}
+
+/* _action_bt_hid (the 8852B's coex para_ver is 0) */
+static void
+rtwb_coex_action_bt_hid(struct rtwb_softc *sc)
+{
+	struct rtwb_btc *btc = &sc->sc_btc;
+	struct rtwb_btc_wl_info *wl = &btc->wl;
+	struct rtwb_btc_bt_link_info *b = &btc->bt0.link_info;
+	uint16_t policy_type = BTC_CXP_OFF_BT;
+
+	rtwb_coex_set_ant(sc, NM_EXEC, BTC_PHY_ALL, BTC_ANT_W2G);
+
+	if (btc->ant_type == BTC_ANT_SHARED) { /* shared-antenna */
+		if (wl->_4way) {
+			policy_type = BTC_CXP_OFF_WL;
+		} else if (wl->traffic_dir & BIT(RTW89_TFC_UL)) {
+			btc->bt0.scan_rx_low_pri = 1;
+			if (b->hid_type & BTC_HID_BLE)
+				policy_type = BTC_CXP_OFF_BWB0;
+			else
+				policy_type = BTC_CXP_OFF_BWB2;
+		} else if (b->hid_type == BTC_HID_218) {
+			btc->bt0.scan_rx_low_pri = 1;
+			policy_type = BTC_CXP_OFF_BWB2;
+		} else {
+			policy_type = BTC_CXP_OFF_BWB1;
+		}
+	} else { /* dedicated-antenna */
+		if (wl->bg_mode)
+			policy_type = BTC_CXP_OFF_BWB1;
+		else if (wl->traffic_dir & BIT(RTW89_TFC_UL))
+			policy_type = BTC_CXP_OFF_EQ4;
+		else
+			policy_type = BTC_CXP_OFF_EQ3;
+	}
+
+	rtwb_coex_set_policy(sc, policy_type, BTC_ACT_BT_HID);
+}
+
+/* _action_bt_a2dp */
+static void
+rtwb_coex_action_bt_a2dp(struct rtwb_softc *sc)
+{
+	struct rtwb_btc *btc = &sc->sc_btc;
+	struct rtwb_btc_dm *dm = &btc->dm;
+
+	rtwb_coex_set_ant(sc, NM_EXEC, BTC_PHY_ALL, BTC_ANT_W2G);
+
+	dm->slot_dur[CXST_W1] = 20;
+	dm->slot_dur[CXST_B1] = BTC_B1_MAX;
+
+	switch (btc->state_map) {
+	case BTC_WBUSY_BNOSCAN: /* wl-busy + bt-A2DP */
+		rtwb_coex_set_policy(sc, BTC_CXP_PAUTO_TDW1B1,
+		    BTC_ACT_BT_A2DP);
+		break;
+	case BTC_WBUSY_BSCAN: /* wl-busy + bt-inq + bt-A2DP */
+		rtwb_coex_set_policy(sc, BTC_CXP_PAUTO2_TD3050,
+		    BTC_ACT_BT_A2DP);
+		break;
+	case BTC_WSCAN_BSCAN: /* wl-scan + bt-inq + bt-A2DP */
+		rtwb_coex_set_policy(sc, BTC_CXP_AUTO2_TD3050,
+		    BTC_ACT_BT_A2DP);
+		break;
+	case BTC_WSCAN_BNOSCAN: /* wl-scan + bt-A2DP */
+	case BTC_WLINKING: /* wl-connecting + bt-A2DP */
+		if (btc->wl.rfk_info.con_rfk)
+			rtwb_coex_set_policy(sc, BTC_CXP_OFF_BT,
+			    BTC_ACT_BT_A2DP);
+		else
+			rtwb_coex_set_policy(sc, BTC_CXP_AUTO_TDW1B1,
+			    BTC_ACT_BT_A2DP);
+		break;
+	case BTC_WIDLE: /* wl-idle + bt-A2DP */
+		rtwb_coex_set_policy(sc, BTC_CXP_AUTO_TD20B1,
+		    BTC_ACT_BT_A2DP);
+		break;
+	}
+}
+
+/* _action_bt_a2dpsink */
+static void
+rtwb_coex_action_bt_a2dpsink(struct rtwb_softc *sc)
+{
+	struct rtwb_btc *btc = &sc->sc_btc;
+
+	rtwb_coex_set_ant(sc, NM_EXEC, BTC_PHY_ALL, BTC_ANT_W2G);
+
+	switch (btc->state_map) {
+	case BTC_WBUSY_BNOSCAN: /* wl-busy + bt-A2dp_Sink */
+		rtwb_coex_set_policy(sc, BTC_CXP_PFIX_TD2030,
+		    BTC_ACT_BT_A2DPSINK);
+		break;
+	case BTC_WBUSY_BSCAN: /* wl-busy + bt-inq + bt-A2dp_Sink */
+		rtwb_coex_set_policy(sc, BTC_CXP_PFIX_TD2060,
+		    BTC_ACT_BT_A2DPSINK);
+		break;
+	case BTC_WSCAN_BNOSCAN: /* wl-scan + bt-A2dp_Sink */
+		rtwb_coex_set_policy(sc, BTC_CXP_FIX_TD2030,
+		    BTC_ACT_BT_A2DPSINK);
+		break;
+	case BTC_WSCAN_BSCAN: /* wl-scan + bt-inq + bt-A2dp_Sink */
+		rtwb_coex_set_policy(sc, BTC_CXP_FIX_TD2060,
+		    BTC_ACT_BT_A2DPSINK);
+		break;
+	case BTC_WLINKING: /* wl-connecting + bt-A2dp_Sink */
+		if (btc->wl.rfk_info.con_rfk)
+			rtwb_coex_set_policy(sc, BTC_CXP_OFF_BT,
+			    BTC_ACT_BT_A2DPSINK);
+		else
+			rtwb_coex_set_policy(sc, BTC_CXP_FIX_TD3030,
+			    BTC_ACT_BT_A2DPSINK);
+		break;
+	case BTC_WIDLE: /* wl-idle + bt-A2dp_Sink */
+		rtwb_coex_set_policy(sc, BTC_CXP_FIX_TD2080,
+		    BTC_ACT_BT_A2DPSINK);
+		break;
+	}
+}
+
+/* _action_bt_pan */
+static void
+rtwb_coex_action_bt_pan(struct rtwb_softc *sc)
+{
+	struct rtwb_btc *btc = &sc->sc_btc;
+	struct rtwb_btc_bt_link_info *b = &btc->bt0.link_info;
+
+	rtwb_coex_set_ant(sc, NM_EXEC, BTC_PHY_ALL, BTC_ANT_W2G);
+
+	switch (btc->state_map) {
+	case BTC_WBUSY_BNOSCAN: /* wl-busy + bt-PAN */
+		if (b->a2dp_active || !b->pan_exist) {
+			btc->dm.slot_dur[CXST_W1] = 80;
+			btc->dm.slot_dur[CXST_B1] = 20;
+			rtwb_coex_set_policy(sc, BTC_CXP_PFIX_TDW1B1,
+			    BTC_ACT_BT_PAN);
+		} else {
+			rtwb_coex_set_policy(sc, BTC_CXP_PFIX_TD5050,
+			    BTC_ACT_BT_PAN);
+		}
+		break;
+	case BTC_WBUSY_BSCAN: /* wl-busy + bt-inq + bt-PAN */
+		rtwb_coex_set_policy(sc, BTC_CXP_PFIX_TD3070, BTC_ACT_BT_PAN);
+		break;
+	case BTC_WSCAN_BNOSCAN: /* wl-scan + bt-PAN */
+		rtwb_coex_set_policy(sc, BTC_CXP_FIX_TD3030, BTC_ACT_BT_PAN);
+		break;
+	case BTC_WSCAN_BSCAN: /* wl-scan + bt-inq + bt-PAN */
+		rtwb_coex_set_policy(sc, BTC_CXP_FIX_TD3060, BTC_ACT_BT_PAN);
+		break;
+	case BTC_WLINKING: /* wl-connecting + bt-PAN */
+		rtwb_coex_set_policy(sc, BTC_CXP_FIX_TD4010ISO,
+		    BTC_ACT_BT_PAN);
+		break;
+	case BTC_WIDLE: /* wl-idle + bt-pan */
+		rtwb_coex_set_policy(sc, BTC_CXP_PFIX_TD2080, BTC_ACT_BT_PAN);
+		break;
+	}
+}
+
+/* _action_bt_a2dp_hid */
+static void
+rtwb_coex_action_bt_a2dp_hid(struct rtwb_softc *sc)
+{
+	struct rtwb_btc *btc = &sc->sc_btc;
+	struct rtwb_btc_dm *dm = &btc->dm;
+
+	rtwb_coex_set_ant(sc, NM_EXEC, BTC_PHY_ALL, BTC_ANT_W2G);
+
+	dm->slot_dur[CXST_W1] = 20;
+	dm->slot_dur[CXST_B1] = BTC_B1_MAX;
+
+	switch (btc->state_map) {
+	case BTC_WBUSY_BNOSCAN: /* wl-busy + bt-A2DP+HID */
+	case BTC_WIDLE: /* wl-idle + bt-A2DP */
+		rtwb_coex_set_policy(sc, BTC_CXP_PAUTO_TDW1B1,
+		    BTC_ACT_BT_A2DP_HID);
+		break;
+	case BTC_WBUSY_BSCAN: /* wl-busy + bt-inq + bt-A2DP+HID */
+		rtwb_coex_set_policy(sc, BTC_CXP_PAUTO2_TD3070,
+		    BTC_ACT_BT_A2DP_HID);
+		break;
+	case BTC_WSCAN_BSCAN: /* wl-scan + bt-inq + bt-A2DP+HID */
+		rtwb_coex_set_policy(sc, BTC_CXP_AUTO2_TD3050,
+		    BTC_ACT_BT_A2DP_HID);
+		break;
+	case BTC_WSCAN_BNOSCAN: /* wl-scan + bt-A2DP+HID */
+	case BTC_WLINKING: /* wl-connecting + bt-A2DP+HID */
+		if (btc->wl.rfk_info.con_rfk)
+			rtwb_coex_set_policy(sc, BTC_CXP_OFF_BT,
+			    BTC_ACT_BT_A2DP_HID);
+		else
+			rtwb_coex_set_policy(sc, BTC_CXP_AUTO_TDW1B1,
+			    BTC_ACT_BT_A2DP_HID);
+		break;
+	}
+}
+
+/* _action_bt_a2dp_pan */
+static void
+rtwb_coex_action_bt_a2dp_pan(struct rtwb_softc *sc)
+{
+	struct rtwb_btc *btc = &sc->sc_btc;
+
+	rtwb_coex_set_ant(sc, NM_EXEC, BTC_PHY_ALL, BTC_ANT_W2G);
+
+	switch (btc->state_map) {
+	case BTC_WBUSY_BNOSCAN: /* wl-busy + bt-A2DP+PAN */
+	case BTC_WBUSY_BSCAN: /* wl-busy + bt-inq + bt-A2DP+PAN */
+		rtwb_coex_set_policy(sc, BTC_CXP_PAUTO2_TD3070,
+		    BTC_ACT_BT_A2DP_PAN);
+		break;
+	case BTC_WSCAN_BNOSCAN: /* wl-scan + bt-A2DP+PAN */
+		rtwb_coex_set_policy(sc, BTC_CXP_AUTO2_TD5050,
+		    BTC_ACT_BT_A2DP_PAN);
+		break;
+	case BTC_WSCAN_BSCAN: /* wl-scan + bt-inq + bt-A2DP+PAN */
+		rtwb_coex_set_policy(sc, BTC_CXP_AUTO2_TD3070,
+		    BTC_ACT_BT_A2DP_PAN);
+		break;
+	case BTC_WLINKING: /* wl-connecting + bt-A2DP+PAN */
+		rtwb_coex_set_policy(sc, BTC_CXP_AUTO2_TD3050,
+		    BTC_ACT_BT_A2DP_PAN);
+		break;
+	case BTC_WIDLE: /* wl-idle + bt-A2DP+PAN */
+		rtwb_coex_set_policy(sc, BTC_CXP_PAUTO2_TD2080,
+		    BTC_ACT_BT_A2DP_PAN);
+		break;
+	}
+}
+
+/* _action_bt_pan_hid */
+static void
+rtwb_coex_action_bt_pan_hid(struct rtwb_softc *sc)
+{
+	struct rtwb_btc *btc = &sc->sc_btc;
+
+	rtwb_coex_set_ant(sc, NM_EXEC, BTC_PHY_ALL, BTC_ANT_W2G);
+
+	switch (btc->state_map) {
+	case BTC_WBUSY_BNOSCAN: /* wl-busy + bt-PAN+HID */
+		rtwb_coex_set_policy(sc, BTC_CXP_PFIX_TD3030,
+		    BTC_ACT_BT_PAN_HID);
+		break;
+	case BTC_WBUSY_BSCAN: /* wl-busy + bt-inq + bt-PAN+HID */
+		rtwb_coex_set_policy(sc, BTC_CXP_PFIX_TD3070,
+		    BTC_ACT_BT_PAN_HID);
+		break;
+	case BTC_WSCAN_BNOSCAN: /* wl-scan + bt-PAN+HID */
+		rtwb_coex_set_policy(sc, BTC_CXP_FIX_TD3030,
+		    BTC_ACT_BT_PAN_HID);
+		break;
+	case BTC_WSCAN_BSCAN: /* wl-scan + bt-inq + bt-PAN+HID */
+		rtwb_coex_set_policy(sc, BTC_CXP_FIX_TD3060,
+		    BTC_ACT_BT_PAN_HID);
+		break;
+	case BTC_WLINKING: /* wl-connecting + bt-PAN+HID */
+		rtwb_coex_set_policy(sc, BTC_CXP_FIX_TD4010,
+		    BTC_ACT_BT_PAN_HID);
+		break;
+	case BTC_WIDLE: /* wl-idle + bt-PAN+HID */
+		rtwb_coex_set_policy(sc, BTC_CXP_PFIX_TD2080,
+		    BTC_ACT_BT_PAN_HID);
+		break;
+	}
+}
+
+/* _action_bt_a2dp_pan_hid */
+static void
+rtwb_coex_action_bt_a2dp_pan_hid(struct rtwb_softc *sc)
+{
+	struct rtwb_btc *btc = &sc->sc_btc;
+
+	rtwb_coex_set_ant(sc, NM_EXEC, BTC_PHY_ALL, BTC_ANT_W2G);
+
+	switch (btc->state_map) {
+	case BTC_WBUSY_BNOSCAN: /* wl-busy + bt-A2DP+PAN+HID */
+	case BTC_WBUSY_BSCAN: /* wl-busy + bt-inq + bt-A2DP+PAN+HID */
+		rtwb_coex_set_policy(sc, BTC_CXP_PAUTO2_TD3070,
+		    BTC_ACT_BT_A2DP_PAN_HID);
+		break;
+	case BTC_WSCAN_BSCAN: /* wl-scan + bt-inq + bt-A2DP+PAN+HID */
+		rtwb_coex_set_policy(sc, BTC_CXP_AUTO2_TD3070,
+		    BTC_ACT_BT_A2DP_PAN_HID);
+		break;
+	case BTC_WSCAN_BNOSCAN: /* wl-scan + bt-A2DP+PAN+HID */
+	case BTC_WLINKING: /* wl-connecting + bt-A2DP+PAN+HID */
+		rtwb_coex_set_policy(sc, BTC_CXP_AUTO2_TD3050,
+		    BTC_ACT_BT_A2DP_PAN_HID);
+		break;
+	case BTC_WIDLE: /* wl-idle + bt-A2DP+PAN+HID */
+		rtwb_coex_set_policy(sc, BTC_CXP_PAUTO2_TD2080,
+		    BTC_ACT_BT_A2DP_PAN_HID);
+		break;
+	}
+}
+
+/* _action_wl_5g */
+static void
+rtwb_coex_action_wl_5g(struct rtwb_softc *sc)
+{
+	rtwb_coex_set_ant(sc, NM_EXEC, BTC_PHY_ALL, BTC_ANT_FDD);
+	rtwb_coex_set_policy(sc, BTC_CXP_OFF_EQ0, BTC_ACT_WL_5G);
+}
+
+/* _action_wl_other */
+static void
+rtwb_coex_action_wl_other(struct rtwb_softc *sc)
+{
+	rtwb_coex_set_ant(sc, NM_EXEC, BTC_PHY_ALL, BTC_ANT_W2G);
+
+	if (sc->sc_btc.ant_type == BTC_ANT_SHARED)
+		rtwb_coex_set_policy(sc, BTC_CXP_OFFB_BWB0, BTC_ACT_WL_OTHER);
+	else
+		rtwb_coex_set_policy(sc, BTC_CXP_OFF_EQ0, BTC_ACT_WL_OTHER);
+}
+
+/* _action_wl_nc */
+static void
+rtwb_coex_action_wl_nc(struct rtwb_softc *sc)
+{
+	rtwb_coex_set_ant(sc, NM_EXEC, BTC_PHY_ALL, BTC_ANT_W2G);
+	rtwb_coex_set_policy(sc, BTC_CXP_OFF_BT, BTC_ACT_WL_NC);
+}
+
 /*
- * _run_coex. The freerun, Wi-Fi-only, WHQL, scan and link actions are not
- * ported yet: they need Wi-Fi role state or BT reports.
+ * _action_by_bt. LE audio (BIS/CIS) links are only reported by LE audio
+ * info events, which this firmware's coex version maps to buffer
+ * overflow events, so they never exist here.
+ */
+static void
+rtwb_coex_action_by_bt(struct rtwb_softc *sc)
+{
+	struct rtwb_btc *btc = &sc->sc_btc;
+	struct rtwb_btc_bt_link_info *b = &btc->bt0.link_info;
+	uint8_t profile_map = 0;
+
+	if (btc->dm.freerun_chk) {
+		rtwb_coex_action_freerun(sc);
+		return;
+	}
+
+	if (b->hfp_exist)
+		profile_map |= BTC_BT_HFP;
+	if (b->hid_exist)
+		profile_map |= BTC_BT_HID;
+	if (b->a2dp_exist)
+		profile_map |= BTC_BT_A2DP;
+	if (b->pan_exist)
+		profile_map |= BTC_BT_PAN;
+
+	switch (profile_map) {
+	case BTC_BT_NOPROFILE:
+		if (b->pan_active)
+			rtwb_coex_action_bt_pan(sc);
+		else
+			rtwb_coex_action_bt_idle(sc);
+		break;
+	case BTC_BT_HFP:
+		rtwb_coex_action_bt_hfp(sc);
+		break;
+	case BTC_BT_HFP | BTC_BT_HID:
+	case BTC_BT_HID:
+		rtwb_coex_action_bt_hid(sc);
+		break;
+	case BTC_BT_A2DP:
+		if (b->a2dp_sink)
+			rtwb_coex_action_bt_a2dpsink(sc);
+		else if (b->multi_link_now && !b->hid_pair_cnt)
+			rtwb_coex_action_bt_a2dp_pan(sc);
+		else
+			rtwb_coex_action_bt_a2dp(sc);
+		break;
+	case BTC_BT_PAN:
+		rtwb_coex_action_bt_pan(sc);
+		break;
+	case BTC_BT_A2DP | BTC_BT_HFP:
+	case BTC_BT_A2DP | BTC_BT_HID:
+	case BTC_BT_A2DP | BTC_BT_HFP | BTC_BT_HID:
+		if (b->a2dp_sink)
+			rtwb_coex_action_bt_a2dpsink(sc);
+		else if (b->pan_active)
+			rtwb_coex_action_bt_a2dp_pan_hid(sc);
+		else
+			rtwb_coex_action_bt_a2dp_hid(sc);
+		break;
+	case BTC_BT_A2DP | BTC_BT_PAN:
+		if (b->a2dp_sink)
+			rtwb_coex_action_bt_a2dpsink(sc);
+		else
+			rtwb_coex_action_bt_a2dp_pan(sc);
+		break;
+	case BTC_BT_PAN | BTC_BT_HFP:
+	case BTC_BT_PAN | BTC_BT_HID:
+	case BTC_BT_PAN | BTC_BT_HFP | BTC_BT_HID:
+		rtwb_coex_action_bt_pan_hid(sc);
+		break;
+	case BTC_BT_A2DP | BTC_BT_PAN | BTC_BT_HID:
+	case BTC_BT_A2DP | BTC_BT_PAN | BTC_BT_HFP:
+	default:
+		if (b->a2dp_sink)
+			rtwb_coex_action_bt_a2dpsink(sc);
+		else
+			rtwb_coex_action_bt_a2dp_pan_hid(sc);
+		break;
+	}
+}
+
+/* _action_wl_25g_mcc */
+static void
+rtwb_coex_action_wl_25g_mcc(struct rtwb_softc *sc)
+{
+	struct rtwb_btc *btc = &sc->sc_btc;
+	uint16_t policy_type = BTC_CXP_OFF_BT;
+
+	if (btc->ant_type == BTC_ANT_SHARED) {
+		if (btc->wl._4way)
+			policy_type = BTC_CXP_OFFE_WL;
+		else if (btc->wl.scan)	/* btc_scanning_map */
+			policy_type = BTC_CXP_OFFE_2GBWMIXB;
+		else if (btc->bt0.link_info.connect == 0)
+			policy_type = BTC_CXP_OFFE_2GISOB;
+		else
+			policy_type = BTC_CXP_OFFE_2GBWISOB;
+	} else { /* dedicated-antenna */
+		policy_type = BTC_CXP_OFF_EQ0;
+	}
+
+	btc->dm.e2g_slot_limit = BTC_E2G_LIMIT_DEF;
+
+	rtwb_coex_set_ant(sc, NM_EXEC, BTC_PHY_ALL, BTC_ANT_W25G);
+	rtwb_coex_set_policy(sc, policy_type, BTC_ACT_WL_25G_MCC);
+}
+
+/* _action_wl_scan (no DBCC) */
+static void
+rtwb_coex_action_wl_scan(struct rtwb_softc *sc)
+{
+	struct rtwb_btc *btc = &sc->sc_btc;
+
+	if (btc->state_map != BTC_WLINKING && btc->ctrl.fw_scan)
+		rtwb_coex_action_wl_25g_mcc(sc);
+	else if (btc->wl.scan_band != RTW89_BAND_2G)
+		rtwb_coex_action_wl_5g(sc);
+	else
+		rtwb_coex_action_by_bt(sc);
+}
+
+/* _update_btc_state_map */
+static void
+rtwb_coex_update_btc_state_map(struct rtwb_softc *sc)
+{
+	struct rtwb_btc *btc = &sc->sc_btc;
+	struct rtwb_btc_wl_info *wl = &btc->wl;
+	struct rtwb_btc_bt_link_info *b = &btc->bt0.link_info;
+
+	if (wl->connecting || wl->_4way)
+		btc->state_map = BTC_WLINKING;
+	else if (wl->scan)
+		btc->state_map = b->inq_pag ? BTC_WSCAN_BSCAN :
+		    BTC_WSCAN_BNOSCAN;
+	else if (wl->busy)
+		btc->state_map = b->inq_pag ? BTC_WBUSY_BSCAN :
+		    BTC_WBUSY_BNOSCAN;
+	else
+		btc->state_map = BTC_WIDLE;
+}
+
+/* The BTC_WLINK_V0_* mode of a 2.4 GHz link (part of _run_coex). */
+static uint8_t
+rtwb_coex_mode_v0_2g(uint8_t mode)
+{
+	switch (mode) {
+	case BTC_WLINK_STA:
+		return BTC_WLINK_V0_2G_STA;
+	case BTC_WLINK_AP:
+		return BTC_WLINK_V0_2G_AP;
+	case BTC_WLINK_GO:
+		return BTC_WLINK_V0_2G_GO;
+	case BTC_WLINK_GC:
+		return BTC_WLINK_V0_2G_GC;
+	case BTC_WLINK_SCC:
+		return BTC_WLINK_V0_2G_SCC;
+	case BTC_WLINK_SB_MCC:
+		return BTC_WLINK_V0_2G_MCC;
+	default:
+		return BTC_WLINK_V0_OTHER;
+	}
+}
+
+/*
+ * _run_coex. rtwb only has the station role, so the 2.4 GHz AP, P2P and
+ * single-band MCC actions are not ported; their link modes cannot occur.
  */
 static void
 rtwb_coex_run(struct rtwb_softc *sc, uint8_t reason)
 {
 	struct rtwb_btc *btc = &sc->sc_btc;
 	struct rtwb_btc_wl_info *wl = &btc->wl;
+	struct rtwb_btc_bt_info *bt = &btc->bt0;
 	struct rtwb_btc_dm *dm = &btc->dm;
+	uint8_t mode = dm->tdd_bind.wl_link_mode;
+	uint8_t mode_v0 = BTC_WLINK_V0_OTHER;
 
 	dm->run_reason = reason;
 
@@ -1724,32 +2695,77 @@ rtwb_coex_run(struct rtwb_softc *sc, uint8_t reason)
 
 	dm->freerun = 0;
 	dm->fddt_train = BTC_FDDT_DISABLE;
-	btc->bt0.scan_rx_low_pri = 0;
+	bt->scan_rx_low_pri = 0;
 
 	rtwb_coex_set_coex_binding(sc);
+	rtwb_coex_update_btc_state_map(sc);
+
 	dm->freerun_chk = rtwb_coex_check_freerun(sc);
 
-	if (btc->ctrl.always_freerun || dm->wl_only) {
-		printf("%s: coex action (freerun/wl only) not ported\n",
-		    DEVNAME(sc));
-		return;
-	}
-
-	if (wl->rf_off || dm->bt_only || wl->lps)
+	if (btc->ctrl.always_freerun)
+		rtwb_coex_action_freerun(sc);
+	else if (dm->wl_only)
+		rtwb_coex_action_wl_only(sc);
+	else if (wl->rf_off || dm->bt_only || wl->lps)
 		rtwb_coex_action_wl_off(sc);
 	else if (reason == BTC_RSN_NTFY_INIT)
 		rtwb_coex_action_wl_init(sc);
-	else if (!btc->bt0.enable_now)	/* no external SoC: func_type 0 */
+	else if (!bt->enable_now)	/* no external SoC: func_type 0 */
 		rtwb_coex_action_bt_off(sc);
-	else if (btc->bt0.whql_test) {
-		printf("%s: coex action (bt whql) not ported\n", DEVNAME(sc));
-		return;
-	} else if (wl->rfk_info.state != BTC_WRFK_STOP)
+	else if (bt->whql_test)
+		rtwb_coex_action_bt_whql(sc);
+	else if (wl->rfk_info.state != BTC_WRFK_STOP)
 		rtwb_coex_action_wl_rfk(sc);
-	else {
-		printf("%s: coex action (scan/link) not ported\n",
-		    DEVNAME(sc));
-		return;
+	else if (wl->scan && !wl->rfk_info.con_rfk) {
+		rtwb_coex_action_wl_scan(sc);
+		bt->scan_rx_low_pri = 1;
+	} else {
+		if (mode == BTC_WLINK_NOLINK)
+			mode_v0 = BTC_WLINK_V0_NOLINK;
+		else if (dm->tdd_bind.rf_band == BIT(RTW89_BAND_5G))
+			mode_v0 = BTC_WLINK_V0_5G;
+		else if ((dm->tdd_bind.rf_band & BIT(RTW89_BAND_5G)) &&
+		    (dm->tdd_bind.rf_band & BIT(RTW89_BAND_2G)))
+			mode_v0 = BTC_WLINK_V0_25G_MCC;
+		else if (dm->tdd_bind.rf_band == BIT(RTW89_BAND_2G))
+			mode_v0 = rtwb_coex_mode_v0_2g(mode);
+		else if (!(wl->rf_band_map[RTW89_MAC_0] & BIT(RTW89_BAND_2G)) &&
+		    !(wl->rf_band_map[RTW89_MAC_1] & BIT(RTW89_BAND_2G)))
+			/* no binding, no 2.4 GHz */
+			mode_v0 = BTC_WLINK_V0_5G;
+		else if (mode == BTC_WLINK_DB_MCC)
+			mode_v0 = BTC_WLINK_V0_25G_MCC;
+		else
+			mode_v0 = rtwb_coex_mode_v0_2g(mode);
+
+		switch (mode_v0) {
+		case BTC_WLINK_V0_NOLINK:
+			rtwb_coex_action_wl_nc(sc);
+			break;
+		case BTC_WLINK_V0_2G_STA:
+			if (wl->traffic_dir & BIT(RTW89_TFC_DL))
+				bt->scan_rx_low_pri = 1;
+			rtwb_coex_action_by_bt(sc);	/* _action_wl_2g_sta */
+			break;
+		case BTC_WLINK_V0_2G_AP:
+		case BTC_WLINK_V0_2G_GO:
+		case BTC_WLINK_V0_2G_GC:
+		case BTC_WLINK_V0_2G_SCC:
+		case BTC_WLINK_V0_2G_MCC:
+			printf("%s: coex action for link mode %u not ported\n",
+			    DEVNAME(sc), mode);
+			return;
+		case BTC_WLINK_V0_25G_MCC:
+			bt->scan_rx_low_pri = 1;
+			rtwb_coex_action_wl_25g_mcc(sc);
+			break;
+		case BTC_WLINK_V0_5G:
+			rtwb_coex_action_wl_5g(sc);
+			break;
+		default:
+			rtwb_coex_action_wl_other(sc);
+			break;
+		}
 	}
 
 	rtwb_coex_action_common(sc);
@@ -1767,8 +2783,8 @@ rtwb_coex_init(struct rtwb_softc *sc)
 
 	memset(btc, 0, sizeof(*btc));
 
-	btc->dm.tdma_now = rtwb_btc_tdma_off;
-	btc->dm.tdma = rtwb_btc_tdma_off;
+	btc->dm.tdma_now = rtwb_btc_t_def[CXTD_OFF];
+	btc->dm.tdma = rtwb_btc_t_def[CXTD_OFF];
 	memcpy(btc->dm.slot_now, rtwb_btc_s_def, sizeof(btc->dm.slot_now));
 	memcpy(btc->dm.slot, rtwb_btc_s_def, sizeof(btc->dm.slot));
 	btc->dm.wl_tx_limit.tx_time = BTC_MAX_TX_TIME_DEF;
@@ -1934,29 +2950,440 @@ rtwb_coex_ntfy_poweroff(struct rtwb_softc *sc)
 }
 
 /*
- * rtw89_btc_c2h_handle: coex reports from the firmware (BT state, BT
- * scoreboard, coex run info). rtw89 updates its BT view from them and
- * reruns _run_coex(); for now they are only counted and logged, so the
- * BT side keeps looking off (see the comment at the top of this file).
+ * BT reports from the firmware (coex.c rtw89_btc_c2h_handle and the
+ * handlers it calls).
+ */
+
+/* _set_bt_ignore_wlan_act */
+static void
+rtwb_coex_set_bt_ignore_wlan_act(struct rtwb_softc *sc, uint8_t enable)
+{
+	rtwb_coex_send_fw_cmd(sc, SET_BT_IGNORE_WLAN_ACT, &enable, 1);
+}
+
+/* _update_bt_link_cnt (2.4 GHz link info, no LE audio) */
+static void
+rtwb_coex_update_bt_link_cnt(struct rtwb_softc *sc)
+{
+	struct rtwb_btc_bt_info *bt = &sc->sc_btc.bt0;
+	struct rtwb_btc_bt_link_info *b = &bt->link_info;
+	uint8_t val;
+
+	b->link_cnt_last = b->link_cnt_now;
+	b->link_cnt_now = b->hfp_exist + b->hid_exist + b->a2dp_exist +
+	    b->pan_exist;
+	b->link_cnt_chg = 0;
+
+	if (b->a2dp_sink) {
+		val = 70;
+	} else if (b->a2dp_exist) {
+		val = 40;
+		if (b->a2dp_vendor_id == 0x4c)
+			val += 10;
+		if (b->hid_exist)
+			val += 10;
+	} else if (b->pan_exist || b->pan_active || b->a2dp_active ||
+	    b->inq_pag) {
+		val = 30;
+	} else if (b->link_cnt_now == 0) {
+		val = 5;
+	} else {
+		val = 9;
+	}
+	bt->link_weight[BTC_BT_B2G] = val;
+
+	if (b->link_cnt_last != b->link_cnt_now)
+		b->link_cnt_chg = 1;
+}
+
+/* _update_rssi_state (rtw8852b_chip_info rssi_tol 2) */
+static uint8_t
+rtwb_coex_update_rssi_state(uint8_t pre_state, uint8_t rssi, uint8_t thresh)
+{
+	const uint8_t tol = 2;
+
+	if (pre_state == BTC_RSSI_ST_LOW || pre_state == BTC_RSSI_ST_STAY_LOW)
+		return rssi >= thresh + tol ? BTC_RSSI_ST_HIGH :
+		    BTC_RSSI_ST_STAY_LOW;
+	return rssi < thresh ? BTC_RSSI_ST_LOW : BTC_RSSI_ST_STAY_HIGH;
+}
+
+/* _update_bt_rssi_level (rtw89_btc_8852b_bt_rssi_thres) */
+static uint8_t
+rtwb_coex_update_bt_rssi_level(struct rtwb_softc *sc, uint8_t rssi)
+{
+	static const uint8_t thres[BTC_BT_RSSI_THMAX] = { 50, 40, 30, 20 };
+	struct rtwb_btc_bt_link_info *b = &sc->sc_btc.bt0.link_info;
+	uint8_t *st;
+	int i;
+
+	for (i = 0; i < BTC_BT_RSSI_THMAX; i++) {
+		st = &b->rssi_state[i];
+		*st = rtwb_coex_update_rssi_state(*st, rssi, thres[i]);
+		if (*st == BTC_RSSI_ST_HIGH || *st == BTC_RSSI_ST_STAY_HIGH)
+			return BTC_BT_RSSI_THMAX - i;
+	}
+	return 0;
+}
+
+/*
+ * _update_bt_info for BT0 on 2.4 GHz (the 8852B's BT has no 5/6 GHz
+ * band). The bytes are union btc_btinfo, one bit field set per byte.
+ */
+static void
+rtwb_coex_update_bt_info(struct rtwb_softc *sc, const uint8_t *buf,
+    uint32_t len)
+{
+	struct rtwb_btc *btc = &sc->sc_btc;
+	struct rtwb_btc_bt_info *bt = &btc->bt0;
+	struct rtwb_btc_bt_link_info *b = &bt->link_info;
+	uint8_t v;
+	int8_t rssi;
+
+	if (len < BTC_BTINFO_MAX)
+		return;
+	/* Bit7 is used for RF-band: 0:BT_2.4 GHz, 1:BT_5/6 GHz */
+	if ((buf[BTC_BTINFO_L1] & 0x7f) != 6)
+		return;
+	bt->rf_band_map |= BIT(RTW89_BAND_2G);
+
+	if (memcmp(bt->raw_info, buf, BTC_BTINFO_MAX) == 0)
+		return;
+	memcpy(bt->raw_info, buf, BTC_BTINFO_MAX);
+
+	b->hid_type = 0;
+
+	/* low-Byte2: struct btc_btinfo_lb2 */
+	v = bt->raw_info[BTC_BTINFO_L2];
+	b->connect = (v & BIT(0)) != 0;
+	b->sco_busy = (v & BIT(1)) != 0;
+	b->inq_pag = (v & BIT(2)) != 0;
+	b->acl_busy = (v & BIT(3)) != 0;
+	bt->inq_pag_now = b->inq_pag;
+	b->hfp_exist = (v & BIT(4)) != 0;
+	b->hid_exist = (v & BIT(5)) != 0;
+	b->a2dp_exist = (v & BIT(6)) != 0;
+	b->pan_exist = (v & BIT(7)) != 0;
+	rtwb_coex_update_bt_link_cnt(sc);
+	btc->dm.bt_profile = FIELD_GET(BT_PROFILE_PROTOCOL_MASK, v);
+
+	/* low-Byte3: struct btc_btinfo_lb3 */
+	v = bt->raw_info[BTC_BTINFO_L3];
+	b->cqddr = (v & BIT(4)) != 0;
+	bt->inq = (v & BIT(5)) != 0;
+	b->mesh_busy = (v & BIT(6)) != 0;
+	bt->pag = (v & BIT(7)) != 0;
+
+	/* high-Byte0: RSSI in dBm, -100..0 to 0..100% (+6 offset, 8852B) */
+	rssi = (int8_t)bt->raw_info[BTC_BTINFO_H0];
+	b->rssi = MIN(MAX(rssi + 6, -100), 0) + 100;
+	bt->rssi_level = rtwb_coex_update_bt_rssi_level(sc, b->rssi);
+	btc->dm.bt_rssi = bt->rssi_level;
+
+	/* high-Byte1: struct btc_btinfo_hb1 */
+	v = bt->raw_info[BTC_BTINFO_H1];
+	b->ble_connect = (v & BIT(0)) != 0;
+	if (b->ble_connect) {
+		if (b->hid_exist)
+			b->hid_type |= BTC_HID_BLE;
+		else if (v & BIT(4))		/* voice */
+			b->hid_type |= BTC_HID_RCU_VOICE;
+		else
+			b->hid_type |= BTC_HID_RCU;
+	}
+	bt->reinit = (v & BIT(1)) != 0;
+	b->relink_now = (v & BIT(2)) != 0;
+	bt->igno_wl = (v & BIT(3)) != 0;
+	if (bt->igno_wl && !btc->wl.rf_off)
+		rtwb_coex_set_bt_ignore_wlan_act(sc, 0);
+	bt->ble_scan_en = (v & BIT(5)) != 0;
+	b->role_sw = (v & BIT(6)) != 0;
+	b->multi_link_now = (v & BIT(7)) != 0;
+
+	/* high-Byte2: struct btc_btinfo_hb2 */
+	v = bt->raw_info[BTC_BTINFO_H2];
+	b->pan_active = (v & BIT(0)) != 0;
+	b->afh_update = (v & BIT(1)) != 0;
+	b->a2dp_active = (v & BIT(2)) != 0;
+	b->slave_role = (v & BIT(3)) != 0;
+	b->hid_slot_info = (v >> 4) & 0x3;
+	b->hid_pair_cnt = (v >> 6) & 0x3;
+	if (!b->ble_connect || b->hid_pair_cnt > 1)
+		b->hid_type |= (b->hid_slot_info == BTC_HID_218 ?
+		    BTC_HID_218 : BTC_HID_418);
+
+	/* high-Byte3: struct btc_btinfo_hb3 */
+	v = bt->raw_info[BTC_BTINFO_H3];
+	b->a2dp_bitpool = v & 0x3f;
+	b->tx_3m = (v & BIT(6)) != 0;
+	b->a2dp_sink = (v & BIT(7)) != 0;
+
+	/*
+	 * rtw89 then queues coex_bt_devinfo_work, which clears
+	 * play_latency and reruns coex after RTW89_COEX_BT_DEVINFO_WORK_PERIOD.
+	 */
+	if (!b->a2dp_exist_last && b->a2dp_exist) {
+		b->a2dp_vendor_id = 0;
+		b->a2dp_flush_time = 0;
+		b->a2dp_play_latency = 1;
+		timeout_add_sec(&btc->devinfo_to,
+		    RTW89_COEX_BT_DEVINFO_WORK_PERIOD);
+	}
+
+	rtwb_coex_update_bt_ctrl_lps(sc);
+	rtwb_coex_run(sc, BTC_RSN_UPDATE_BT_INFO);
+}
+
+/* The monitored-register index of a BB register (_search_reg_index). */
+static int
+rtwb_coex_search_reg_index(int reg_num, uint32_t addr)
+{
+	int i;
+
+	for (i = 0; i < reg_num && i < nitems(rtwb_btc_mon_reg); i++) {
+		if (rtwb_btc_mon_reg[i].type == REG_BB &&
+		    rtwb_btc_mon_reg[i].offset == addr)
+			return i;
+	}
+	return -1;
+}
+
+/*
+ * The fcxmreg 2 report (struct rtw89_btc_fbtc_mreg_val_v2): the pre-AGC
+ * state as the firmware read it, _get_reg_status(BTC_CSTATUS_BB_PRE_AGC_MON).
+ * rtw89 also derives the BTG RX state the same way, for debugging only.
+ */
+static void
+rtwb_coex_update_mreg(struct rtwb_softc *sc, const uint8_t *p)
+{
+	struct rtwb_btc *btc = &sc->sc_btc;
+	struct rtwb_btc_dm *dm = &btc->dm;
+	uint32_t addr = btc->btg_pos == RF_PATH_A ? R_BTC_BB_PRE_AGC_S0 :
+	    R_BTC_BB_PRE_AGC_S1;
+	uint8_t val = 0;
+	int i, idx;
+
+	btc->mreg_num = p[1];
+	for (i = 0; i < CXMREG_MAX_V2; i++)
+		btc->mreg_val[i] = lemtoh32((const uint32_t *)&p[4 + 4 * i]);
+	btc->mreg_valid = 1;
+
+	idx = rtwb_coex_search_reg_index(btc->mreg_num, addr);
+	if (idx < 0)
+		val = BTC_PREAGC_NOTFOUND;
+	else
+		val = (btc->mreg_val[idx] & B_BTC_BB_PRE_AGC_MASK) ==
+		    B_BTC_BB_PRE_AGC_VAL;
+
+	if (dm->wl_pre_agc == BTC_PREAGC_BB_FWCTRL)
+		dm->wl_pre_agc_rb = BTC_PREAGC_BB_FWCTRL;
+	else
+		dm->wl_pre_agc_rb = val;
+}
+
+/*
+ * _chk_btc_report for one report. Returns its length including the
+ * header, or 0 to stop parsing. The report formats of this firmware's
+ * coex version have fixed lengths; a report of another length is dropped
+ * with the rest of the event, as rtw89 does.
+ *
+ * What decisions read is kept: the report map the firmware has enabled
+ * (control report), the TDMA sync check, the register values and the BT
+ * version and device reports. The rest of the control report (counters,
+ * firmware versions, grant values) and the BT scan and AFH reports only
+ * feed rtw89's debugfs and error counters no decision reads. The slot,
+ * cycle, step, null-TX and GPIO reports are not enabled by the driver,
+ * and the firmware does not enable them itself (it only adds TDMA).
+ */
+static uint32_t
+rtwb_coex_chk_btc_report(struct rtwb_softc *sc, const uint8_t *rpt)
+{
+	struct rtwb_btc_bt_info *bt = &sc->sc_btc.bt0;
+	struct rtwb_btc_bt_link_info *b = &bt->link_info;
+	struct rtwb_btc_dm *dm = &sc->sc_btc.dm;
+	uint8_t rpt_type = rpt[0];
+	uint16_t rpt_len = rpt[1] | (rpt[2] << 8);
+	const uint8_t *p = &rpt[BTC_RPT_HDR_SIZE];
+	uint16_t req_len;
+
+	/* rtw89_btc_fw_rpt_evnt_ver (fwevntrptl 0) */
+	if (rpt_type > __BTC_RPT_TYPE_V0_MAX)
+		rpt_type = BTC_RPT_TYPE_MAX;
+	else if (rpt_type > __BTC_RPT_TYPE_V0_SAME)
+		rpt_type++;
+
+	switch (rpt_type) {
+	case BTC_RPT_TYPE_CTRL:
+		req_len = 80;	/* struct rtw89_btc_fbtc_rpt_ctrl_v105 */
+		break;
+	case BTC_RPT_TYPE_TDMA:
+		/* struct rtw89_btc_fbtc_tdma_v3 (fcxtdma 3) */
+		req_len = 4 + sizeof(struct rtwb_btc_fbtc_tdma);
+		break;
+	case BTC_RPT_TYPE_MREG:
+		req_len = 4 + 4 * CXMREG_MAX_V2;
+		break;
+	case BTC_RPT_TYPE_BT_VER:
+		req_len = 16;	/* struct rtw89_btc_fbtc_btver_v1 */
+		break;
+	case BTC_RPT_TYPE_BT_SCAN:
+		req_len = 4 + 4 * CXSCAN_MAX;	/* fcxbtscan 2 */
+		break;
+	case BTC_RPT_TYPE_BT_AFH:
+		req_len = 24;	/* struct rtw89_btc_fbtc_btafh_v2 */
+		break;
+	case BTC_RPT_TYPE_BT_DEVICE:
+		req_len = 12;	/* struct rtw89_btc_fbtc_btdevinfo */
+		break;
+	default:
+		DPRINTF(("%s: coex report type %u not handled\n",
+		    DEVNAME(sc), rpt_type));
+		return 0;
+	}
+
+	if (rpt_len != req_len)
+		return 0;
+
+	switch (rpt_type) {
+	case BTC_RPT_TYPE_CTRL:
+		/* rpt_info.en of struct rtw89_btc_fbtc_rpt_ctrl_v105 */
+		sc->sc_btc.rpt_en_map = lemtoh32((const uint32_t *)&p[32]);
+		break;
+	case BTC_RPT_TYPE_TDMA:	/* _chk_btc_err(BTC_DCNT_TDMA_NONSYNC) */
+		if (memcmp(&dm->tdma_now, &p[4], sizeof(dm->tdma_now)) != 0) {
+			if (dm->tdma_nonsync_cnt < BTC_CHK_HANG_MAX)
+				dm->tdma_nonsync_cnt++;
+		} else
+			dm->tdma_nonsync_cnt = 0;
+		dm->tdma_no_sync = dm->tdma_nonsync_cnt >= BTC_CHK_HANG_MAX;
+		break;
+	case BTC_RPT_TYPE_MREG:
+		rtwb_coex_update_mreg(sc, p);
+		break;
+	case BTC_RPT_TYPE_BT_VER:	/* _update_bt_report */
+		bt->ver_info_fw_coex = lemtoh32((const uint32_t *)&p[4]) & 0xff;
+		bt->ver_info_fw = lemtoh32((const uint32_t *)&p[8]);
+		bt->feature = lemtoh32((const uint32_t *)&p[12]);
+		break;
+	case BTC_RPT_TYPE_BT_DEVICE:	/* _update_bt_report */
+		b->a2dp_vendor_id = lemtoh16((const uint16_t *)&p[2]);
+		b->a2dp_device_name = lemtoh32((const uint32_t *)&p[4]);
+		b->a2dp_flush_time = lemtoh32((const uint32_t *)&p[8]);
+		break;
+	}
+
+	return rpt_len + BTC_RPT_HDR_SIZE;
+}
+
+/* _parse_btc_report (btc_ver info_buf 1800) */
+static void
+rtwb_coex_parse_btc_report(struct rtwb_softc *sc, const uint8_t *buf,
+    uint32_t buf_len)
+{
+	uint32_t index = 0, rpt_len;
+
+	for (;;) {
+		if (index + 2 >= 1800 || index + BTC_RPT_HDR_SIZE > buf_len)
+			break;
+		rpt_len = buf[index + 1] | (buf[index + 2] << 8);
+		if (index + rpt_len + BTC_RPT_HDR_SIZE > buf_len)
+			break;
+		rpt_len = rtwb_coex_chk_btc_report(sc, &buf[index]);
+		if (rpt_len == 0)
+			break;
+		index += rpt_len;
+	}
+}
+
+/*
+ * rtw89_btc_c2h_handle. This firmware's coex version reports nothing
+ * for a second BT, and maps BT device and LE audio info events to
+ * events rtw89 only counts.
  */
 void
 rtwb_coex_c2h_handle(struct rtwb_softc *sc, const uint8_t *buf,
     uint32_t len, uint8_t class, uint8_t func)
 {
+	struct rtwb_btc_bt_info *bt = &sc->sc_btc.bt0;
+
 	if (len < RTW89_C2H_HEADER_LEN || class != BTFC_FW_EVENT)
 		return;
 	buf += RTW89_C2H_HEADER_LEN;
 	len -= RTW89_C2H_HEADER_LEN;
 
-	if ((func & ~BT_C2H_FUNC_BT2ND) == BTF_EVNT_BT_SCBD && len >= 4)
-		DPRINTF(("%s: coex C2H: BT%d scoreboard 0x%08x\n",
-		    DEVNAME(sc), (func & BT_C2H_FUNC_BT2ND) ? 2 : 1,
-		    buf[0] | (buf[1] << 8) | (buf[2] << 16) |
-		    ((uint32_t)buf[3] << 24)));
-	else
-		DPRINTF(("%s: coex C2H: BT%d func %u len %u\n", DEVNAME(sc),
-		    (func & BT_C2H_FUNC_BT2ND) ? 2 : 1,
-		    func & ~BT_C2H_FUNC_BT2ND, len));
+	if (func & BT_C2H_FUNC_BT2ND)
+		return;
+
+	switch (func) {
+	case BTF_EVNT_RPT:
+		/* btc_fw_event: v105 reports carry no B2W scoreboard. */
+		rtwb_coex_parse_btc_report(sc, buf, len);
+		break;
+	case BTF_EVNT_BT_INFO:
+		rtwb_coex_update_bt_info(sc, buf, len);
+		break;
+	case BTF_EVNT_BT_SCBD:
+		if (len < 4)
+			break;
+		bt->scbd_c2h = lemtoh32((const uint32_t *)buf);
+		bt->scbd_rb = bt->scbd_c2h;
+		rtwb_coex_update_bt_scbd(sc);
+		rtwb_coex_run(sc, BTC_RSN_UPDATE_BT_SCBD);
+		break;
+	default:
+		break;
+	}
+}
+
+/* rtw89_coex_bt_devinfo_work */
+void
+rtwb_coex_bt_devinfo_task(void *arg)
+{
+	struct rtwb_softc *sc = arg;
+
+	rw_enter_write(&sc->sc_ioctl_rwl);
+	if (sc->sc_flags & RTWB_F_RUNNING) {
+		sc->sc_btc.bt0.link_info.a2dp_play_latency = 0;
+		rtwb_coex_run(sc, BTC_RSN_BT_DEVINFO_WORK);
+	}
+	rw_exit(&sc->sc_ioctl_rwl);
+}
+
+void
+rtwb_coex_bt_devinfo_timeout(void *arg)
+{
+	struct rtwb_softc *sc = arg;
+
+	task_add(sc->sc_taskq, &sc->sc_btc.devinfo_task);
+}
+
+/* rtw89_btc_ntfy_scan_start (scan offload: fw_scan) */
+void
+rtwb_coex_ntfy_scan_start(struct rtwb_softc *sc, uint8_t band)
+{
+	struct rtwb_btc *btc = &sc->sc_btc;
+	struct rtwb_btc_wl_info *wl = &btc->wl;
+
+	wl->scan = 1;
+	wl->scan_band = band;
+	wl->scan_phy_map |= BIT(RTW89_PHY_0);
+	rtwb_coex_fw_set_drv_info(sc, CXDRVINFO_SCAN);
+	btc->ctrl.fw_scan = 1;
+	rtwb_coex_run(sc, BTC_RSN_NTFY_SCAN_START);
+}
+
+/* rtw89_btc_ntfy_scan_finish */
+void
+rtwb_coex_ntfy_scan_finish(struct rtwb_softc *sc)
+{
+	struct rtwb_btc *btc = &sc->sc_btc;
+	struct rtwb_btc_wl_info *wl = &btc->wl;
+
+	wl->scan = 0;
+	wl->scan_phy_map &= ~BIT(RTW89_PHY_0);
+	rtwb_coex_fw_set_drv_info(sc, CXDRVINFO_SCAN);
+	btc->dm.tdma_instant_excute = 1;
+	rtwb_coex_run(sc, BTC_RSN_NTFY_SCAN_FINISH);
 }
 
 /*
@@ -2048,13 +3475,12 @@ rtwb_coex_ntfy_conn_rfk(struct rtwb_softc *sc, int state)
 
 /*
  * rtw89_btc_ntfy_preserve_bt_time: give BT airtime between calibrations
- * while it streams A2DP. rtw89 also learns of A2DP from BT info reports,
- * which are not parsed here; the scoreboard bit is the same state.
+ * while it streams A2DP.
  */
 void
 rtwb_coex_ntfy_preserve_bt_time(struct rtwb_softc *sc, uint32_t ms)
 {
-	if (!sc->sc_btc.bt0.a2dp_exist)
+	if (!sc->sc_btc.bt0.link_info.a2dp_exist)
 		return;
 	delay(ms * 1000);
 }

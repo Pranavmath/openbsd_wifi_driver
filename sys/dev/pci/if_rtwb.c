@@ -60,6 +60,7 @@ int	rtwb_init(struct ifnet *);
 void	rtwb_stop(struct ifnet *);
 void	rtwb_set_ieee_channel(struct rtwb_softc *, struct ieee80211_channel *);
 int	rtwb_newstate(struct ieee80211com *, enum ieee80211_state, int);
+void	rtwb_scan_task(void *);
 void	rtwb_recv_mgmt(struct ieee80211com *, struct mbuf *,
 	    struct ieee80211_node *, struct ieee80211_rxinfo *, int);
 void	rtwb_track_timeout(void *);
@@ -103,6 +104,9 @@ rtwb_attach(struct device *parent, struct device *self, void *aux)
 	timeout_set(&sc->sc_track_to, rtwb_track_timeout, sc);
 	task_set(&sc->sc_track_task, rtwb_track_task, sc);
 	task_set(&sc->sc_regd_task, rtwb_regd_task, sc);
+	task_set(&sc->sc_scan_task, rtwb_scan_task, sc);
+	timeout_set(&sc->sc_btc.devinfo_to, rtwb_coex_bt_devinfo_timeout, sc);
+	task_set(&sc->sc_btc.devinfo_task, rtwb_coex_bt_devinfo_task, sc);
 
 	/* Registers live in BAR 2 (rtw89_pci_setup_mapping). */
 	memtype = pci_mapreg_type(pa->pa_pc, pa->pa_tag, PCI_MAPREG_START + 0x08);
@@ -228,7 +232,9 @@ rtwb_ifattach(struct rtwb_softc *sc)
 	ic->ic_opmode = IEEE80211_M_STA;
 	ic->ic_state = IEEE80211_S_INIT;
 	ic->ic_caps = IEEE80211_C_MONITOR | IEEE80211_C_SHPREAMBLE |
-	    IEEE80211_C_SHSLOT;
+	    IEEE80211_C_SHSLOT |
+	    IEEE80211_C_SCANALL |	/* firmware scans all channels */
+	    IEEE80211_C_SCANALLBAND;	/* in both bands at once */
 	IEEE80211_ADDR_COPY(ic->ic_myaddr, sc->sc_efuse.addr);
 
 	ic->ic_sup_rates[IEEE80211_MODE_11A] = ieee80211_std_rateset_11a;
@@ -369,8 +375,10 @@ rtwb_set_ieee_channel(struct rtwb_softc *sc, struct ieee80211_channel *c)
 /*
  * Bring the interface up: start the chip (rtw89_ops_start), then add the
  * interface's firmware role (rtw89_ops_add_interface). A monitor
- * interface is tuned to its channel and goes to RUN; otherwise net80211
- * stays in INIT, as scanning needs transmission.
+ * interface is tuned to its channel and goes to RUN. A station gets its
+ * RX filter (mac80211's ieee80211_configure_filter), the channel without
+ * a channel context, as on leaving idle power save before a scan
+ * (rtw89_leave_ips), and starts scanning.
  */
 int
 rtwb_init(struct ifnet *ifp)
@@ -394,6 +402,7 @@ rtwb_init(struct ifnet *ifp)
 		return error;
 	}
 	rtwb_coex_ntfy_role_info(sc, BTC_ROLE_START);
+	sc->sc_pure_mon_vif = ic->ic_opmode == IEEE80211_M_MONITOR;
 
 	ifq_clr_oactive(&ifp->if_snd);
 	ifp->if_flags |= IFF_RUNNING;
@@ -410,6 +419,10 @@ rtwb_init(struct ifnet *ifp)
 		rtwb_mac_configure_filter(sc);
 		rtwb_dm_physts_parsing_init(sc);
 		ieee80211_new_state(ic, IEEE80211_S_RUN, -1);
+	} else {
+		rtwb_mac_configure_filter(sc);
+		rtwb_set_default_channel(sc);
+		ieee80211_begin_scan(ifp);
 	}
 	return 0;
 }
@@ -429,10 +442,14 @@ rtwb_stop(struct ifnet *ifp)
 	if (ic->ic_opmode == IEEE80211_M_STA &&
 	    ic->ic_state == IEEE80211_S_RUN)
 		rtwb_regd_hint_disconnect(sc);
+	/* ieee80211_do_stop cancels a scan (rtw89_ops_cancel_hw_scan). */
+	task_del(sc->sc_taskq, &sc->sc_scan_task);
+	rtwb_scan_cancel_hw_scan(sc);
 	sc->sc_newstate(ic, IEEE80211_S_INIT, -1);
 
 	/* rtw89_ops_remove_interface, then rtw89_ops_stop */
 	sc->sc_conf_monitor = 0;
+	sc->sc_pure_mon_vif = 0;
 	rtwb_coex_ntfy_role_info(sc, BTC_ROLE_STOP);
 	rtwb_mac_remove_vif(sc);
 	rtwb_core_stop(sc);
@@ -441,13 +458,21 @@ rtwb_stop(struct ifnet *ifp)
 }
 
 /*
- * net80211 state changes. Only INIT, and RUN in monitor mode, are
- * supported for now: SCAN and the states after it need transmission.
+ * net80211 state changes. A station's SCAN is a firmware scan, started
+ * from rtwb_scan_task since it sleeps; INIT, and RUN in monitor mode,
+ * are the other states supported. Authentication and association are
+ * not, so a station stays in SCAN after choosing a BSS.
  */
 int
 rtwb_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg)
 {
 	struct rtwb_softc *sc = ic->ic_if.if_softc;
+
+	if (nstate == IEEE80211_S_SCAN &&
+	    ic->ic_opmode == IEEE80211_M_STA) {
+		task_add(sc->sc_taskq, &sc->sc_scan_task);
+		return 0;
+	}
 
 	if (nstate != IEEE80211_S_INIT &&
 	    !(nstate == IEEE80211_S_RUN &&
@@ -466,6 +491,50 @@ rtwb_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg)
 			rtwb_regd_hint_disconnect(sc);
 	}
 	return sc->sc_newstate(ic, nstate, arg);
+}
+
+/*
+ * Enter SCAN, as iwx_scan does: net80211's own SCAN state handling would
+ * scan in software. The scan reports its end with ieee80211_end_scan
+ * (rtwb_scan_complete), which either chooses a BSS or asks for the next
+ * scan.
+ */
+void
+rtwb_scan_task(void *arg)
+{
+	struct rtwb_softc *sc = arg;
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct ifnet *ifp = &ic->ic_if;
+	int error, s;
+
+	rw_enter_write(&sc->sc_ioctl_rwl);
+	s = splnet();
+	if (!(ifp->if_flags & IFF_RUNNING) || sc->sc_scan.scanning)
+		goto out;
+
+	if ((error = rtwb_scan_hw_scan(sc)) != 0) {
+		printf("%s: could not initiate scan (%d)\n", DEVNAME(sc),
+		    error);
+		goto out;
+	}
+
+	/*
+	 * The current mode might have been fixed during association.
+	 * Ensure all channels get scanned.
+	 */
+	if (IFM_MODE(ic->ic_media.ifm_cur->ifm_media) == IFM_AUTO)
+		ieee80211_setmode(ic, IEEE80211_MODE_AUTO);
+
+	if (ifp->if_flags & IFF_DEBUG)
+		printf("%s: %s -> %s\n", ifp->if_xname,
+		    ieee80211_state_name[ic->ic_state],
+		    ieee80211_state_name[IEEE80211_S_SCAN]);
+	ieee80211_set_link_state(ic, LINK_STATE_DOWN);
+	ieee80211_node_cleanup(ic, ic->ic_bss);
+	ic->ic_state = IEEE80211_S_SCAN;
+out:
+	splx(s);
+	rw_exit(&sc->sc_ioctl_rwl);
 }
 
 /*
@@ -571,10 +640,12 @@ rtwb_core_stop(struct rtwb_softc *sc)
 	rtwb_coex_ntfy_radio_state(sc, BTC_RFCTRL_WL_OFF);
 
 	sc->sc_flags &= ~RTWB_F_RUNNING;
-	taskq_del_barrier(systq, &sc->sc_c2h_task);
-	/* With sc_ioctl_rwl held: a running track task will find us stopped. */
+	/* With sc_ioctl_rwl held: a running task will find us stopped. */
+	task_del(sc->sc_taskq, &sc->sc_c2h_task);
 	timeout_del(&sc->sc_track_to);
 	task_del(sc->sc_taskq, &sc->sc_track_task);
+	timeout_del(&sc->sc_btc.devinfo_to);
+	task_del(sc->sc_taskq, &sc->sc_btc.devinfo_task);
 	mq_purge(&sc->sc_c2h_queue);
 
 	rtwb_coex_ntfy_poweroff(sc);

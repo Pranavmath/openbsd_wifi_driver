@@ -97,6 +97,75 @@ ip link set wlan0 down
 sleep 1
 """
 
+# Kernel probes recording the contents of every H2C rtw89 sends (firmware
+# download excluded) and every C2H it receives, in order, in the ftrace
+# buffer; stage markers go there too. The buffer is printed to the console
+# at the end (see h2clog.py). rtw89_h2c_tx(rtwdev, skb, fwdl) and
+# rtw89_fw_c2h_irqsafe(rtwdev, skb) take the skb in %si; the sk_buff field
+# offsets (@LEN@, @DATA@) are looked up in the kernel's BTF, since probes on
+# these static module functions can't name fields themselves.
+FTRACE_SETUP = r"""
+T=/sys/kernel/tracing
+mount -t tracefs nodev $T
+echo 32768 > $T/buffer_size_kb
+chunks() {
+	i=0
+	while [ $i -lt $1 ]; do
+		printf ' d%d=+%d(+@DATA@(%%si)):x32[64]' $i $((i * 256))
+		i=$((i + 1))
+	done
+}
+echo "p:rtwb/h2c rtw89_core:rtw89_h2c_tx len=+@LEN@(%si):u32 fwdl=%dx:u8$(chunks 6)" \
+    >> $T/kprobe_events || cat $T/error_log
+echo "p:rtwb/c2h rtw89_core:rtw89_fw_c2h_irqsafe len=+@LEN@(%si):u32$(chunks 4)" \
+    >> $T/kprobe_events || cat $T/error_log
+echo 'fwdl==0' > $T/events/rtwb/h2c/filter
+echo 1 > $T/events/rtwb/enable
+mark() {
+	echo "RTWB-STAGE $1"
+	echo "RTWB-STAGE $1" > $T/trace_marker
+	dd if=/sys/bus/pci/devices/0000:01:00.0/config of=/dev/null bs=1 skip=3 \
+	    count=1 2>/dev/null
+}
+"""
+
+FTRACE_DUMP = r"""
+echo 0 > $T/events/rtwb/enable
+echo RTWB-FTRACE-BEGIN
+cat $T/trace
+echo RTWB-FTRACE-END
+"""
+
+# Scans: up, two scans, down, up, one scan, down. Same sequence as
+# `./t boot --scan`. The firmware transmits probe requests.
+SCAN_SCRIPT = FTRACE_SETUP + r"""
+scan() {
+	mark "scan $1"
+	iw dev wlan0 scan > /tmp/scan
+	echo "RTWB: scan $1: $(grep -c '^BSS' /tmp/scan) BSS"
+	awk '/^BSS/ {b=substr($2,1,17)} /freq:/ {f=int($2)} /signal:/ {s=$2}
+	    /SSID:/ {print "RTWB:   " b, f, s, $2}' /tmp/scan
+}
+mark "up 1"
+ip link set wlan0 up
+sleep 2
+scan 1
+sleep 2
+scan 2
+sleep 2
+mark "down 1"
+ip link set wlan0 down
+sleep 1
+mark "up 2"
+ip link set wlan0 up
+sleep 2
+scan 3
+sleep 2
+mark "down 2"
+ip link set wlan0 down
+sleep 1
+""" + FTRACE_DUMP
+
 MODULES = ["af_packet", "rtw89_8852be"]
 
 
@@ -120,6 +189,38 @@ def _copy_lib_closure(binary, root):
             dst = os.path.join(root, path.lstrip("/"))
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             shutil.copy(path, dst)
+
+
+def _btf_member_offsets(struct, members):
+    """Byte offsets of `members` of `struct` in the running kernel's BTF."""
+    import struct as st
+    d = open("/sys/kernel/btf/vmlinux", "rb").read()
+    hdr_len, type_off, type_len, str_off = st.unpack_from("<IIII", d, 4)
+    types = d[hdr_len + type_off:hdr_len + type_off + type_len]
+    strs = d[hdr_len + str_off:]
+
+    def name(o):
+        return strs[o:strs.index(b"\0", o)].decode()
+
+    # Bytes following the common header, per BTF kind (vlen-scaled ones
+    # are (size, per_vlen)).
+    extra = {1: (4, 0), 3: (12, 0), 4: (0, 12), 5: (0, 12), 6: (0, 8),
+             13: (0, 8), 14: (4, 0), 15: (0, 12), 17: (4, 0), 19: (0, 12)}
+    i = 0
+    while i < len(types):
+        name_off, info, _ = st.unpack_from("<III", types, i)
+        i += 12
+        kind, vlen, kflag = (info >> 24) & 0x1f, info & 0xffff, info >> 31
+        if kind == 4 and name(name_off) == struct:
+            out = {}
+            for j in range(vlen):
+                mn, _, mo = st.unpack_from("<III", types, i + 12 * j)
+                if name(mn) in members:
+                    out[name(mn)] = ((mo & 0xffffff) if kflag else mo) // 8
+            return out
+        fixed, per = extra.get(kind, (0, 0))
+        i += fixed + per * vlen
+    raise LookupError(struct)
 
 
 def build_initramfs(script=SCRIPT):
@@ -152,6 +253,10 @@ def build_initramfs(script=SCRIPT):
     with open(os.path.join(root, "init"), "w") as f:
         f.write(INIT)
     os.chmod(os.path.join(root, "init"), 0o755)
+    if "@LEN@" in script:
+        off = _btf_member_offsets("sk_buff", ("len", "data"))
+        script = script.replace("@LEN@", str(off["len"]))
+        script = script.replace("@DATA@", str(off["data"]))
     with open(os.path.join(root, "script.sh"), "w") as f:
         f.write(script)
     os.chmod(os.path.join(root, "script.sh"), 0o755)

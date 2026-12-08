@@ -329,6 +329,62 @@ struct rtwb_vif {
 	struct rtwb_bssid_cam_entry bssid_cam;
 };
 
+/*
+ * Firmware scan offload (rtwb_scan.c). One scan list element
+ * (struct rtw89_mac_chinfo_ax; transmit power is never configured).
+ */
+struct rtwb_mac_chinfo {
+	uint8_t		period;
+	uint8_t		dwell_time;
+	uint8_t		central_ch;
+	uint8_t		pri_ch;
+	uint8_t		bw;
+	uint8_t		notify_action;
+	uint8_t		num_pkt;
+	uint8_t		tx_pkt;
+	uint8_t		pause_data;
+	uint8_t		ch_band;
+	uint8_t		probe_id;
+	uint8_t		dfs_ch;
+	uint8_t		tx_null;
+	uint8_t		rand_seq_num;
+	uint8_t		pkt_id[RTW89_SCANOFLD_MAX_SSID];
+};
+
+#define RTWB_SCAN_NBANDS	2	/* RTW89_BAND_2G, RTW89_BAND_5G */
+#define RTWB_SCAN_CHAN_MAX	64	/* more than the 2 and 5 GHz channels */
+
+/*
+ * struct rtw89_hw_scan_info, with the parts of the scan request
+ * (struct cfg80211_scan_request) net80211 determines: at most one SSID,
+ * the desired ESSID, probed for on active scans.
+ */
+struct rtwb_hw_scan_info {
+	int		scanning;	/* rtwdev->scanning */
+	int		scanning_vif;	/* scanning_vif != NULL */
+	int		abort;
+	uint8_t		seq;		/* scan offload requests received */
+	struct rtwb_chan op_chan;
+	uint8_t		wildcard_pkt_id[RTWB_SCAN_NBANDS];
+	uint8_t		pkt_list[RTWB_SCAN_NBANDS];	/* SSID probe pkt id */
+	struct rtwb_mac_chinfo chan_list[RTWB_SCAN_CHAN_MAX];
+	int		chan_num;	/* chan_list[chan_next..chan_num) */
+	int		chan_next;
+	int		n_ssids;	/* req->n_ssids */
+	uint8_t		ssid[IEEE80211_NWID_LEN];
+	uint8_t		ssid_len;
+};
+
+/* The scan request count stamped on a queued scan event (attr->scan_seq). */
+#define RTWB_C2H_SCAN_SEQ(m)	((uint8_t)(u_long)(m)->m_pkthdr.ph_cookie)
+
+/* struct rtw89_wait_info, for rtwdev->mac.fw_ofld_wait */
+struct rtwb_wait_info {
+	u_int		cond;		/* RTW89_WAIT_COND_IDLE: no waiter */
+	int		done;
+	int		err;		/* rtw89_completion_data.err */
+};
+
 struct rtwb_chan_rcd {			/* struct rtw89_chan_rcd */
 	uint8_t		prev_primary_channel;
 	uint8_t		prev_band_type;
@@ -366,6 +422,7 @@ struct rtwb_dig_info {			/* struct rtw89_dig_info */
 	struct rtwb_agc_gaincode_set cur_gaincode;
 	struct rtwb_agc_gaincode_set force_gaincode;
 	int		bypass_dig;
+	int		pause_dig;
 	int		force_gaincode_idx_en;
 	int		dyn_pd_th_en;
 	int		is_linked_pre;
@@ -378,6 +435,12 @@ struct rtwb_dig_info {			/* struct rtw89_dig_info */
 	uint8_t		igi_rssi_th[IGI_RSSI_TH_NUM];
 	uint16_t	fa_th[FA_TH_NUM];
 	uint32_t	bak_dig;
+};
+
+struct rtwb_edcca_bak {			/* struct rtw89_edcca_bak */
+	uint8_t		a;
+	uint8_t		p;
+	uint8_t		ppdu;
 };
 
 struct rtwb_cfo_tracking_info {		/* struct rtw89_cfo_tracking_info */
@@ -499,14 +562,20 @@ struct rtwb_dpk_info {			/* struct rtw89_dpk_info */
 };
 
 /*
- * struct rtw89_tssi_info, the fields the 8852B uses outside TSSI
- * alignment (rtwb never runs _tssi_alimentk, see rtwb_rfk_tssi.c).
+ * struct rtw89_tssi_info, the fields the 8852B uses. The alignment
+ * results are kept for the lifetime of the device, as in rtw89.
  */
 struct rtwb_tssi_info {
 	uint8_t		thermal[RF_PATH_MAX];
 	int8_t		tssi_trim[RF_PATH_MAX][TSSI_TRIM_CH_GROUP_NUM];
 	int8_t		tssi_cck[RF_PATH_MAX][TSSI_CCK_CH_GROUP_NUM];
 	int8_t		tssi_mcs[RF_PATH_MAX][TSSI_MCS_CH_GROUP_NUM];
+	int		check_backup_aligmk[RF_PATH_MAX][TSSI_MAX_CH_NUM];
+	uint32_t	alignment_backup_by_ch[RF_PATH_MAX][TSSI_MAX_CH_NUM]
+			    [TSSI_ALIMK_VALUE_NUM];
+	uint32_t	alignment_value[RF_PATH_MAX][TSSI_ALIMK_MAX]
+			    [TSSI_ALIMK_VALUE_NUM];
+	int		alignment_done[RF_PATH_MAX][TSSI_ALIMK_MAX];
 };
 
 struct rtwb_rfk {
@@ -605,14 +674,66 @@ struct rtwb_btc_wl_info {		/* struct rtw89_btc_wl_info */
 	uint8_t		rf_off_pre;
 	uint8_t		lps;
 	uint8_t		lps_pre;
+	uint8_t		busy;
+	uint8_t		scan;
+	uint8_t		traffic_dir;	/* BIT(RTW89_TFC_UL/DL) */
+	uint8_t		_4way;
+	uint8_t		connecting;	/* dhcp, roaming, transacting, handshake */
+	uint8_t		bg_mode;
+	uint8_t		scan_band;	/* scan_info.band[RTW89_PHY_0] */
+	uint8_t		scan_phy_map;	/* scan_info.phy_map */
 	uint32_t	scbd;		/* scoreboard bits shown to BT */
 	int		scbd_chg;
 };
 
+/* struct rtw89_btc_bt_link_info, 2.4 GHz (BT has no 5/6 GHz support here) */
+struct rtwb_btc_bt_link_info {
+	uint8_t		connect;
+	uint8_t		sco_busy;
+	uint8_t		acl_busy;
+	uint8_t		inq_pag;
+	uint8_t		mesh_busy;
+	uint8_t		ble_connect;
+	uint8_t		cqddr;
+	uint8_t		rssi;
+	uint8_t		rssi_state[BTC_BT_RSSI_THMAX];
+	uint8_t		relink_now;
+	uint8_t		role_sw;
+	uint8_t		multi_link_now;
+	uint8_t		afh_update;
+	uint8_t		slave_role;
+	uint8_t		tx_3m;
+	uint8_t		link_cnt_now;
+	uint8_t		link_cnt_last;
+	uint8_t		link_cnt_chg;
+	/* hfp_desc, hid_desc, a2dp_desc, pan_desc */
+	uint8_t		hfp_exist;
+	uint8_t		hid_exist;
+	uint8_t		hid_type;	/* BTC_HID_* */
+	uint8_t		hid_slot_info;
+	uint8_t		hid_pair_cnt;
+	uint8_t		a2dp_exist;
+	uint8_t		a2dp_exist_last;
+	uint8_t		a2dp_active;
+	uint8_t		a2dp_sink;
+	uint8_t		a2dp_bitpool;
+	uint8_t		a2dp_play_latency;
+	uint16_t	a2dp_vendor_id;
+	uint32_t	a2dp_device_name;
+	uint32_t	a2dp_flush_time;
+	uint8_t		pan_exist;
+	uint8_t		pan_active;
+};
+
 struct rtwb_btc_bt_info {		/* struct rtw89_btc_bt_info */
+	struct rtwb_btc_bt_link_info link_info;
+	uint8_t		raw_info[BTC_BTINFO_MAX];
 	uint32_t	scbd_c2h;	/* BT scoreboard as reported by firmware */
+	uint32_t	scbd_rb;
 	uint32_t	scbd;
 	uint32_t	ver_info_fw;
+	uint32_t	ver_info_fw_coex;
+	uint32_t	feature;
 	uint8_t		enable_now;
 	uint8_t		enable_last;
 	uint8_t		run_patch_code;
@@ -621,17 +742,16 @@ struct rtwb_btc_bt_info {		/* struct rtw89_btc_bt_info */
 	uint8_t		btg_type;
 	uint8_t		lna_constrain;
 	uint8_t		hi_lna_rx;
-	uint8_t		connect;
 	uint8_t		scan_rx_low_pri;
 	uint8_t		rf_band_map;
 	uint8_t		link_weight[BTC_BT_BMAX];
-	/* link_info */
-	uint8_t		link_cnt_now;
-	uint8_t		a2dp_exist;
-	uint8_t		a2dp_play_latency;
-	uint8_t		hfp_exist;
-	uint8_t		hid_exist;
-	uint8_t		pan_exist;
+	uint8_t		inq_pag_now;
+	uint8_t		inq;
+	uint8_t		pag;
+	uint8_t		reinit;
+	uint8_t		igno_wl;
+	uint8_t		ble_scan_en;
+	uint8_t		rssi_level;
 };
 
 struct rtwb_btc_gnt {			/* struct rtw89_mac_ax_gnt */
@@ -697,15 +817,22 @@ struct rtwb_btc_dm {			/* struct rtw89_btc_dm */
 	uint8_t		lps_ctrl_scbd;
 	uint8_t		lps_ctrl_change;
 	uint8_t		tdma_instant_excute;
+	uint8_t		tdma_no_sync;	/* error.map.tdma_no_sync */
+	uint8_t		tdma_nonsync_cnt; /* cnt_dm[BTC_DCNT_TDMA_NONSYNC] */
 	uint8_t		wl_btg_rx;
 	uint8_t		wl_pre_agc;
 	uint8_t		wl_pre_agc_rb;
+	uint8_t		slot_dur[CXST_MAX];
+	uint16_t	e2g_slot_limit;
+	uint8_t		bt_rssi;	/* trx_info.bt_rssi */
+	uint8_t		bt_profile;	/* trx_info.bt_profile */
 };
 
 struct rtwb_btc_ctrl {			/* struct rtw89_btc_ctrl */
 	uint8_t		manual;
 	uint8_t		igno_bt;
 	uint8_t		always_freerun;
+	uint8_t		fw_scan;	/* wl_ctrl_info.fw_scan */
 };
 
 struct rtwb_btc {
@@ -718,7 +845,14 @@ struct rtwb_btc {
 	uint8_t		btg_pos;
 	uint8_t		update_policy_force;
 	uint8_t		btc_ctrl_lps;
-	uint32_t	rpt_en_map;
+	uint8_t		state_map;	/* cx.state_map: BTC_W* */
+	struct timeout	devinfo_to;	/* rtwdev->coex_bt_devinfo_work */
+	struct task	devinfo_task;
+	uint32_t	rpt_en_map;	/* fwinfo.rpt_en_map */
+	/* fwinfo.rpt_fbtc_mregval (fcxmreg 2) */
+	int		mreg_valid;
+	uint8_t		mreg_num;
+	uint32_t	mreg_val[CXMREG_MAX_V2];
 	uint16_t	policy_type;
 	uint16_t	policy_len;
 	uint8_t		policy[RTW89_BTC_POLICY_MAXLEN];
@@ -883,19 +1017,19 @@ struct rtwb_softc {
 	uint32_t		sc_intrs[2];
 	int			sc_intr_running;	/* rtwpci->running */
 
-	/* C2H events handled in process context (rtwdev->c2h_work). */
+	/* C2H events handled on sc_taskq (rtwdev->c2h_work). */
 	struct mbuf_queue	sc_c2h_queue;
 	struct task		sc_c2h_task;
 
 	/*
 	 * Work that takes sc_ioctl_rwl runs on its own task queue, so that
-	 * waiting for the lock never stalls systq (rtwb_core_stop waits for
-	 * sc_c2h_task there with the lock held).
+	 * waiting for the lock never stalls systq.
 	 */
 	struct taskq		*sc_taskq;
 	struct timeout		sc_track_to;
 	struct task		sc_track_task;	/* rtwdev->track_work */
 	struct task		sc_regd_task;	/* cfg80211 regulatory hints */
+	struct task		sc_scan_task;	/* start a scan (SCAN state) */
 	char			sc_regd_hint[3];	/* country for regd_task */
 	int			sc_bss_country_done;	/* country IE looked at */
 	void			(*sc_recv_mgmt)(struct ieee80211com *,
@@ -911,6 +1045,10 @@ struct rtwb_softc {
 	struct rtwb_fw_secure	sc_fw_sec;
 	struct rtwb_fw		sc_fw;
 	uint8_t			sc_h2c_seq;
+	struct rtwb_wait_info	sc_fw_ofld_wait;
+	uint8_t			sc_pkt_offload[howmany(RTW89_MAX_PKT_OFLD_NUM,
+				    NBBY)];
+	struct rtwb_hw_scan_info sc_scan;
 	uint8_t			sc_h2c_counter;	/* H2C register messages */
 	uint8_t			sc_c2h_counter;	/* C2H register messages */
 
@@ -930,6 +1068,7 @@ struct rtwb_softc {
 	/* PHY (rtwb_phy.c) */
 	struct rtwb_bb_gain_info sc_bb_gain;
 	struct rtwb_vif		sc_vif;
+	int			sc_pure_mon_vif; /* pure_monitor_mode_vif */
 	uint32_t		sc_rx_fltr;	/* rtw89_hal::rx_fltr */
 	int			sc_conf_monitor; /* IEEE80211_CONF_MONITOR */
 	struct rtwb_chan	sc_chan;
@@ -948,6 +1087,7 @@ struct rtwb_softc {
 	struct rtwb_phy_stat	sc_phystat;
 	struct rtwb_env_monitor_info sc_env_monitor;
 	struct rtwb_dig_info	sc_dig;
+	struct rtwb_edcca_bak	sc_edcca_bak;
 	struct rtwb_cfo_tracking_info sc_cfo;
 	struct rtwb_phy_ul_tb_info sc_ul_tb;
 
@@ -1168,7 +1308,9 @@ void	rtwb_mac_update_rts_threshold(struct rtwb_softc *);
 void	rtwb_mac_flush_txq(struct rtwb_softc *);
 int	rtwb_mac_add_vif(struct rtwb_softc *);
 int	rtwb_mac_remove_vif(struct rtwb_softc *);
+void	rtwb_mac_set_rx_fltr(struct rtwb_softc *, uint32_t);
 void	rtwb_mac_configure_filter(struct rtwb_softc *);
+void	rtwb_mac_port_cfg_rx_sync(struct rtwb_softc *, int);
 
 /* rtwb_pci.c */
 int	rtwb_pci_alloc(struct rtwb_softc *);
@@ -1183,6 +1325,7 @@ void	rtwb_pci_stop(struct rtwb_softc *);
 void	rtwb_pci_flush_queues(struct rtwb_softc *);
 void	rtwb_pci_deinit(struct rtwb_softc *);
 void	rtwb_pci_reset(struct rtwb_softc *);
+void	rtwb_pci_recalc_int_mit(struct rtwb_softc *);
 
 /* if_rtwb.c */
 void	rtwb_query_rxdesc(struct rtwb_rx_desc_info *, const uint8_t *,
@@ -1197,6 +1340,8 @@ int	rtwb_fw_load(struct rtwb_softc *);
 int	rtwb_fw_download(struct rtwb_softc *);
 int	rtwb_fw_setup_phycap(struct rtwb_softc *);
 int	rtwb_fw_recognize_elements(struct rtwb_softc *);
+void	rtwb_fw_dump_msg(struct rtwb_softc *, const char *, const uint8_t *,
+	    size_t);
 int	rtwb_fw_h2c_send(struct rtwb_softc *, uint8_t, uint8_t, uint8_t, int,
 	    int, const void *, size_t);
 int	rtwb_fw_h2c_set_ofld_cfg(struct rtwb_softc *);
@@ -1211,8 +1356,24 @@ int	rtwb_fw_h2c_join_info(struct rtwb_softc *, int);
 int	rtwb_fw_h2c_cam(struct rtwb_softc *);
 int	rtwb_fw_h2c_default_cmac_tbl(struct rtwb_softc *);
 int	rtwb_fw_h2c_rf_ntfy_mcc(struct rtwb_softc *);
+int	rtwb_fw_h2c_add_pkt_offload(struct rtwb_softc *, uint8_t *,
+	    const uint8_t *, size_t);
+int	rtwb_fw_h2c_del_pkt_offload(struct rtwb_softc *, uint8_t);
+int	rtwb_fw_h2c_scan_list_offload(struct rtwb_softc *,
+	    const struct rtwb_mac_chinfo *, int);
+int	rtwb_fw_h2c_scan_offload(struct rtwb_softc *, int);
+void	rtwb_fw_complete_cond(struct rtwb_softc *, u_int, int);
 void	rtwb_fw_c2h_irqsafe(struct rtwb_softc *, struct mbuf *);
 void	rtwb_fw_c2h_work(void *);
+void	rtwb_fw_c2h_purge_obsoleted_scan_events(struct rtwb_softc *);
+
+/* rtwb_scan.c */
+int	rtwb_scan_hw_scan(struct rtwb_softc *);
+void	rtwb_scan_cancel_hw_scan(struct rtwb_softc *);
+void	rtwb_scan_c2h_scanofld_rsp_atomic(struct rtwb_softc *, struct mbuf *,
+	    uint32_t);
+void	rtwb_scan_c2h_scanofld_rsp(struct rtwb_softc *, const uint8_t *,
+	    uint32_t);
 
 /* rtwb_phy.c */
 uint32_t rtwb_phy_read_rf_v1(struct rtwb_softc *, int, uint32_t, uint32_t);
@@ -1227,7 +1388,11 @@ void	rtwb_phy_dm_init(struct rtwb_softc *);
 void	rtwb_phy_ctrl_btg_bt_rx(struct rtwb_softc *, int);
 void	rtwb_phy_set_gain_offset(struct rtwb_softc *, uint8_t);
 void	rtwb_dm_physts_parsing_init(struct rtwb_softc *);
+void	rtwb_dm_bb_ctrl_rx_path(struct rtwb_softc *, uint8_t);
 void	rtwb_dm_set_txpwr_ref(struct rtwb_softc *, int16_t);
+void	rtwb_dm_dig_suspend(struct rtwb_softc *);
+void	rtwb_dm_dig_resume(struct rtwb_softc *, int);
+void	rtwb_dm_config_edcca(struct rtwb_softc *, int);
 
 /* rtwb_coex.c */
 void	rtwb_coex_init(struct rtwb_softc *);
@@ -1239,6 +1404,10 @@ void	rtwb_coex_ntfy_switch_band(struct rtwb_softc *, uint8_t);
 void	rtwb_coex_ntfy_role_info(struct rtwb_softc *, uint8_t);
 void	rtwb_coex_ntfy_conn_rfk(struct rtwb_softc *, int);
 void	rtwb_coex_ntfy_preserve_bt_time(struct rtwb_softc *, uint32_t);
+void	rtwb_coex_bt_devinfo_timeout(void *);
+void	rtwb_coex_bt_devinfo_task(void *);
+void	rtwb_coex_ntfy_scan_start(struct rtwb_softc *, uint8_t);
+void	rtwb_coex_ntfy_scan_finish(struct rtwb_softc *);
 void	rtwb_coex_c2h_handle(struct rtwb_softc *, const uint8_t *, uint32_t,
 	    uint8_t, uint8_t);
 uint8_t	rtwb_coex_phymap(struct rtwb_softc *, int, uint8_t);
@@ -1247,11 +1416,15 @@ uint8_t	rtwb_coex_phymap(struct rtwb_softc *, int, uint8_t);
 void	rtwb_rfk_init(struct rtwb_softc *);
 void	rtwb_rfk_channel(struct rtwb_softc *);
 void	rtwb_rfk_band_changed(struct rtwb_softc *);
+void	rtwb_rfk_scan(struct rtwb_softc *, int);
 
 /* rtwb_chan.c */
 void	rtwb_chan_create(struct rtwb_chan *, uint8_t, uint8_t, uint8_t,
 	    uint8_t);
+void	rtwb_chan_assign_entity_chan(struct rtwb_softc *,
+	    const struct rtwb_chan *);
 void	rtwb_set_channel(struct rtwb_softc *, const struct rtwb_chan *);
+void	rtwb_set_default_channel(struct rtwb_softc *);
 
 /* rtwb_txpwr.c */
 int	rtwb_txpwr_init(struct rtwb_softc *);

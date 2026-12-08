@@ -304,6 +304,20 @@ multi-line macros and implicitly numbered enums.
   4. Coex BT-report handling (the firmware reports BT on; we still treat
      BT as off).
 
+### M3 progress (2026-12-08): scanning
+
+- Coex runtime (BT scoreboard/reports, TDMA reports, reruns), TSSI
+  alignment (final ALIM/PA_K values equal Linux's), hardware scan
+  offload integrated with net80211 (iwx-style).
+- `ifconfig rtwb0 scan` lists Stanford/eduroam/Stanford Visitor on 2.4
+  and 5 GHz. Scan firmware commands: same count, order and channel list
+  as Linux.
+- Deliberately stricter than rtw89: no probe requests on passive/no-IR/
+  DFS channels (rtw89 lets the firmware probe there after hearing a
+  beacon), and none in passive scans.
+- Next: TX data path, authentication/association with Stanford (open),
+  DHCP, ping; then throughput (M4).
+
 ## 7. Risks and open questions
 
 - **VFIO quirks**: some Realtek PCIe devices misbehave after reset in

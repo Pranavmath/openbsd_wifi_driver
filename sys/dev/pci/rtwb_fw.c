@@ -688,6 +688,31 @@ rtwb_fw_download(struct rtwb_softc *sc)
 }
 
 /*
+ * With RTWB_DEBUG and the interface's debug flag, log each H2C and C2H
+ * message as 32-bit little-endian words (tools/rtwbt/h2clog.py).
+ */
+void
+rtwb_fw_dump_msg(struct rtwb_softc *sc, const char *kind, const uint8_t *buf,
+    size_t len)
+{
+#ifdef RTWB_DEBUG
+	uint8_t w[4];
+	size_t i, j;
+
+	if (!(sc->sc_ic.ic_if.if_flags & IFF_DEBUG))
+		return;
+	printf("%s: %s %zu", DEVNAME(sc), kind, len);
+	for (i = 0; i < len; i += 4) {
+		for (j = 0; j < 4; j++)
+			w[j] = i + j < len ? buf[i + j] : 0;
+		printf(" %08x", w[0] | w[1] << 8 | w[2] << 16 |
+		    (uint32_t)w[3] << 24);
+	}
+	printf("\n");
+#endif
+}
+
+/*
  * Send a firmware command over the H2C DMA queue: rtw89_h2c_pkt_set_hdr
  * followed by rtw89_h2c_tx. rack/dack ask the firmware to acknowledge
  * receipt/completion; on AX every fourth command requests a receive ack.
@@ -722,13 +747,231 @@ rtwb_fw_h2c_send(struct rtwb_softc *sc, uint8_t cat, uint8_t class,
 
 	/* rtw89_h2c_tx drops commands while the chip is powered off. */
 	error = 0;
-	if (sc->sc_flags & RTWB_F_POWERON)
+	if (sc->sc_flags & RTWB_F_POWERON) {
+		rtwb_fw_dump_msg(sc, "h2c", buf, buflen);
 		error = rtwb_pci_h2c_tx(sc, buf, buflen, 0);
+	}
 	if (error)
 		printf("%s: failed to send H2C %u/%u/%u (%d)\n", DEVNAME(sc),
 		    cat, class, func, error);
 	free(buf, M_DEVBUF, buflen);
 	return error;
+}
+
+/*
+ * rtw89_h2c_tx_and_wait on rtwdev->mac.fw_ofld_wait: send a firmware
+ * offload command and sleep until the event completing `cond' arrives
+ * (rtwb_fw_complete_cond, from the interrupt handler), for at most
+ * RTW89_WAIT_FOR_COND_TIMEOUT (100 ms). Callers hold sc_ioctl_rwl, so
+ * there is one waiter at a time.
+ */
+static int
+rtwb_fw_h2c_send_wait(struct rtwb_softc *sc, uint8_t func,
+    const void *payload, size_t len, u_int cond)
+{
+	struct rtwb_wait_info *wait = &sc->sc_fw_ofld_wait;
+	int error, s;
+
+	rw_assert_wrlock(&sc->sc_ioctl_rwl);
+
+	s = splnet();
+	wait->cond = cond;
+	wait->done = 0;
+	error = rtwb_fw_h2c_send(sc, H2C_CAT_MAC, H2C_CL_MAC_FW_OFLD, func,
+	    1, 1, payload, len);
+	if (error == 0 && !wait->done)
+		tsleep_nsec(wait, 0, "rtwbofld", MSEC_TO_NSEC(100));
+	if (error == 0 && !wait->done)
+		error = ETIMEDOUT;
+	wait->cond = RTW89_WAIT_COND_IDLE;
+	splx(s);
+
+	if (error)
+		return error;
+	return wait->err ? EFAULT : 0;
+}
+
+/* rtw89_complete_cond on rtwdev->mac.fw_ofld_wait; called at IPL_NET. */
+void
+rtwb_fw_complete_cond(struct rtwb_softc *sc, u_int cond, int err)
+{
+	struct rtwb_wait_info *wait = &sc->sc_fw_ofld_wait;
+
+	if (wait->cond != cond)
+		return;
+	wait->cond = RTW89_WAIT_COND_IDLE;
+	wait->err = err;
+	wait->done = 1;
+	wakeup(wait);
+}
+
+/* RTW89_SET_FWCMD_PACKET_OFLD_{PKT_IDX,PKT_OP,PKT_LENGTH} */
+#define RTWB_FWCMD_PACKET_OFLD_PKT_IDX		GENMASK(7, 0)
+#define RTWB_FWCMD_PACKET_OFLD_PKT_OP		GENMASK(10, 8)
+#define RTWB_FWCMD_PACKET_OFLD_PKT_LENGTH	GENMASK(31, 16)
+
+/* rtw89_fw_h2c_del_pkt_offload */
+int
+rtwb_fw_h2c_del_pkt_offload(struct rtwb_softc *sc, uint8_t id)
+{
+	uint32_t cmd;
+	int error;
+
+	cmd = htole32(FIELD_PREP(RTWB_FWCMD_PACKET_OFLD_PKT_IDX, id) |
+	    FIELD_PREP(RTWB_FWCMD_PACKET_OFLD_PKT_OP, RTW89_PKT_OFLD_OP_DEL));
+	error = rtwb_fw_h2c_send_wait(sc, H2C_FUNC_PACKET_OFLD, &cmd,
+	    H2C_LEN_PKT_OFLD,
+	    RTW89_FW_OFLD_WAIT_COND_PKT_OFLD(id, RTW89_PKT_OFLD_OP_DEL));
+	if (error) {
+		DPRINTF(("%s: failed to del pkt ofld: id %u, error %d\n",
+		    DEVNAME(sc), id, error));
+		return error;
+	}
+
+	clrbit(sc->sc_pkt_offload, id);
+	return 0;
+}
+
+/* __rtw89_fw_h2c_add_pkt_offload */
+static int
+rtwb_fw_h2c_add_pkt_offload_once(struct rtwb_softc *sc, uint8_t *id,
+    const uint8_t *pkt, size_t pkt_len)
+{
+	size_t len = H2C_LEN_PKT_OFLD + pkt_len;
+	uint8_t *buf;
+	uint32_t cmd;
+	u_int alloc_id;
+	int error;
+
+	/* rtw89_core_acquire_bit_map */
+	for (alloc_id = 0; alloc_id < RTW89_MAX_PKT_OFLD_NUM; alloc_id++)
+		if (isclr(sc->sc_pkt_offload, alloc_id))
+			break;
+	if (alloc_id == RTW89_MAX_PKT_OFLD_NUM)
+		return ENOSPC;
+	setbit(sc->sc_pkt_offload, alloc_id);
+	*id = alloc_id;
+
+	cmd = htole32(FIELD_PREP(RTWB_FWCMD_PACKET_OFLD_PKT_IDX, alloc_id) |
+	    FIELD_PREP(RTWB_FWCMD_PACKET_OFLD_PKT_OP, RTW89_PKT_OFLD_OP_ADD) |
+	    FIELD_PREP(RTWB_FWCMD_PACKET_OFLD_PKT_LENGTH, pkt_len));
+	buf = malloc(len, M_DEVBUF, M_WAITOK);
+	memcpy(buf, &cmd, sizeof(cmd));
+	memcpy(buf + H2C_LEN_PKT_OFLD, pkt, pkt_len);
+	error = rtwb_fw_h2c_send_wait(sc, H2C_FUNC_PACKET_OFLD, buf, len,
+	    RTW89_FW_OFLD_WAIT_COND_PKT_OFLD(alloc_id, RTW89_PKT_OFLD_OP_ADD));
+	free(buf, M_DEVBUF, len);
+	if (error) {
+		DPRINTF(("%s: failed to add pkt ofld: id %u, error %d\n",
+		    DEVNAME(sc), alloc_id, error));
+		/*
+		 * Firmware may consider that it has added this entry
+		 * successfully even though the H2C return timeout.
+		 * Send a delete H2C command to drop it, and thus the
+		 * next add on the same id won't be rejected as duplicate.
+		 */
+		rtwb_fw_h2c_del_pkt_offload(sc, alloc_id);
+		clrbit(sc->sc_pkt_offload, alloc_id);
+		return EAGAIN;
+	}
+
+	return 0;
+}
+
+/* rtw89_fw_h2c_add_pkt_offload */
+int
+rtwb_fw_h2c_add_pkt_offload(struct rtwb_softc *sc, uint8_t *id,
+    const uint8_t *pkt, size_t pkt_len)
+{
+	int error;
+
+	error = rtwb_fw_h2c_add_pkt_offload_once(sc, id, pkt, pkt_len);
+	if (error == EAGAIN)
+		error = rtwb_fw_h2c_add_pkt_offload_once(sc, id, pkt, pkt_len);
+	return error;
+}
+
+/* rtw89_fw_h2c_scan_list_offload_ax (no extra operating channel) */
+int
+rtwb_fw_h2c_scan_list_offload(struct rtwb_softc *sc,
+    const struct rtwb_mac_chinfo *chans, int ch_num)
+{
+	size_t len = 4 + ch_num * RTW89_MAC_CHINFO_SIZE;
+	const struct rtwb_mac_chinfo *ch_info;
+	uint8_t *buf;
+	uint32_t *elem;
+	int error, i;
+
+	/* struct rtw89_h2c_chinfo */
+	buf = malloc(len, M_DEVBUF, M_WAITOK | M_ZERO);
+	buf[0] = ch_num;
+	buf[1] = RTW89_MAC_CHINFO_SIZE / 4;	/* in unit of 4 bytes */
+	for (i = 0; i < ch_num; i++) {
+		ch_info = &chans[i];
+		elem = (uint32_t *)&buf[4 + i * RTW89_MAC_CHINFO_SIZE];
+		elem[0] = htole32(
+		    FIELD_PREP(RTW89_H2C_CHINFO_W0_PERIOD, ch_info->period) |
+		    FIELD_PREP(RTW89_H2C_CHINFO_W0_DWELL, ch_info->dwell_time) |
+		    FIELD_PREP(RTW89_H2C_CHINFO_W0_CENTER_CH,
+		    ch_info->central_ch) |
+		    FIELD_PREP(RTW89_H2C_CHINFO_W0_PRI_CH, ch_info->pri_ch));
+		elem[1] = htole32(
+		    FIELD_PREP(RTW89_H2C_CHINFO_W1_BW, ch_info->bw) |
+		    FIELD_PREP(RTW89_H2C_CHINFO_W1_ACTION,
+		    ch_info->notify_action) |
+		    FIELD_PREP(RTW89_H2C_CHINFO_W1_NUM_PKT, ch_info->num_pkt) |
+		    FIELD_PREP(RTW89_H2C_CHINFO_W1_TX, ch_info->tx_pkt) |
+		    FIELD_PREP(RTW89_H2C_CHINFO_W1_PAUSE_DATA,
+		    ch_info->pause_data) |
+		    FIELD_PREP(RTW89_H2C_CHINFO_W1_BAND, ch_info->ch_band) |
+		    FIELD_PREP(RTW89_H2C_CHINFO_W1_PKT_ID, ch_info->probe_id) |
+		    FIELD_PREP(RTW89_H2C_CHINFO_W1_DFS, ch_info->dfs_ch) |
+		    FIELD_PREP(RTW89_H2C_CHINFO_W1_TX_NULL, ch_info->tx_null) |
+		    FIELD_PREP(RTW89_H2C_CHINFO_W1_RANDOM,
+		    ch_info->rand_seq_num));
+		elem[2] = htole32(
+		    FIELD_PREP(RTW89_H2C_CHINFO_W2_PKT0, ch_info->pkt_id[0]) |
+		    FIELD_PREP(RTW89_H2C_CHINFO_W2_PKT1, ch_info->pkt_id[1]) |
+		    FIELD_PREP(RTW89_H2C_CHINFO_W2_PKT2, ch_info->pkt_id[2]) |
+		    FIELD_PREP(RTW89_H2C_CHINFO_W2_PKT3, ch_info->pkt_id[3]));
+		elem[3] = htole32(
+		    FIELD_PREP(RTW89_H2C_CHINFO_W3_PKT4, ch_info->pkt_id[4]) |
+		    FIELD_PREP(RTW89_H2C_CHINFO_W3_PKT5, ch_info->pkt_id[5]) |
+		    FIELD_PREP(RTW89_H2C_CHINFO_W3_PKT6, ch_info->pkt_id[6]) |
+		    FIELD_PREP(RTW89_H2C_CHINFO_W3_PKT7, ch_info->pkt_id[7]));
+	}
+
+	error = rtwb_fw_h2c_send_wait(sc, H2C_FUNC_ADD_SCANOFLD_CH, buf, len,
+	    RTW89_SCANOFLD_WAIT_COND_ADD_CH);
+	free(buf, M_DEVBUF, len);
+	return error;
+}
+
+/*
+ * rtw89_fw_h2c_scan_offload_ax with rtw89_hw_scan_offload's options for
+ * a vif that is not connected: no target (operating) channel, no delay,
+ * scan once (struct rtw89_scan_option zeroed but for `enable').
+ */
+int
+rtwb_fw_h2c_scan_offload(struct rtwb_softc *sc, int enable)
+{
+	const struct rtwb_vif *vif = &sc->sc_vif;
+	uint32_t h2c[7] = { 0 };	/* struct rtw89_h2c_scanofld */
+
+	h2c[0] = htole32(FIELD_PREP(RTW89_H2C_SCANOFLD_W0_MACID, vif->mac_id) |
+	    FIELD_PREP(RTW89_H2C_SCANOFLD_W0_PORT_ID, vif->port) |
+	    FIELD_PREP(RTW89_H2C_SCANOFLD_W0_BAND, vif->mac_idx) |
+	    FIELD_PREP(RTW89_H2C_SCANOFLD_W0_OPERATION, enable));
+	h2c[1] = htole32(RTW89_H2C_SCANOFLD_W1_NOTIFY_END |
+	    FIELD_PREP(RTW89_H2C_SCANOFLD_W1_TARGET_CH_MODE, 0) |
+	    FIELD_PREP(RTW89_H2C_SCANOFLD_W1_START_MODE,
+	    RTW89_SCAN_IMMEDIATE) |
+	    FIELD_PREP(RTW89_H2C_SCANOFLD_W1_SCAN_TYPE, RTW89_SCAN_ONCE));
+	/* norm_pd, slow_pd and the TSF are 0. */
+
+	return rtwb_fw_h2c_send_wait(sc, H2C_FUNC_SCANOFLD, h2c, sizeof(h2c),
+	    enable ? RTW89_SCANOFLD_WAIT_COND_START :
+	    RTW89_SCANOFLD_WAIT_COND_STOP);
 }
 
 /* rtw89_fw_h2c_set_ofld_cfg */
@@ -959,9 +1202,9 @@ rtwb_mac_c2h_chk_atomic(uint8_t class, uint8_t func)
 		    func == RTW89_MAC_C2H_FUNC_DONE_ACK;
 	case RTW89_MAC_C2H_CLASS_OFLD:
 		/*
-		 * rtw89 also records scan offload responses here
-		 * (rtw89_mac_c2h_scanofld_rsp_atomic); scanning is not
-		 * offloaded yet.
+		 * Scan offload responses also have an atomic part
+		 * (rtwb_scan_c2h_scanofld_rsp_atomic, called by
+		 * rtwb_fw_c2h_irqsafe).
 		 */
 		return func == RTW89_MAC_C2H_FUNC_PKT_OFLD_RSP;
 	case RTW89_MAC_C2H_CLASS_MCC:
@@ -1020,41 +1263,91 @@ rtwb_fw_c2h_chk_atomic(const struct rtwb_c2h_attr *attr)
 
 /*
  * rtw89_mac_c2h_rec_ack: the firmware has received an H2C sent with
- * H2C_HDR_REC_ACK. rtw89 uses it to count scan offload commands only.
+ * H2C_HDR_REC_ACK. rtw89 uses it to count scan offload commands, which
+ * makes the scan events of earlier requests obsolete.
  */
 static void
 rtwb_mac_c2h_rec_ack(struct rtwb_softc *sc, const uint8_t *buf, uint32_t len)
 {
+	uint32_t w2;
+
 	if (len < RTW89_C2H_HEADER_LEN + 4)
 		return;
 	sc->sc_stats.c2h_rec_ack++;
+	w2 = RTWB_C2H_ACK_W2(buf);
 	DPRINTF(("%s: C2H rev ack recv, cat: %u, class: %u, func: %u, "
-	    "seq: %u\n", DEVNAME(sc),
-	    FIELD_GET(RTW89_C2H_REV_ACK_W2_CAT, RTWB_C2H_ACK_W2(buf)),
-	    FIELD_GET(RTW89_C2H_REV_ACK_W2_CLASS, RTWB_C2H_ACK_W2(buf)),
-	    FIELD_GET(RTW89_C2H_REV_ACK_W2_FUNC, RTWB_C2H_ACK_W2(buf)),
-	    FIELD_GET(RTW89_C2H_REV_ACK_W2_H2C_SEQ, RTWB_C2H_ACK_W2(buf))));
+	    "seq: %u\n", DEVNAME(sc), FIELD_GET(RTW89_C2H_REV_ACK_W2_CAT, w2),
+	    FIELD_GET(RTW89_C2H_REV_ACK_W2_CLASS, w2),
+	    FIELD_GET(RTW89_C2H_REV_ACK_W2_FUNC, w2),
+	    FIELD_GET(RTW89_C2H_REV_ACK_W2_H2C_SEQ, w2)));
+
+	if (FIELD_GET(RTW89_C2H_REV_ACK_W2_CAT, w2) == H2C_CAT_MAC &&
+	    FIELD_GET(RTW89_C2H_REV_ACK_W2_CLASS, w2) == H2C_CL_MAC_FW_OFLD &&
+	    FIELD_GET(RTW89_C2H_REV_ACK_W2_FUNC, w2) == H2C_FUNC_SCANOFLD)
+		sc->sc_scan.seq++;
 }
 
 /*
  * rtw89_mac_c2h_done_ack: the firmware has executed an H2C sent with
- * H2C_HDR_DONE_ACK. rtw89 wakes waiters for IPS and scan offload
- * commands here; rtwb sends none of those yet.
+ * H2C_HDR_DONE_ACK, which completes the wait for a firmware offload
+ * command. (IPS, the other user in rtw89, is not ported.)
  */
 static void
 rtwb_mac_c2h_done_ack(struct rtwb_softc *sc, const uint8_t *buf,
     uint32_t len)
 {
+	uint32_t w2;
+	uint8_t h2c_return;
+	u_int cond;
+
 	if (len < RTW89_C2H_HEADER_LEN + 4)
 		return;
 	sc->sc_stats.c2h_done_ack++;
+	w2 = RTWB_C2H_ACK_W2(buf);
+	h2c_return = FIELD_GET(RTW89_C2H_DONE_ACK_W2_H2C_RETURN, w2);
 	DPRINTF(("%s: C2H done ack recv, cat: %u, class: %u, func: %u, "
 	    "ret: %u, seq: %u\n", DEVNAME(sc),
-	    FIELD_GET(RTW89_C2H_DONE_ACK_W2_CAT, RTWB_C2H_ACK_W2(buf)),
-	    FIELD_GET(RTW89_C2H_DONE_ACK_W2_CLASS, RTWB_C2H_ACK_W2(buf)),
-	    FIELD_GET(RTW89_C2H_DONE_ACK_W2_FUNC, RTWB_C2H_ACK_W2(buf)),
-	    FIELD_GET(RTW89_C2H_DONE_ACK_W2_H2C_RETURN, RTWB_C2H_ACK_W2(buf)),
-	    FIELD_GET(RTW89_C2H_DONE_ACK_W2_H2C_SEQ, RTWB_C2H_ACK_W2(buf))));
+	    FIELD_GET(RTW89_C2H_DONE_ACK_W2_CAT, w2),
+	    FIELD_GET(RTW89_C2H_DONE_ACK_W2_CLASS, w2),
+	    FIELD_GET(RTW89_C2H_DONE_ACK_W2_FUNC, w2), h2c_return,
+	    FIELD_GET(RTW89_C2H_DONE_ACK_W2_H2C_SEQ, w2)));
+
+	if (FIELD_GET(RTW89_C2H_DONE_ACK_W2_CAT, w2) != H2C_CAT_MAC ||
+	    FIELD_GET(RTW89_C2H_DONE_ACK_W2_CLASS, w2) != H2C_CL_MAC_FW_OFLD)
+		return;
+
+	switch (FIELD_GET(RTW89_C2H_DONE_ACK_W2_FUNC, w2)) {
+	case H2C_FUNC_ADD_SCANOFLD_CH:
+		cond = RTW89_SCANOFLD_WAIT_COND_ADD_CH;
+		h2c_return &= RTW89_C2H_SCAN_DONE_ACK_RETURN;
+		break;
+	case H2C_FUNC_SCANOFLD:
+		cond = RTW89_SCANOFLD_WAIT_COND_START;
+		break;
+	default:
+		return;
+	}
+	rtwb_fw_complete_cond(sc, cond, h2c_return != 0);
+}
+
+/* rtw89_mac_c2h_pkt_ofld_rsp */
+static void
+rtwb_mac_c2h_pkt_ofld_rsp(struct rtwb_softc *sc, const uint8_t *buf,
+    uint32_t len)
+{
+	uint32_t w2;
+	uint16_t pkt_len;
+	uint8_t pkt_id, pkt_op;
+
+	if (len < RTW89_C2H_HEADER_LEN + 4)
+		return;
+	w2 = RTWB_C2H_ACK_W2(buf);
+	pkt_len = FIELD_GET(RTW89_C2H_PKT_OFLD_RSP_W2_PTK_LEN, w2);
+	pkt_id = FIELD_GET(RTW89_C2H_PKT_OFLD_RSP_W2_PTK_ID, w2);
+	pkt_op = FIELD_GET(RTW89_C2H_PKT_OFLD_RSP_W2_PTK_OP, w2);
+
+	rtwb_fw_complete_cond(sc, RTW89_FW_OFLD_WAIT_COND_PKT_OFLD(pkt_id,
+	    pkt_op), pkt_len == 0);
 }
 
 /*
@@ -1101,8 +1394,16 @@ rtwb_mac_c2h_handle(struct rtwb_softc *sc, const uint8_t *buf, uint32_t len,
 		}
 		break;
 	case RTW89_MAC_C2H_CLASS_OFLD:
-		if (func == RTW89_MAC_C2H_FUNC_MACID_PAUSE)
+		switch (func) {
+		case RTW89_MAC_C2H_FUNC_PKT_OFLD_RSP:
+			rtwb_mac_c2h_pkt_ofld_rsp(sc, buf, len);
+			return;
+		case RTW89_MAC_C2H_FUNC_SCANOFLD_RSP:
+			rtwb_scan_c2h_scanofld_rsp(sc, buf, len);
+			return;
+		case RTW89_MAC_C2H_FUNC_MACID_PAUSE:
 			return;		/* rtw89_mac_c2h_macid_pause is empty */
+		}
 		break;
 	case RTW89_MAC_C2H_CLASS_FWDBG:
 	case RTW89_MAC_C2H_CLASS_ROLE:
@@ -1158,21 +1459,32 @@ rtwb_fw_c2h_irqsafe(struct rtwb_softc *sc, struct mbuf *m)
 {
 	struct rtwb_c2h_attr attr;
 
+	if (m->m_len == m->m_pkthdr.len)
+		rtwb_fw_dump_msg(sc, "c2h", mtod(m, uint8_t *), m->m_len);
+
 	if (rtwb_fw_c2h_parse_attr(m, &attr) != 0) {
 		sc->sc_stats.rx_err++;
 		m_freem(m);
 		return;
 	}
 	if (!rtwb_fw_c2h_chk_atomic(&attr)) {
+		if (attr.category == RTW89_C2H_CAT_MAC &&
+		    attr.class == RTW89_MAC_C2H_CLASS_OFLD &&
+		    attr.func == RTW89_MAC_C2H_FUNC_SCANOFLD_RSP)
+			rtwb_scan_c2h_scanofld_rsp_atomic(sc, m, attr.len);
 		if (mq_enqueue(&sc->sc_c2h_queue, m) == 0)
-			task_add(systq, &sc->sc_c2h_task);
+			task_add(sc->sc_taskq, &sc->sc_c2h_task);
 		return;
 	}
 	rtwb_fw_c2h_cmd_handle(sc, m, &attr);
 	m_freem(m);
 }
 
-/* rtw89_fw_c2h_work */
+/*
+ * rtw89_fw_c2h_work. rtw89 handles these events under the wiphy lock;
+ * here that is sc_ioctl_rwl, since coex reruns and scan events change the
+ * same state as the ioctl paths.
+ */
 void
 rtwb_fw_c2h_work(void *arg)
 {
@@ -1182,7 +1494,12 @@ rtwb_fw_c2h_work(void *arg)
 	struct mbuf *m;
 	int s;
 
+	rw_enter_write(&sc->sc_ioctl_rwl);
 	mq_delist(&sc->sc_c2h_queue, &ml);
+	if (!(sc->sc_flags & RTWB_F_RUNNING)) {
+		ml_purge(&ml);
+		goto out;
+	}
 	s = splnet();
 	while ((m = ml_dequeue(&ml)) != NULL) {
 		/* rtwb_fw_c2h_irqsafe validated the header. */
@@ -1191,6 +1508,39 @@ rtwb_fw_c2h_work(void *arg)
 		m_freem(m);
 	}
 	splx(s);
+out:
+	rw_exit(&sc->sc_ioctl_rwl);
+}
+
+/*
+ * rtw89_fw_c2h_purge_obsoleted_scan_events: drop queued scan events of
+ * scan requests before the current one (rtwb_scan_c2h_scanofld_rsp_atomic
+ * stamped each with the request count). Called at IPL_NET.
+ */
+void
+rtwb_fw_c2h_purge_obsoleted_scan_events(struct rtwb_softc *sc)
+{
+	struct rtwb_c2h_attr attr;
+	struct mbuf_list ml, keep;
+	struct mbuf *m;
+
+	mq_delist(&sc->sc_c2h_queue, &ml);
+	ml_init(&keep);
+	while ((m = ml_dequeue(&ml)) != NULL) {
+		rtwb_fw_c2h_parse_attr(m, &attr);
+		if (attr.category == RTW89_C2H_CAT_MAC &&
+		    attr.class == RTW89_MAC_C2H_CLASS_OFLD &&
+		    attr.func == RTW89_MAC_C2H_FUNC_SCANOFLD_RSP &&
+		    RTWB_C2H_SCAN_SEQ(m) != sc->sc_scan.seq) {
+			DPRINTF(("%s: purge obsoleted scan event with seq=%u "
+			    "(cur=%u)\n", DEVNAME(sc), RTWB_C2H_SCAN_SEQ(m),
+			    sc->sc_scan.seq));
+			m_freem(m);
+			continue;
+		}
+		ml_enqueue(&keep, m);
+	}
+	mq_enlist(&sc->sc_c2h_queue, &keep);
 }
 
 /* rtw89_fw_h2c_macid_pause (struct rtw89_fw_macid_pause_grp) */

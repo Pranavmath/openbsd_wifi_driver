@@ -549,6 +549,17 @@ rtwb_pci_reset(struct rtwb_softc *sc)
 	}
 }
 
+/*
+ * rtw89_pci_recalc_int_mit. RX interrupt mitigation is only for high
+ * traffic outside scans; traffic levels are not tracked yet, so it stays
+ * off.
+ */
+void
+rtwb_pci_recalc_int_mit(struct rtwb_softc *sc)
+{
+	rtwb_write32(sc, R_AX_INT_MIT_RX, 0);
+}
+
 /* rtw89_pci_rst_bdram_ax */
 static int
 rtwb_pci_rst_bdram(struct rtwb_softc *sc)

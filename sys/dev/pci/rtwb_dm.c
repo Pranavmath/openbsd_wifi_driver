@@ -514,6 +514,80 @@ rtwb_dm_dig_init(struct rtwb_softc *sc)
 	rtwb_dm_dig_update_para(sc);
 }
 
+/*
+ * rtw89_phy_dig_ctrl (rtw8852b_dig_regs). The PD threshold can only be
+ * fixed through debugfs (hal.disabled_dm_bitmap), and no station is
+ * associated, so DIG stays disabled on resume.
+ */
+static void
+rtwb_dm_dig_ctrl(struct rtwb_softc *sc, int pause_dig, int restore)
+{
+	struct rtwb_dig_info *dig = &sc->sc_dig;
+	uint32_t pd_val;
+
+	if (dig->pause_dig == pause_dig)
+		return;
+
+	if (pause_dig)
+		pd_val = 0;
+	else
+		pd_val = restore ? dig->bak_dig : 0;
+
+	rtwb_phy_write32_mask(sc, R_SEG0R_PD_V1, B_SEG0R_PD_LOWER_BOUND_MSK,
+	    pd_val);
+	rtwb_phy_write32_mask(sc, R_SEG0R_PD_V1,
+	    B_SEG0R_PD_SPATIAL_REUSE_EN_MSK_V1, 0);
+
+	dig->pause_dig = pause_dig;
+}
+
+/* rtw89_phy_dig_suspend */
+void
+rtwb_dm_dig_suspend(struct rtwb_softc *sc)
+{
+	rtwb_dm_dig_ctrl(sc, 1, 0);
+}
+
+/* rtw89_phy_dig_resume */
+void
+rtwb_dm_dig_resume(struct rtwb_softc *sc, int restore)
+{
+	rtwb_dm_dig_ctrl(sc, 0, restore);
+}
+
+/*
+ * rtw89_phy_config_edcca (rtw8852b_edcca_regs, PHY_0): during a scan
+ * the EDCCA and PPDU levels are raised to EDCCA_MAX, then restored.
+ */
+void
+rtwb_dm_config_edcca(struct rtwb_softc *sc, int scan)
+{
+	struct rtwb_edcca_bak *bak = &sc->sc_edcca_bak;
+
+	if (scan) {
+		bak->a = rtwb_phy_read32_mask(sc, R_SEG0R_EDCCA_LVL_V1,
+		    B_EDCCA_LVL_MSK0);
+		bak->p = rtwb_phy_read32_mask(sc, R_SEG0R_EDCCA_LVL_V1,
+		    B_EDCCA_LVL_MSK1);
+		bak->ppdu = rtwb_phy_read32_mask(sc, R_SEG0R_EDCCA_LVL_V1,
+		    B_EDCCA_LVL_MSK3);
+
+		rtwb_phy_write32_mask(sc, R_SEG0R_EDCCA_LVL_V1,
+		    B_EDCCA_LVL_MSK0, EDCCA_MAX);
+		rtwb_phy_write32_mask(sc, R_SEG0R_EDCCA_LVL_V1,
+		    B_EDCCA_LVL_MSK1, EDCCA_MAX);
+		rtwb_phy_write32_mask(sc, R_SEG0R_EDCCA_LVL_V1,
+		    B_EDCCA_LVL_MSK3, EDCCA_MAX);
+	} else {
+		rtwb_phy_write32_mask(sc, R_SEG0R_EDCCA_LVL_V1,
+		    B_EDCCA_LVL_MSK0, bak->a);
+		rtwb_phy_write32_mask(sc, R_SEG0R_EDCCA_LVL_V1,
+		    B_EDCCA_LVL_MSK1, bak->p);
+		rtwb_phy_write32_mask(sc, R_SEG0R_EDCCA_LVL_V1,
+		    B_EDCCA_LVL_MSK3, bak->ppdu);
+	}
+}
+
 /* rtw89_dcfo_comp_init (AX, cfo_hw_comp) */
 static void
 rtwb_dm_dcfo_comp_init(struct rtwb_softc *sc)
@@ -845,7 +919,7 @@ rtwb_phy_ctrl_btg_bt_rx(struct rtwb_softc *sc, int en)
 }
 
 /* rtw8852bx_bb_ctrl_rx_path (__rtw8852bx_bb_ctrl_rx_path) */
-static void
+void
 rtwb_dm_bb_ctrl_rx_path(struct rtwb_softc *sc, uint8_t rx_path)
 {
 	const struct rtwb_chan *chan = &sc->sc_chan;

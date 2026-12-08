@@ -8,7 +8,8 @@ attach-time one, split into:
     down = [core_stop, end of hci_reset)
 
 core_stop is located by rtw89_btc_ntfy_radio_state(WL_OFF): its scoreboard
-write (0xac) right before set_ant(WOFF) writes LTE 0xdaf4 = 0xdd00dd00.
+write (0xac) right before the cycle's last set_ant(WOFF) writes LTE
+0xdaf4 = 0xdd00dd00.
 hci_reset (rtw89_pci_reset_trx_rings) ends with the RPQ base address.
 
 Interrupt handler writes depend on timing and are counted, not compared;
@@ -36,9 +37,11 @@ def segments(ops, k):
     """(up, down) index ranges of cycle k (1-based) in a parsed trace."""
     pons = [i for i, o in enumerate(ops) if _w(o, 0xaf, 0x81)]
     s = pons[k]
-    woff = next(i for i in range(s, len(ops)) if _w(ops[i], 0xdaf4, 0xdd00dd00))
+    off = next(i for i in range(s, len(ops)) if _w(ops[i], 0xaf, 0x80))
+    # The last set_ant(WOFF) before power-off; after a scan, coex init
+    # also sets it.
+    woff = max(i for i in range(s, off) if _w(ops[i], 0xdaf4, 0xdd00dd00))
     d = max(i for i in range(s, woff) if _w(ops[i], R_SCOREBOARD))
-    off = next(i for i in range(d, len(ops)) if _w(ops[i], 0xaf, 0x80))
     e = next(i for i in range(off, len(ops)) if _w(ops[i], R_RPQ_RXBD_DESA_H))
     return (s, d), (d, e + 1)
 

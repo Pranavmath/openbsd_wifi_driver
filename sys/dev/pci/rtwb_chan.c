@@ -1016,7 +1016,7 @@ rtwb_chan_set_channel_help(struct rtwb_softc *sc, int enter, uint32_t *tx_en,
 }
 
 /* rtw89_assign_entity_chan (RTW89_CHANCTX_0) */
-static void
+void
 rtwb_chan_assign_entity_chan(struct rtwb_softc *sc,
     const struct rtwb_chan *new)
 {
@@ -1033,8 +1033,8 @@ rtwb_chan_assign_entity_chan(struct rtwb_softc *sc,
 /*
  * rtw89_set_channel for the single channel context: rtw89_entity_recalc
  * assigns the channel, then __rtw89_set_channel programs MAC_0/PHY_0.
- * The channel is only ever used with the monitor interface
- * (rtwdev->pure_monitor_mode_vif), so RF calibration follows every switch
+ * With a monitor interface (rtwdev->pure_monitor_mode_vif), RF
+ * calibration follows every switch
  * (rtw89_chip_rfk_channel_for_pure_mon_vif).
  */
 void
@@ -1066,5 +1066,20 @@ rtwb_set_channel(struct rtwb_softc *sc, const struct rtwb_chan *new)
 
 	sc->sc_entity_active = 1;
 
-	rtwb_rfk_channel(sc);
+	if (sc->sc_pure_mon_vif)
+		rtwb_rfk_channel(sc);
+}
+
+/*
+ * rtw89_set_channel without a channel context: rtw89_entity_recalc
+ * assigns the default channel (rtw89_config_default_chandef: channel 1,
+ * 20 MHz).
+ */
+void
+rtwb_set_default_channel(struct rtwb_softc *sc)
+{
+	struct rtwb_chan chan;
+
+	rtwb_chan_create(&chan, 1, 1, RTW89_BAND_2G, RTW89_CHANNEL_WIDTH_20);
+	rtwb_set_channel(sc, &chan);
 }
