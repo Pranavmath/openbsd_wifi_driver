@@ -181,6 +181,40 @@ ip link set wlan0 down
 sleep 1
 """ + FTRACE_DUMP
 
+# Throughput benchmark (see bench.py): join as SCRIPT does, start the
+# listeners, report the address, wait for the host to say "done" on the
+# console, report the link. No ftrace, and the VM runs untraced.
+BENCH_JOIN = r"""
+ip link set wlan0 up
+sleep 1
+iw dev wlan0 scan > /tmp/scan
+set -- $(awk '/^BSS/ {b=substr($2,1,17)} /freq:/ {f=int($2)}
+    /signal:/ {s=$2} /SSID: Stanford$/ && f > 5000 {print s, f, b}' /tmp/scan |
+    sort -rn | head -1)
+echo "RTWB: best $*"
+iw dev wlan0 connect -w Stanford $2 $3
+udhcpc -i wlan0 -n -q -t 10 -s /usr/share/udhcpc/default.script
+ip=$(ip -4 addr show wlan0 | awk '/inet /{sub("/.*", "", $2); print $2}')
+"""
+
+BENCH_DONE = r"""
+if [ -n "$ip" ]; then
+	sleep 1
+	echo "RTWB-BENCH ip $ip"
+	read -t 600 line
+else
+	echo "RTWB-BENCH failed"
+fi
+iw dev wlan0 station dump
+iw dev wlan0 disconnect
+ip link set wlan0 down
+"""
+
+
+def bench_script(listeners):
+    return BENCH_JOIN + "[ -n \"$ip\" ] && {\n" + listeners + "}\n" + BENCH_DONE
+
+
 MODULES = ["af_packet", "rtw89_8852be"]
 
 

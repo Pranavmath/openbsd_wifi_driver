@@ -5,10 +5,11 @@ import argparse
 import os
 import re
 import sys
+import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools"))
 
-from rtwbt import build, card, config, install, linuxref, testvm  # noqa: E402
+from rtwbt import bench, build, card, config, install, linuxref, testvm  # noqa: E402
 from rtwbt.vm import Qemu  # noqa: E402
 
 
@@ -138,13 +139,12 @@ def _wait(t, cond, secs):
     return r.returncode == 0
 
 
-def connect_test(t, cycles):
-    """Station mode: connect to the campus network's strongest 5 GHz BSS
-    (as linuxref.SCRIPT picks it), get an address by DHCP and ping
-    through it, then disconnect (`down'); N times. rtwb0 lives in routing
-    domain 1, which has no other interface, so the ping can only go over
-    the air (the test VM's own NIC is in domain 0)."""
-    t.sh("dmesg > /tmp/dmesg.boot")
+def _pick_bss(t):
+    """Scan from routing domain 1 and return the campus network's
+    strongest 5 GHz BSS (as linuxref.SCRIPT picks it) as (bssid, chan,
+    signal, unit), or None. rtwb0 stays in domain 1, which has no other
+    interface, so all its traffic goes over the air (the test VM's own
+    NIC is in domain 0)."""
     r = t.sh("echo RTWB-STAGE scan > /dev/console; "
              "ifconfig rtwb0 rdomain 1 nwid rtwb-no-such-network up && "
              "sleep 8 && ifconfig rtwb0 scan; ifconfig rtwb0 down -nwid",
@@ -157,44 +157,60 @@ def connect_test(t, cycles):
             best = (m[3], int(m[2]), int(m[4]), m[5])
     if best is None:
         print(r.stdout.decode(errors="replace"))
-        print(f"connect: FAILED (no 5 GHz BSS of {CONNECT_SSID} found)")
-        return False
+        print(f"no 5 GHz BSS of {CONNECT_SSID} found")
+        return None
     print(f"== {CONNECT_SSID}: strongest 5 GHz BSS {best[0]}, "
           f"chan {best[1]}, signal {best[2]}{best[3]}")
+    return best
+
+
+def _join(t, bss, tag, debug=True):
+    """Associate with BSS and get a DHCP lease; True on success."""
+    t.sh(f"echo RTWB-STAGE connect {tag} > /dev/console; "
+         f"ifconfig rtwb0 nwid {CONNECT_SSID} bssid {bss[0]} "
+         f"{'debug ' if debug else ''}up", timeout=60)
+    if not _wait(t, "ifconfig rtwb0 | grep -q 'status: active'", 40):
+        print("   FAIL: not associated after 40s")
+        return False
+    t.sh(f"echo RTWB-STAGE dhcp {tag} > /dev/console; "
+         "ifconfig rtwb0 inet autoconf", timeout=30)
+    if not _wait(t, "ifconfig rtwb0 | grep -q 'inet '", 40):
+        print("   FAIL: no DHCP lease after 40s")
+        return False
+    t.sh("ifconfig rtwb0 | grep -E 'inet |media|status|ieee80211'", timeout=30)
+    return True
+
+
+def connect_test(t, cycles):
+    """Station mode: connect to the campus network, get an address by
+    DHCP and ping through it, then disconnect (`down'); N times."""
+    t.sh("dmesg > /tmp/dmesg.boot")
+    best = _pick_bss(t)
+    if best is None:
+        print("connect: FAILED")
+        return False
     ok = True
     for i in range(1, cycles + 1):
         print(f"== connect {i}")
-        t.sh(f"echo RTWB-STAGE connect {i} > /dev/console; "
-             f"ifconfig rtwb0 nwid {CONNECT_SSID} bssid {best[0]} debug up",
-             timeout=60)
-        if not _wait(t, "ifconfig rtwb0 | grep -q 'status: active'", 40):
-            print("   FAIL: not associated after 40s")
+        if not _join(t, best, i):
             ok = False
         else:
-            t.sh(f"echo RTWB-STAGE dhcp {i} > /dev/console; "
-                 "ifconfig rtwb0 inet autoconf", timeout=30)
-            if not _wait(t, "ifconfig rtwb0 | grep -q 'inet '", 40):
-                print("   FAIL: no DHCP lease after 40s")
+            t.sh("route -T 1 -n get 1.1.1.1 | grep -E 'gateway|interface'; "
+                 "netstat -I rtwb0 -n | sed -n 2p > /tmp/pkts.0", timeout=30)
+            r = t.sh(f"echo RTWB-STAGE ping {i} > /dev/console; "
+                     "ping -V 1 -c 20 -w 2 1.1.1.1", check=False,
+                     capture=True, timeout=90)
+            out = r.stdout.decode(errors="replace")
+            print("   " + "\n   ".join(l for l in out.splitlines()
+                                        if "packets" in l or "round-trip" in l))
+            if r.returncode != 0:
+                print("   FAIL: ping")
                 ok = False
-            else:
-                t.sh("ifconfig rtwb0 | grep -E 'inet |media|status|ieee80211'; "
-                     "route -T 1 -n get 1.1.1.1 | grep -E 'gateway|interface'; "
-                     "netstat -I rtwb0 -n | sed -n 2p > /tmp/pkts.0",
-                     timeout=30)
-                r = t.sh(f"echo RTWB-STAGE ping {i} > /dev/console; "
-                         "ping -V 1 -c 20 -w 2 1.1.1.1", check=False,
-                         capture=True, timeout=90)
-                out = r.stdout.decode(errors="replace")
-                print("   " + "\n   ".join(l for l in out.splitlines()
-                                            if "packets" in l or "round-trip" in l))
-                if r.returncode != 0:
-                    print("   FAIL: ping")
-                    ok = False
-                t.sh("echo '   rtwb0 counters (Ipkts Ierrs Opkts Oerrs), "
-                     "before/after:'; for f in /tmp/pkts.0; do "
-                     "awk '{print \"    \", $5, $6, $7, $8}' $f; done; "
-                     "netstat -I rtwb0 -n | sed -n 2p | "
-                     "awk '{print \"    \", $5, $6, $7, $8}'", timeout=30)
+            t.sh("echo '   rtwb0 counters (Ipkts Ierrs Opkts Oerrs), "
+                 "before/after:'; for f in /tmp/pkts.0; do "
+                 "awk '{print \"    \", $5, $6, $7, $8}' $f; done; "
+                 "netstat -I rtwb0 -n | sed -n 2p | "
+                 "awk '{print \"    \", $5, $6, $7, $8}'", timeout=30)
         t.sh(f"echo RTWB-STAGE down {i} > /dev/console; "
              "ifconfig rtwb0 down -inet && ifconfig rtwb0 -debug && "
              "sleep 1", timeout=60)
@@ -203,6 +219,101 @@ def connect_test(t, cycles):
          "grep -vE '^rtwb0: (h2c|c2h) ' | grep -vE 'hw scan: band' | tail -80")
     print("connect: " + ("OK" if ok else "FAILED"))
     return ok
+
+
+def bench_obsd(verbose=False):
+    """One benchmark run on OpenBSD/rtwb: boot, join, start the guest's
+    listeners, run the phases. Returns the phases, or None."""
+    with testvm.TestVM(echo=verbose) as t:
+        if t.panicked:
+            print(f"KERNEL PANIC; see {t.vm.path('serial.log')}")
+            return None
+        bss = _pick_bss(t)
+        if bss is None or not _join(t, bss, "bench", debug=False):
+            return None
+        r = t.sh("ifconfig rtwb0 | awk '/inet /{print $2}'", capture=True)
+        ip = r.stdout.decode().strip()
+        t.sh("netstat -I rtwb0 -n | sed -n 2p > /tmp/pkts.0")
+        t.sh(bench.listen_script("route -T 1 exec nc -l -d {port} </dev/null",
+                                 "route -T 1 exec nc -l {port} </dev/zero"))
+        t.sh("netstat -s -p tcp > /tmp/tcp.0; netstat -W rtwb0 > /tmp/w.0; "
+             "(vmstat -w 1 -c 75 > /tmp/vmstat 2>&1 &) </dev/null >/dev/null 2>&1")
+        time.sleep(1)
+        phases = bench.run(ip)
+        t.sh("netstat -W rtwb0 > /tmp/w.1; echo '   net80211 counters changed:'; "
+             "diff /tmp/w.0 /tmp/w.1 | sed -n 's/^> /     /p'; "
+             "netstat -s -p tcp > /tmp/tcp.1; echo '   guest TCP counters changed:'; "
+             "diff /tmp/tcp.0 /tmp/tcp.1 | sed -n 's/^> /     /p' | "
+             "grep -iE 'order|dup|retrans|discard|window|after|bad|SACK'; "
+             "echo '   vmstat (1 s; phases at ~3-15 down x1, 17-29 down x4, "
+             "31-43 up x1, 45-57 up x4):'; sed 's/^/     /' /tmp/vmstat | "
+             "cut -c1-140", timeout=30, check=False)
+        t.sh("echo '   rtwb0 Ipkts Ifail Opkts Ofail before/after:'; "
+             "for f in /tmp/pkts.0; do awk '{print \"    \", $5, $6, $7, $8}' $f; "
+             "done; netstat -I rtwb0 -n | sed -n 2p | "
+             "awk '{print \"    \", $5, $6, $7, $8}'; ifconfig rtwb0 | "
+             "grep media", timeout=30)
+        # Going down prints the driver's link statistics (RTWB_DEBUG).
+        t.sh("ifconfig rtwb0 down", timeout=30)
+        time.sleep(1)
+    log = open(t.vm.path("serial.log"), errors="replace").read()
+    for l in log.splitlines():
+        if re.match(r"rtwb0: (rx data|rx MPDUs|tx: )", l):
+            print("   " + l.strip())
+    return phases
+
+
+def bench_linux(verbose=False):
+    """One benchmark run on Linux/rtw89 (reference VM, untraced)."""
+    script = linuxref.bench_script(bench.listen_script(
+        "nc -l -p {port} </dev/null", "nc -l -p {port} </dev/zero"))
+    img = linuxref.build_initramfs(script=script)
+    card.to_vfio()
+    phases = None
+    with Qemu("linuxref", kernel="/boot/vmlinuz-lts", initrd=img,
+              append="console=ttyS0 loglevel=7", mem=1024, smp=2,
+              vfio=config.WIFI_PCI, echo=verbose) as vm:
+        con = vm.start()
+        i, m = con.expect([r"RTWB-BENCH ip (\d+\.\d+\.\d+\.\d+)",
+                           "RTWB-BENCH failed", "Kernel panic"], timeout=120)
+        if i == 0:
+            time.sleep(1)
+            phases = bench.run(m[1].decode())
+            con.sendline("done")
+        con.expect(["RTWB-LINUX-DONE", "Kernel panic"], timeout=120)
+        vm.wait(30)
+    log = open(vm.path("serial.log"), errors="replace").read()
+    for l in log.splitlines():
+        if re.search(r"tx bitrate|rx bitrate|signal:|tx retries|tx failed|"
+                     r"RTWB: best", l):
+            print("   " + l.strip())
+    return phases
+
+
+def cmd_bench(args):
+    """Interleaved A/B throughput: OpenBSD/rtwb and Linux/rtw89, same card,
+    same access point, same host-side measurement."""
+    sides = {"obsd": bench_obsd, "linux": bench_linux}
+    order = [s for s in ("obsd", "linux") if args.only in (None, s)]
+    results = {s: [] for s in order}
+    for rnd in range(1, args.rounds + 1):
+        for side in order:
+            print(f"== round {rnd}: {side}")
+            phases = sides[side](args.verbose)
+            if phases is None:
+                print("   run FAILED")
+                continue
+            for ph in phases:
+                print(f"   {ph.summary()}")
+            results[side].append([ph.mbps() for ph in phases])
+    print("== median Mbps over rounds")
+    for k, (d, n) in enumerate(bench.PHASES):
+        cells = []
+        for side in order:
+            v = sorted(r[k] for r in results[side])
+            cells.append(f"{side} {v[len(v) // 2]:6.1f}" if v else f"{side}    -")
+        print(f"   {d:>4} x{n}: " + "  ".join(cells))
+    return 0
 
 
 def cmd_trace_linux(args):
@@ -354,6 +465,10 @@ def main():
     b.add_argument("--connect", type=int, metavar="N", default=0,
                    help=f"station mode: N times connect to {CONNECT_SSID}, "
                         "DHCP, ping 1.1.1.1 over the air, down")
+    bn = sub.add_parser("bench", help="interleaved A/B throughput, rtwb vs "
+                        "Linux rtw89, measured on the host's ethernet")
+    bn.add_argument("--rounds", type=int, default=2)
+    bn.add_argument("--only", choices=["obsd", "linux"])
     tl = sub.add_parser("trace-linux", help="record Linux rtw89 reference trace")
     tl.add_argument("--no-trace", action="store_true")
     tl.add_argument("--probe-only", action="store_true",
@@ -401,6 +516,8 @@ def main():
         build.down()
     elif args.cmd == "boot":
         return cmd_boot(args)
+    elif args.cmd == "bench":
+        return cmd_bench(args)
     elif args.cmd == "trace-linux":
         return cmd_trace_linux(args)
     elif args.cmd == "tracecheck":
