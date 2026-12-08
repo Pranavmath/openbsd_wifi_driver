@@ -30,6 +30,7 @@ done
 i=0
 while [ ! -e /sys/class/net/wlan0 ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done
 echo "RTWB: wlan0 $(cat /sys/class/net/wlan0/address 2>/dev/null || echo missing)"
+echo "RTWB: acpi $(cat /sys/class/net/wlan0/device/firmware_node/path 2>/dev/null || echo none)"
 [ -x /script.sh ] && . /script.sh
 echo RTWB-LINUX-DONE
 poweroff -f

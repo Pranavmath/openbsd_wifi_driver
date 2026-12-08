@@ -7,8 +7,11 @@ import socket
 import subprocess
 import time
 
-from . import config
+from . import config, sarssdt
 from .console import Console
+
+# The laptop's WiFi root port is 00:1c.0; the test VMs mirror that.
+RP_DEV, RP_FN = 0x1c, 0
 
 RELAY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "relay.py")
 
@@ -102,10 +105,18 @@ class Qemu:
                 for ev in ("vfio_region_read", "vfio_region_write",
                            "vfio_pci_read_config", "vfio_pci_write_config"):
                     a += ["-trace", ev]
-            # Behind a PCIe root port, as on the laptop, so the guest driver
-            # sees a normal PCIe endpoint with link capabilities.
-            a += ["-device", "pcie-root-port,id=rp0,chassis=1,slot=1",
-                  "-device", dev + ",bus=rp0"]
+            # Behind a PCIe root port at 00:1c.0, as on the laptop, so the
+            # guest driver sees a normal PCIe endpoint with link
+            # capabilities. The SSDT adds the laptop's WiFi SAR methods to
+            # the card's ACPI node (see sarssdt.py).
+            ssdt = self.path("sar-ssdt.aml")
+            with open(ssdt, "wb") as f:
+                f.write(sarssdt.build(
+                    sarssdt.qemu_q35_path(RP_DEV << 3 | RP_FN)))
+            a += ["-device", f"pcie-root-port,id=rp0,chassis=1,slot=1,"
+                  f"addr={RP_DEV:#x}.{RP_FN}",
+                  "-device", dev + ",bus=rp0",
+                  "-acpitable", f"file={ssdt}"]
         if self.no_reboot:
             a += ["-no-reboot"]
         for t in self.traces:

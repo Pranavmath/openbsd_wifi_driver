@@ -53,7 +53,8 @@ def _namestring(path):
 
 
 def build(path):
-    """SSDT with Scope (path) { RWRD, RWSI, RWGS }."""
+    """SSDT with Scope (path) { RWRD RWSI RWGS }, path being the card's
+    ACPI node in the guest."""
     inner = _namestring(path) + SAR_METHODS_AML
     body = b"\x10" + _pkglen(len(inner)) + inner          # ScopeOp
     hdr = struct.pack("<4sIBB6s8sI4sI", b"SSDT", 36 + len(body), 2, 0,
@@ -61,3 +62,10 @@ def build(path):
     tbl = bytearray(hdr + body)
     tbl[9] = (-sum(tbl)) & 0xff
     return bytes(tbl)
+
+
+def qemu_q35_path(rp_devfn):
+    """ACPI path QEMU's q35 DSDT gives the device in slot 0 behind a PCIe
+    root port at devfn rp_devfn on bus 0 (QEMU names bridge and slot nodes
+    "S%02X" after their devfn)."""
+    return rf"\_SB.PCI0.S{rp_devfn:02X}.S00"
