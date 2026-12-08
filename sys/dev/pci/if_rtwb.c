@@ -754,6 +754,7 @@ rtwb_core_sta_link_assoc(struct rtwb_softc *sc, struct ieee80211_node *ni)
 
 	rtwb_phy_ra_assoc(sc);
 	rtwb_mac_bf_assoc(sc);
+	rtwb_mac_bf_monitor_calc(sc, 0);
 	rtwb_coex_ntfy_role_info(sc, BTC_ROLE_MSTS_STA_CONN_END);
 	if ((error = rtwb_fw_h2c_general_pkt(sc, ni)) != 0)
 		return error;
@@ -823,7 +824,7 @@ rtwb_bss_leave(struct rtwb_softc *sc, enum ieee80211_state ostate)
 		sta->assoc = 0;
 	}
 	if (ostate >= IEEE80211_S_ASSOC) {
-		/* rtw89_mac_bf_monitor_calc only feeds untracked state. */
+		rtwb_mac_bf_monitor_calc(sc, 1);
 		rtwb_mac_bf_disassoc(sc);
 		rtwb_mac_vif_type_mapping(sc, 0);
 		rtwb_fw_release_general_pkt_list(sc);
@@ -1302,9 +1303,14 @@ rtwb_track_timeout(void *arg)
 /*
  * rtw89_track_work, every RTW89_TRACK_WORK_PERIOD while the core runs.
  * Ported so far: traffic statistics and their offload, interrupt
- * mitigation, coex WL status, PHY statistics, environment monitor, DIG,
- * RF calibration (DPK) tracking, rate adaptation update, CFO, SAR. Not
- * yet: BF monitor, beacon tracking, EDCCA. LPS is never enabled.
+ * mitigation, coex WL status, BF monitor, PHY statistics, environment
+ * monitor, DIG, RF calibration (DPK) tracking, rate adaptation update,
+ * CFO, EDCCA, SAR. Not ported: TX path diversity (needs a one-stream
+ * TX PHY capability) and antenna diversity (one-path chips); UL TB
+ * control, which without HE trigger frames (no 11ax in net80211) only
+ * rewrites its default band edge and TX shape; the hardware rfkill
+ * switch poll; channel context and MLO tracking (no counterpart). LPS
+ * is never enabled, so neither beacon tracking nor the LPS entry run.
  */
 void
 rtwb_track_task(void *arg)
@@ -1330,12 +1336,15 @@ rtwb_track_task(void *arg)
 		rtwb_pci_recalc_int_mit(sc);
 		rtwb_coex_ntfy_wl_sta(sc);
 	}
+	rtwb_mac_bf_monitor_track(sc);
+	/* rtw89_core_bcn_track needs LPS, which rtwb never enables. */
 	rtwb_dm_stat_track(sc);
 	rtwb_dm_env_monitor_track(sc);
 	rtwb_dm_dig(sc);
 	rtwb_rfk_dpk_track(sc);	/* rtw89_core_rfk_track */
 	rtwb_phy_ra_update(sc);
 	rtwb_dm_cfo_track(sc);
+	rtwb_dm_edcca_track(sc);
 	if (rtwb_sar_track(sc))
 		rtwb_core_set_chip_txpwr(sc);
 out:

@@ -619,6 +619,7 @@ struct rtwb_edcca_bak {			/* struct rtw89_edcca_bak */
 	uint8_t		a;
 	uint8_t		p;
 	uint8_t		ppdu;
+	uint8_t		th_old;
 };
 
 struct rtwb_cfo_tracking_info {		/* struct rtw89_cfo_tracking_info */
@@ -1358,6 +1359,10 @@ struct rtwb_softc {
 	struct rtwb_env_monitor_info sc_env_monitor;
 	struct rtwb_dig_info	sc_dig;
 	struct rtwb_edcca_bak	sc_edcca_bak;
+	/* RTW89_FLAG_BFEE_MON, RTW89_FLAG_BFEE_EN, BFEE_TIMER_KEEP */
+	int			sc_bfee_mon;
+	int			sc_bfee_en;
+	int			sc_bfee_timer_keep;
 	struct rtwb_cfo_tracking_info sc_cfo;
 	struct timeout		sc_cfo_to;
 	struct task		sc_cfo_task;	/* rtwdev->cfo_track_work */
@@ -1590,6 +1595,8 @@ void	rtwb_mac_port_update(struct rtwb_softc *);
 void	rtwb_mac_vif_type_mapping(struct rtwb_softc *, int);
 void	rtwb_mac_bf_assoc(struct rtwb_softc *);
 void	rtwb_mac_bf_disassoc(struct rtwb_softc *);
+void	rtwb_mac_bf_monitor_calc(struct rtwb_softc *, int);
+void	rtwb_mac_bf_monitor_track(struct rtwb_softc *);
 
 /* rtwb_pci.c */
 int	rtwb_pci_alloc(struct rtwb_softc *);
@@ -1706,6 +1713,7 @@ void	rtwb_dm_dig(struct rtwb_softc *);
 void	rtwb_rfk_dpk_track(struct rtwb_softc *);
 void	rtwb_dm_cfo_parse(struct rtwb_softc *, int16_t, uint8_t);
 void	rtwb_dm_cfo_track(struct rtwb_softc *);
+void	rtwb_dm_edcca_track(struct rtwb_softc *);
 void	rtwb_dm_cfo_timeout(void *);
 void	rtwb_dm_cfo_track_task(void *);
 void	rtwb_dm_config_edcca(struct rtwb_softc *, int);

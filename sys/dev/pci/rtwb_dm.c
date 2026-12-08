@@ -923,6 +923,42 @@ rtwb_dm_config_edcca(struct rtwb_softc *sc, int scan)
 	}
 }
 
+/* rtw89_phy_edcca_get_thre_by_rssi, in u8 as in rtw89 */
+static uint8_t
+rtwb_dm_edcca_get_thre_by_rssi(struct rtwb_softc *sc)
+{
+	uint8_t rssi_min = sc->sc_ch_info.rssi_min >> 1;
+	uint8_t edcca_thre;
+
+	if (!sc->sc_sta.assoc)		/* total_sta_assoc == 0 */
+		return EDCCA_MAX;
+
+	edcca_thre = rssi_min - RSSI_UNIT_CONVER + EDCCA_UNIT_CONVER -
+	    EDCCA_TH_REF;
+	return MAX(edcca_thre, EDCCA_TH_L2H_LB);
+}
+
+/*
+ * rtw89_phy_edcca_track (rtw89_phy_edcca_thre_calc, PHY_0): the energy
+ * detection threshold follows the AP's RSSI. rtw89_phy_edcca_log runs
+ * with debugging enabled only, rtw89_phy_edcca_diag feeds diagnostics.
+ */
+void
+rtwb_dm_edcca_track(struct rtwb_softc *sc)
+{
+	struct rtwb_edcca_bak *bak = &sc->sc_edcca_bak;
+	uint8_t th;
+
+	th = rtwb_dm_edcca_get_thre_by_rssi(sc);
+	if (th == bak->th_old)
+		return;
+	bak->th_old = th;
+
+	rtwb_phy_write32_mask(sc, R_SEG0R_EDCCA_LVL_V1, B_EDCCA_LVL_MSK0, th);
+	rtwb_phy_write32_mask(sc, R_SEG0R_EDCCA_LVL_V1, B_EDCCA_LVL_MSK1, th);
+	rtwb_phy_write32_mask(sc, R_SEG0R_EDCCA_LVL_V1, B_EDCCA_LVL_MSK3, th);
+}
+
 /* rtw89_dcfo_comp_init (AX, cfo_hw_comp) */
 static void
 rtwb_dm_dcfo_comp_init(struct rtwb_softc *sc)
@@ -1260,6 +1296,7 @@ rtwb_dm_cfo_parse(struct rtwb_softc *sc, int16_t cfo_val, uint8_t macid)
 static void
 rtwb_dm_edcca_init(struct rtwb_softc *sc)
 {
+	memset(&sc->sc_edcca_bak, 0, sizeof(sc->sc_edcca_bak));
 	rtwb_phy_write32_mask(sc, R_TX_COLLISION_T2R_ST,
 	    B_TX_COLLISION_T2R_ST_M, 0x29);
 }

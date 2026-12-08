@@ -430,8 +430,13 @@ then a light `./t bench` (~5 min, one round of each driver). Also `--scan 2`/`sc
    loss from the idle phase on); its log was lost and three runs since
    were clean, so the CFO state (xcap, lock, mode) is now printed in
    every bench's link statistics. If a bad run recurs, check it first.
-   Remaining, in rtw89 order: 5 EDCCA, beacon track. Port each verbatim and check it against the Linux connect
-   trace (the 20 s ping phase holds ~10 iterations).
+   Step 5 done: EDCCA threshold from RSSI (values match Linux's) and
+   the BF monitor (inactive with this AP in both drivers). The port of
+   track_work is complete: what is left out (beacon tracking and the
+   LPS entry, which need LPS; TX path and antenna diversity; UL TB
+   control, a no-op without HE trigger frames; rfkill, chanctx and MLO)
+   is listed at rtwb_track_task. Light bench after step 5: 104/105 Mbps,
+   0% loss, CFO's 250 ms mode active during the upload.
 2. 40/80 MHz: rtwb advertises VHT (80 MHz implied) and SGI80 but tunes
    20 MHz and marks no channel 40/80-capable, so net80211 negotiates
    20 MHz. That is safe, but wide home networks run at 20 MHz. Port the
@@ -449,8 +454,8 @@ SCAN if the AP is gone.
 in seconds, and macros only referenced through other macros are dropped).
 Add new definitions by hand until it is fixed.
 
-**Not ported yet** (Linux does these, we don't): the rest of
-track_work (above), LPS/IPS power save, LED, mac80211 default-WMM EDCA at disconnect, USR_EDCA, HE
+**Not ported yet** (Linux does these, we don't): LPS/IPS power save
+(and with it beacon tracking), LED, mac80211 default-WMM EDCA at disconnect, USR_EDCA, HE
 (net80211 has no 11ax), cfg80211 beacon hints, HT/VHT IEs in probe
 requests, BAR on TX failure. Coex runs; its BT-enabled state depends on
 how many BT scoreboard C2Hs arrive before radio-off (same logic as rtw89).

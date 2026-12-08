@@ -2060,15 +2060,13 @@ rtwb_mac_vif_type_mapping(struct rtwb_softc *sc, int assoc)
 	vif->addr_cam.sec_ent_mode = RTW89_ADDR_CAM_SEC_NORMAL;
 }
 
-/*
- * Beamformee support (rtw89 mac.c, AX). rtw89_mac_bf_monitor_calc only
- * feeds rtw89_mac_bf_monitor_track, which rtwb does not run.
- */
+/* Beamformee support (rtw89 mac.c, AX). */
 
 /* rtw89_mac_bfee_standby_timer */
 static void
 rtwb_mac_bfee_standby_timer(struct rtwb_softc *sc, int keep)
 {
+	sc->sc_bfee_timer_keep = keep;
 	rtwb_write32_mask(sc, R_AX_BFMEE_RESP_OPTION,
 	    B_AX_BFMEE_BFRP_RX_STANDBY_TIMER_MASK,
 	    keep ? BFRP_RX_STANDBY_TIMER_KEEP : BFRP_RX_STANDBY_TIMER_RELEASE);
@@ -2081,6 +2079,7 @@ rtwb_mac_bfee_ctrl(struct rtwb_softc *sc, int en)
 	const uint32_t mask = B_AX_BFMEE_HT_NDPA_EN | B_AX_BFMEE_VHT_NDPA_EN |
 	    B_AX_BFMEE_HE_NDPA_EN;
 
+	sc->sc_bfee_en = en;
 	if (en)
 		rtwb_write32_set(sc, R_AX_BFMEE_RESP_OPTION, mask);
 	else
@@ -2200,6 +2199,46 @@ void
 rtwb_mac_bf_disassoc(struct rtwb_softc *sc)
 {
 	rtwb_mac_bfee_ctrl(sc, 0);
+}
+
+/*
+ * rtw89_mac_bf_monitor_calc: monitor beamforming while a beamformer
+ * (the AP) is associated; `disconnect' leaves the AP out.
+ */
+void
+rtwb_mac_bf_monitor_calc(struct rtwb_softc *sc, int disconnect)
+{
+	/* ieee80211_iterate_stations_atomic: the AP, from sta_add on */
+	sc->sc_bfee_mon = !disconnect && sc->sc_sta.added &&
+	    rtwb_sta_has_beamformer_cap(&sc->sc_sta);
+}
+
+/*
+ * rtw89_mac_bf_monitor_track (_rtw89_mac_bf_monitor_track): answer
+ * sounding unless TX dominates, and keep the BFRP standby timer while
+ * traffic is above LOW.
+ */
+void
+rtwb_mac_bf_monitor_track(struct rtwb_softc *sc)
+{
+	const struct rtwb_traffic_stats *stats = &sc->sc_tfc;
+	int en = stats->tx_tfc_lv <= stats->rx_tfc_lv;
+	int keep_timer = 1;
+
+	if (!sc->sc_bfee_mon)
+		return;
+
+	if (stats->tx_tfc_lv <= RTW89_TFC_LOW &&
+	    stats->rx_tfc_lv <= RTW89_TFC_LOW)
+		keep_timer = 0;
+
+	if (keep_timer != sc->sc_bfee_timer_keep)
+		rtwb_mac_bfee_standby_timer(sc, keep_timer);
+
+	if (en == sc->sc_bfee_en)
+		return;
+
+	rtwb_mac_bfee_ctrl(sc, en);
 }
 
 /*
