@@ -330,40 +330,84 @@ multi-line macros and implicitly numbered enums.
 - tracecheck has one source-cited exception (R_DPK_CFG3, a DPK branch
   the Linux runs never hit). New exceptions need the same justification.
 
-## Handoff (2026-12-08)
+### M4 progress (2026-12-08): near Linux on Stanford
+
+Benchmark: `./t bench [--rounds N] [--only obsd|linux]`. The host
+connects to `nc -l` listeners in the guest (the campus network drops TCP
+from WiFi clients to wired hosts, but passes host to WiFi) and measures
+on its own side. The OpenBSD test VM and the Linux reference VM
+(untraced) alternate. It also prints the sender's TCP_INFO, net80211/TCP
+counters, vmstat, and rtwb's link statistics (RX MCS/NSS/GI histogram,
+MPDUs per PPDU, TX status; printed on `down` with RTWB_DEBUG).
+
+| Mbps, median of 3 interleaved | down x1 | down x4 | up x1 | up x4 |
+|---|---|---|---|---|
+| rtwb before M4 | 42 | 43 | 35 | 38 |
+| rtwb now | 115 | 114 | 99 | 110 |
+| Linux rtw89 (same VM setup) | 124 | 120 | 94 | 110 |
+
+What closed the gap, in order of effect:
+1. TX A-MPDU (net80211 TX Block Ack + rtw89 agg fields in the TX
+   descriptor, RA aggregation limit). On open networks net80211 refuses
+   TX aggregation (aggr-inject policy); rtwb requests the BE session
+   itself there, as Linux does. The user approved this deviation; it
+   lives in `rtwb_tx_open_addba()`. Setting `IEEE80211_C_TX_AMPDU` also
+   enabled WMM/QoS in net80211 (previously rtwb associated without it).
+2. HT capabilities: SM power save "disabled" (mac80211 fills it in). The
+   0 rtwb sent meant static SMPS, so the AP sent one spatial stream.
+3. RX: frames go to the stack once per ring poll; the per-PPDU "parse phy
+   sts failed" console flood (debug-only in rtw89) is gone.
+
+Notes:
+- The air is noisy: both drivers show occasional multi-second stalls
+  with the AP dropping to MCS 4-7. Compare medians of interleaved runs,
+  never single runs.
+- The CPU is ~95 % idle in the guest during benchmarks; the remaining
+  download gap is not CPU.
+- net80211 ignores the ADDBA response's buffer size and keeps 64, so
+  rtwb aggregates up to 64 (this AP accepts 64).
+
+## Handoff (2026-12-08, after M4 progress)
 
 Start of a new session: read this file, `AGENTS.md`, and the memory
 notes. Hardware rules in §2 are absolute.
 
-**Verify the current state** (all should pass):
+**Verify the current state:**
 `./t check && ./t build && ./t boot --trace --connect 2 && ./t tracecheck`,
-plus `--scan 2`/`scancmp`, `--monitor`/`chancmp`, `--updown 3`/`updowncmp`
-for regressions.
+then `./t bench --rounds 3` (~25 min). Also `--scan 2`/`scancmp`,
+`--monitor`/`chancmp`, `--updown 3`/`updowncmp` for regressions.
 
-**Next: M4 throughput.** Measure first, then port what the gap needs:
-1. Benchmark: iperf3 between the test VM and the host (or a LAN server)
-   and the same with the Linux reference VM, interleaved A/B. The VM
-   adds overhead; compare like with like.
-2. Likely needed: TX A-MPDU (net80211 ADDBA initiator + rtw89 TX BA
-   handling), RX reorder correctness under load, periodic RA/DM track
-   work (rtw89 `track_work`), TX ring depth/interrupt moderation,
-   40/80 MHz channel support (we advertise VHT80/SGI80 but tune 20 MHz;
-   fix either the advertisement or the tuning before testing wide APs).
-3. Then M5 (WPA2-PSK, hardware CCMP via rtw89 sec_cam) and M6 (install
-   on the laptop's real OpenBSD).
+**Next:**
+1. Port rtw89's 2 s `track_work` (only SAR tracking is ported): traffic
+   stats, RA update, DIG, CFO tracking, env monitor/stat track, RFK
+   track (8852B DPK/TSSI thermal tracking), EDCCA, coex WL status,
+   interrupt-mitigation recalc, beacon track. Without it, long-running
+   links get no thermal recalibration or gain/CFO tracking. Port each
+   piece verbatim and check it against the Linux connect trace (the
+   20 s ping phase holds ~10 iterations).
+2. 40/80 MHz: rtwb advertises VHT (80 MHz implied) and SGI80 but tunes
+   20 MHz and marks no channel 40/80-capable, so net80211 negotiates
+   20 MHz. That is safe, but wide home networks run at 20 MHz. Port the
+   bandwidth paths of set_channel and mark channels, or drop SGI80.
+3. M5 (WPA2-PSK, hardware CCMP via rtw89 sec_cam), then M6.
 
-**Not ported yet** (Linux does these, we don't): LPS/IPS power save,
-beacon filter + RSSI offload (FW_OFLD 0x1e/0x1f), TP offload, periodic
-RA updates, LED, mac80211 default-WMM EDCA at disconnect,
-USR_EDCA, HE (net80211 has no 11ax), cfg80211 beacon hints, HT/VHT IEs
-in probe requests. Coex runs; its BT-enabled state depends on how many
-BT scoreboard C2Hs arrive before radio-off (same logic as rtw89).
+**Tooling debt:** `tools/genregs.py` no longer reproduces the committed
+`if_rtwbreg.h` (earlier hand fixes, e.g. RTW89_COEX_BT_DEVINFO_WORK_PERIOD
+in seconds, and macros only referenced through other macros are dropped).
+Add new definitions by hand until it is fixed.
 
-**Known deviations, all conservative:** no probes on passive/DFS
-channels; channel flags stay world after a country switch; regdb
-country list frozen at port time; no deauth on interface down (as iwx).
-The interrupt handler always claims the interrupt (fine with MSI).
-"parse phy sts failed" floods the IFF_DEBUG console (faithful to rtw89).
+**Not ported yet** (Linux does these, we don't): track_work (above),
+LPS/IPS power save, beacon filter + RSSI offload (FW_OFLD 0x1e/0x1f), TP
+offload, LED, mac80211 default-WMM EDCA at disconnect, USR_EDCA, HE
+(net80211 has no 11ax), cfg80211 beacon hints, HT/VHT IEs in probe
+requests, BAR on TX failure. Coex runs; its BT-enabled state depends on
+how many BT scoreboard C2Hs arrive before radio-off (same logic as rtw89).
+
+**Known deviations:** TX A-MPDU on open networks (approved, see M4);
+the rest are conservative: no probes on passive/DFS channels; channel
+flags stay world after a country switch; regdb country list frozen at
+port time; no deauth on interface down (as iwx). The interrupt handler
+always claims the interrupt (fine with MSI).
 
 ## 7. Risks and open questions
 
