@@ -639,6 +639,16 @@ struct rtwb_cfo_tracking_info {		/* struct rtw89_cfo_tracking_info */
 	uint8_t		phy_cfo_trk_cnt;
 	uint8_t		phy_cfo_status;
 	uint8_t		cfo_ul_ofdma_acc_mode;
+	/* RX samples (rtw89_phy_cfo_parse), at splnet */
+	int32_t		cfo_tail[CFO_TRACK_MAX_USER];
+	uint16_t	cfo_cnt[CFO_TRACK_MAX_USER];
+	uint32_t	packet_count;
+	uint32_t	packet_count_pre;
+	int32_t		cfo_avg_pre;
+	int32_t		pre_cfo_avg[CFO_TRACK_MAX_USER];
+	int32_t		cfo_avg[CFO_TRACK_MAX_USER];
+	int32_t		dcfo_avg;
+	int32_t		dcfo_avg_pre;
 };
 
 struct rtwb_phy_ul_tb_info {		/* struct rtw89_phy_ul_tb_info */
@@ -1349,6 +1359,8 @@ struct rtwb_softc {
 	struct rtwb_dig_info	sc_dig;
 	struct rtwb_edcca_bak	sc_edcca_bak;
 	struct rtwb_cfo_tracking_info sc_cfo;
+	struct timeout		sc_cfo_to;
+	struct task		sc_cfo_task;	/* rtwdev->cfo_track_work */
 	struct rtwb_phy_ul_tb_info sc_ul_tb;
 
 	/* RF calibration (rtwb_rfk.c) */
@@ -1692,6 +1704,10 @@ void	rtwb_dm_stat_track(struct rtwb_softc *);
 void	rtwb_dm_env_monitor_track(struct rtwb_softc *);
 void	rtwb_dm_dig(struct rtwb_softc *);
 void	rtwb_rfk_dpk_track(struct rtwb_softc *);
+void	rtwb_dm_cfo_parse(struct rtwb_softc *, int16_t, uint8_t);
+void	rtwb_dm_cfo_track(struct rtwb_softc *);
+void	rtwb_dm_cfo_timeout(void *);
+void	rtwb_dm_cfo_track_task(void *);
 void	rtwb_dm_config_edcca(struct rtwb_softc *, int);
 
 /* rtwb_coex.c */

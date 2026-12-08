@@ -122,6 +122,8 @@ rtwb_attach(struct device *parent, struct device *self, void *aux)
 	task_set(&sc->sc_c2h_task, rtwb_fw_c2h_work, sc);
 	timeout_set(&sc->sc_track_to, rtwb_track_timeout, sc);
 	task_set(&sc->sc_track_task, rtwb_track_task, sc);
+	timeout_set(&sc->sc_cfo_to, rtwb_dm_cfo_timeout, sc);
+	task_set(&sc->sc_cfo_task, rtwb_dm_cfo_track_task, sc);
 	task_set(&sc->sc_regd_task, rtwb_regd_task, sc);
 	task_set(&sc->sc_newstate_task, rtwb_newstate_task, sc);
 	task_set(&sc->sc_conf_tx_task, rtwb_conf_tx_task, sc);
@@ -1140,6 +1142,8 @@ rtwb_core_stop(struct rtwb_softc *sc)
 	task_del(sc->sc_taskq, &sc->sc_c2h_task);
 	timeout_del(&sc->sc_track_to);
 	task_del(sc->sc_taskq, &sc->sc_track_task);
+	timeout_del(&sc->sc_cfo_to);
+	task_del(sc->sc_taskq, &sc->sc_cfo_task);
 	timeout_del(&sc->sc_btc.devinfo_to);
 	task_del(sc->sc_taskq, &sc->sc_btc.devinfo_task);
 	timeout_del(&sc->sc_btc.act1_to);
@@ -1194,6 +1198,11 @@ rtwb_print_link_stats(struct rtwb_softc *sc)
 	printf("%s: signal avg %d dBm; rtw89 RSSI %d dBm, SNR %u\n",
 	    DEVNAME(sc), -(int)(sta->avg_signal >> 10),
 	    RTWB_RSSI_RAW_TO_DBM(sta->avg_rssi >> 10), sta->avg_snr >> 10);
+	printf("%s: cfo: xcap %#x (default %#x), adjusting %d, "
+	    "divergence lock %d, state %u\n", DEVNAME(sc),
+	    sc->sc_cfo.crystal_cap, sc->sc_cfo.crystal_cap_default,
+	    sc->sc_cfo.is_adjust, sc->sc_cfo.divergence_lock_en,
+	    sc->sc_cfo.phy_cfo_status);
 #endif
 }
 
@@ -1294,8 +1303,8 @@ rtwb_track_timeout(void *arg)
  * rtw89_track_work, every RTW89_TRACK_WORK_PERIOD while the core runs.
  * Ported so far: traffic statistics and their offload, interrupt
  * mitigation, coex WL status, PHY statistics, environment monitor, DIG,
- * RF calibration (DPK) tracking, rate adaptation update, SAR. Not yet:
- * BF monitor, beacon tracking, CFO, EDCCA. LPS is never enabled.
+ * RF calibration (DPK) tracking, rate adaptation update, CFO, SAR. Not
+ * yet: BF monitor, beacon tracking, EDCCA. LPS is never enabled.
  */
 void
 rtwb_track_task(void *arg)
@@ -1326,6 +1335,7 @@ rtwb_track_task(void *arg)
 	rtwb_dm_dig(sc);
 	rtwb_rfk_dpk_track(sc);	/* rtw89_core_rfk_track */
 	rtwb_phy_ra_update(sc);
+	rtwb_dm_cfo_track(sc);
 	if (rtwb_sar_track(sc))
 		rtwb_core_set_chip_txpwr(sc);
 out:

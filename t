@@ -258,7 +258,7 @@ def bench_obsd(verbose=False):
         time.sleep(1)
     log = open(t.vm.path("serial.log"), errors="replace").read()
     for l in log.splitlines():
-        if re.match(r"rtwb0: (rx data|rx MPDUs|tx: |signal avg)", l):
+        if re.match(r"rtwb0: (rx data|rx MPDUs|tx: |signal avg|cfo: )", l):
             print("   " + l.strip())
     _obsd_link(log, res.link)
     return res

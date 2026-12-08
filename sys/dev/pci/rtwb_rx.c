@@ -35,8 +35,7 @@
  * - the per-station work (rtw89_core_rx_process_phy_ppdu_iter, the
  *   rtw89_core_rx_stats traffic and beacon statistics,
  *   rtw89_core_stats_sta_rx_status, rtw89_core_rx_pkt_hdl for AP power
- *   save) and the CFO samples of IE01 (rtw89_phy_cfo_parse), which only
- *   the not yet ported CFO tracking would read;
+ *   save);
  * - PN replay checks (rtw89_core_skb_pn_valid) and RX_FLAG_DECRYPTED: no
  *   keys are installed;
  * - scan-offload and MCC channel corrections and rx_freq_from_ie (not
@@ -407,11 +406,16 @@ rtwb_rx_parse_phy_status_ie00(const uint8_t *ie, struct rtwb_rx_phy_ppdu *phy)
 	phy->rpl_avg = FIELD_GET(RTW89_PHY_STS_IE00_W0_RPL, w0) >> 1;
 }
 
-/* rtw89_core_parse_phy_status_ie01 (OFDM): channel, RPL and SNR */
+/*
+ * rtw89_core_parse_phy_status_ie01 (OFDM): channel, RPL, SNR and the
+ * CFO sample (the 8852B's cfo_src_fd: frequency domain, S(12,2)).
+ */
 static void
-rtwb_rx_parse_phy_status_ie01(const uint8_t *ie, struct rtwb_rx_phy_ppdu *phy)
+rtwb_rx_parse_phy_status_ie01(struct rtwb_softc *sc, const uint8_t *ie,
+    struct rtwb_rx_phy_ppdu *phy)
 {
-	uint32_t w0 = lemtoh32(ie);
+	uint32_t w0 = lemtoh32(ie), t;
+	int16_t cfo;
 
 	phy->chan_idx = FIELD_GET(RTW89_PHY_STS_IE01_W0_CH_IDX, w0);
 	if (phy->rate < RTW89_HW_RATE_OFDM6)
@@ -422,6 +426,11 @@ rtwb_rx_parse_phy_status_ie01(const uint8_t *ie, struct rtwb_rx_phy_ppdu *phy)
 	phy->avg_snr = FIELD_GET(RTW89_PHY_STS_IE01_W2_AVG_SNR,
 	    lemtoh32(ie + 8));
 	phy->ofdm_has = 1;
+
+	/* sign conversion for S(12,2) */
+	t = FIELD_GET(RTW89_PHY_STS_IE01_W1_FD_CFO, lemtoh32(ie + 4));
+	cfo = (int32_t)(t << 20) >> 20;
+	rtwb_dm_cfo_parse(sc, cfo, phy->mac_id);
 }
 
 /* rtw89_core_process_phy_status_ie */
@@ -446,7 +455,7 @@ rtwb_rx_process_phy_status_ie(struct rtwb_softc *sc, const uint8_t *iehdr,
 		rtwb_rx_parse_phy_status_ie00(iehdr, phy);
 		break;
 	case RTW89_PHYSTS_IE01_CMN_OFDM:
-		rtwb_rx_parse_phy_status_ie01(iehdr, phy);
+		rtwb_rx_parse_phy_status_ie01(sc, iehdr, phy);
 		break;
 	default:
 		break;

@@ -420,10 +420,17 @@ then a light `./t bench` (~5 min, one round of each driver). Also `--scan 2`/`sc
    ours sees the real one. The PD threshold is capped by the AP's RSSI
    either way. Step 3 done: DPK thermal track (DPD power scaling
    factor per path, R_DPD_BND); inputs checked with a temporary print,
-   the values follow the thermal drift exactly as Linux's do. Remaining,
-   in rtw89 order: 4 CFO track (XTAL SI writes are invisible to the MMIO
-   allowlist: decode and compare against Linux exactly), 5 EDCCA, beacon
-   track. Port each verbatim and check it against the Linux connect
+   the values follow the thermal drift exactly as Linux's do. Step 4
+   done: CFO track (IE01 FD CFO samples, crystal steps through the XTAL
+   SI, DCFO compensation, the 250 ms timer while TX >= 100 Mbps). The
+   decoded XTAL SI writes match Linux's (same offsets; SC_XI/XO
+   0x44->0x59 in the same steps) and the DCFO values track Linux's.
+   The laptop's crystal sits ~58 kHz off the AP at its efuse default.
+   One light bench right after the port collapsed (0.1 Mbps, 25% ping
+   loss from the idle phase on); its log was lost and three runs since
+   were clean, so the CFO state (xcap, lock, mode) is now printed in
+   every bench's link statistics. If a bad run recurs, check it first.
+   Remaining, in rtw89 order: 5 EDCCA, beacon track. Port each verbatim and check it against the Linux connect
    trace (the 20 s ping phase holds ~10 iterations).
 2. 40/80 MHz: rtwb advertises VHT (80 MHz implied) and SGI80 but tunes
    20 MHz and marks no channel 40/80-capable, so net80211 negotiates

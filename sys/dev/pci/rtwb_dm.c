@@ -981,6 +981,281 @@ rtwb_dm_cfo_init(struct rtwb_softc *sc)
 	cfo->cfo_ul_ofdma_acc_mode = RTW89_CFO_UL_OFDMA_ACC_ENABLE;
 }
 
+/* rtw89_phy_cfo_reset: step the crystal back towards its default. */
+static void
+rtwb_dm_cfo_reset(struct rtwb_softc *sc)
+{
+	struct rtwb_cfo_tracking_info *cfo = &sc->sc_cfo;
+	uint8_t cap;
+
+	cfo->def_x_cap = cfo->crystal_cap_default & B_AX_XTAL_SC_MASK;
+	cfo->is_adjust = 0;
+	if (cfo->crystal_cap == cfo->def_x_cap)
+		return;
+	cap = cfo->crystal_cap;
+	cap += (cap > cfo->def_x_cap ? -1 : 1);
+	rtwb_dm_cfo_set_crystal_cap(sc, cap, 0);
+}
+
+/* rtw89_dcfo_comp (rtw8852b_dcfo_comp, PHY_0) */
+static void
+rtwb_dm_dcfo_comp(struct rtwb_softc *sc, int32_t curr_cfo)
+{
+	int32_t cfo_avg_312, dcfo_comp_val;
+	int sign;
+
+	if (!sc->sc_sta.assoc)	/* total_sta_assoc > 0 */
+		return;
+	if (curr_cfo == 0)
+		return;
+	dcfo_comp_val = rtwb_phy_read32_mask(sc, R_DCFO, B_DCFO);
+	sign = curr_cfo > 0 ? 1 : -1;
+	cfo_avg_312 = curr_cfo / 625 + sign * dcfo_comp_val;
+	rtwb_phy_write32_mask(sc, R_DCFO_COMP_S0, B_DCFO_COMP_S0_MSK,
+	    (uint32_t)cfo_avg_312);
+}
+
+/*
+ * rtw89_phy_cfo_crystal_cap_adjust: move the crystal by 1 or 3 steps
+ * towards the AP's frequency while the offset is large enough.
+ */
+static void
+rtwb_dm_cfo_crystal_cap_adjust(struct rtwb_softc *sc, int32_t curr_cfo)
+{
+	struct rtwb_cfo_tracking_info *cfo = &sc->sc_cfo;
+	int crystal_cap = cfo->crystal_cap;
+	int32_t cfo_abs = abs(curr_cfo);
+	int sign;
+
+	if (curr_cfo == 0)
+		return;
+	if (!cfo->is_adjust) {
+		if (cfo_abs > CFO_TRK_ENABLE_TH)
+			cfo->is_adjust = 1;
+	} else {
+		if (cfo_abs <= CFO_TRK_STOP_TH)
+			cfo->is_adjust = 0;
+	}
+	if (!cfo->is_adjust)
+		return;
+
+	sign = curr_cfo > 0 ? 1 : -1;
+	if (cfo_abs > CFO_TRK_STOP_TH_4)
+		crystal_cap += 3 * sign;
+	else if (cfo_abs > CFO_TRK_STOP_TH_3)
+		crystal_cap += 3 * sign;
+	else if (cfo_abs > CFO_TRK_STOP_TH_2)
+		crystal_cap += 1 * sign;
+	else if (cfo_abs > CFO_TRK_STOP_TH_1)
+		crystal_cap += 1 * sign;
+	else
+		return;
+
+	crystal_cap = MIN(MAX(crystal_cap, 0), 127);
+	rtwb_dm_cfo_set_crystal_cap(sc, crystal_cap, 0);
+}
+
+/* phy_div */
+static int32_t
+rtwb_dm_phy_div(int32_t a, int32_t b)
+{
+	return b ? a / b : 0;
+}
+
+/*
+ * rtw89_phy_average_cfo_calc, at splnet. The DCFO average is shifted by
+ * dcfo_comp_sft (10) in 32 bits, wrapping as in rtw89.
+ */
+static int32_t
+rtwb_dm_average_cfo_calc(struct rtwb_softc *sc)
+{
+	struct rtwb_cfo_tracking_info *cfo = &sc->sc_cfo;
+	int32_t cfo_khz_all = 0, cfo_cnt_all = 0, cfo_all_avg = 0;
+	int i;
+
+	for (i = 0; i < CFO_TRACK_MAX_USER; i++) {
+		if (cfo->cfo_cnt[i] == 0)
+			continue;
+		cfo_khz_all += cfo->cfo_tail[i];
+		cfo_cnt_all += cfo->cfo_cnt[i];
+		cfo_all_avg = rtwb_dm_phy_div(cfo_khz_all, cfo_cnt_all);
+		cfo->pre_cfo_avg[i] = cfo->cfo_avg[i];
+		cfo->dcfo_avg = rtwb_dm_phy_div(
+		    (int32_t)((int64_t)cfo_khz_all << 10), cfo_cnt_all);
+	}
+	return cfo_all_avg;
+}
+
+/* rtw89_phy_cfo_statistics_reset, at splnet */
+static void
+rtwb_dm_cfo_statistics_reset(struct rtwb_softc *sc)
+{
+	struct rtwb_cfo_tracking_info *cfo = &sc->sc_cfo;
+
+	memset(cfo->cfo_tail, 0, sizeof(cfo->cfo_tail));
+	memset(cfo->cfo_cnt, 0, sizeof(cfo->cfo_cnt));
+	cfo->packet_count = 0;
+	cfo->packet_count_pre = 0;
+	cfo->cfo_avg_pre = 0;
+}
+
+/*
+ * rtw89_phy_cfo_dm. A station has one peer (total_sta_assoc is 0 or 1),
+ * so rtw89_phy_multi_sta_cfo_calc is never used. The RX path adds
+ * samples at splnet; rtw89 takes no lock.
+ */
+static void
+rtwb_dm_cfo_dm(struct rtwb_softc *sc)
+{
+	struct rtwb_cfo_tracking_info *cfo = &sc->sc_cfo;
+	uint8_t pre_x_cap = cfo->crystal_cap;
+	int32_t new_cfo;
+	int s;
+
+	cfo->dcfo_avg = 0;
+	if (!sc->sc_sta.assoc) {	/* total_sta_assoc == 0 */
+		rtwb_dm_cfo_reset(sc);
+		return;
+	}
+
+	s = splnet();
+	if (cfo->packet_count == 0 ||
+	    cfo->packet_count == cfo->packet_count_pre) {
+		splx(s);
+		return;
+	}
+	new_cfo = rtwb_dm_average_cfo_calc(sc);
+	splx(s);
+
+	if (cfo->divergence_lock_en) {
+		cfo->lock_cnt++;
+		if (cfo->lock_cnt > CFO_PERIOD_CNT) {
+			cfo->divergence_lock_en = 0;
+			cfo->lock_cnt = 0;
+		} else {
+			rtwb_dm_cfo_reset(sc);
+		}
+		return;
+	}
+	if (cfo->crystal_cap >= cfo->x_cap_ub ||
+	    cfo->crystal_cap <= cfo->x_cap_lb) {
+		cfo->divergence_lock_en = 1;
+		rtwb_dm_cfo_reset(sc);
+		return;
+	}
+
+	rtwb_dm_cfo_crystal_cap_adjust(sc, new_cfo);
+	cfo->cfo_avg_pre = new_cfo;
+	cfo->dcfo_avg_pre = cfo->dcfo_avg;
+	if (cfo->crystal_cap != pre_x_cap) {
+		if (cfo->dcfo_avg > 0)
+			cfo->dcfo_avg -= CFO_SW_COMP_FINE_TUNE << 10;
+		else
+			cfo->dcfo_avg += CFO_SW_COMP_FINE_TUNE << 10;
+	}
+	rtwb_dm_dcfo_comp(sc, cfo->dcfo_avg);
+
+	s = splnet();
+	rtwb_dm_cfo_statistics_reset(sc);
+	splx(s);
+}
+
+/*
+ * rtw89_phy_cfo_track_work: while TX is fast, CFO tracking runs every
+ * CFO_COMP_PERIOD ms instead of with the track task. rtwb never enters
+ * power save, so rtw89_leave_ps_mode has nothing to do.
+ */
+void
+rtwb_dm_cfo_timeout(void *arg)
+{
+	struct rtwb_softc *sc = arg;
+
+	task_add(sc->sc_taskq, &sc->sc_cfo_task);
+}
+
+void
+rtwb_dm_cfo_track_task(void *arg)
+{
+	struct rtwb_softc *sc = arg;
+	struct rtwb_cfo_tracking_info *cfo = &sc->sc_cfo;
+
+	rw_enter_write(&sc->sc_ioctl_rwl);
+	if ((sc->sc_flags & RTWB_F_RUNNING) && cfo->cfo_trig_by_timer_en) {
+		rtwb_dm_cfo_dm(sc);
+		timeout_add_msec(&sc->sc_cfo_to, cfo->cfo_timer_ms);
+	}
+	rw_exit_write(&sc->sc_ioctl_rwl);
+}
+
+/*
+ * rtw89_phy_cfo_track, from the track task. net80211 has no 11ax, so no
+ * HE trigger frames are counted (stats->rx_tf_periodic stays 0) and the
+ * UL OFDMA hold state is never entered.
+ */
+void
+rtwb_dm_cfo_track(struct rtwb_softc *sc)
+{
+	struct rtwb_cfo_tracking_info *cfo = &sc->sc_cfo;
+	const struct rtwb_traffic_stats *stats = &sc->sc_tfc;
+	int ofdma_acc_en = 0;
+
+	switch (cfo->phy_cfo_status) {
+	case RTW89_PHY_DCFO_STATE_NORMAL:
+		if (stats->tx_throughput >= CFO_TP_UPPER) {
+			cfo->phy_cfo_status = RTW89_PHY_DCFO_STATE_ENHANCE;
+			cfo->cfo_trig_by_timer_en = 1;
+			cfo->cfo_timer_ms = CFO_COMP_PERIOD;
+			/* rtw89_phy_cfo_start_work */
+			timeout_add_msec(&sc->sc_cfo_to, cfo->cfo_timer_ms);
+		}
+		break;
+	case RTW89_PHY_DCFO_STATE_ENHANCE:
+		if (stats->tx_throughput <= CFO_TP_LOWER)
+			cfo->phy_cfo_status = RTW89_PHY_DCFO_STATE_NORMAL;
+		else if (ofdma_acc_en &&
+		    cfo->phy_cfo_trk_cnt >= CFO_PERIOD_CNT)
+			cfo->phy_cfo_status = RTW89_PHY_DCFO_STATE_HOLD;
+		else
+			cfo->phy_cfo_trk_cnt++;
+
+		if (cfo->phy_cfo_status == RTW89_PHY_DCFO_STATE_NORMAL) {
+			cfo->phy_cfo_trk_cnt = 0;
+			cfo->cfo_trig_by_timer_en = 0;
+		}
+		break;
+	case RTW89_PHY_DCFO_STATE_HOLD:
+		if (stats->tx_throughput <= CFO_TP_LOWER) {
+			cfo->phy_cfo_status = RTW89_PHY_DCFO_STATE_NORMAL;
+			cfo->phy_cfo_trk_cnt = 0;
+			cfo->cfo_trig_by_timer_en = 0;
+		} else {
+			cfo->phy_cfo_trk_cnt++;
+		}
+		break;
+	default:
+		cfo->phy_cfo_status = RTW89_PHY_DCFO_STATE_NORMAL;
+		cfo->phy_cfo_trk_cnt = 0;
+		break;
+	}
+	if (cfo->cfo_trig_by_timer_en)
+		return;
+	rtwb_dm_cfo_dm(sc);
+}
+
+/* rtw89_phy_cfo_parse, from the RX path at splnet */
+void
+rtwb_dm_cfo_parse(struct rtwb_softc *sc, int16_t cfo_val, uint8_t macid)
+{
+	struct rtwb_cfo_tracking_info *cfo = &sc->sc_cfo;
+
+	if (macid >= CFO_TRACK_MAX_USER)
+		return;
+
+	cfo->cfo_tail[macid] += cfo_val;
+	cfo->cfo_cnt[macid]++;
+	cfo->packet_count++;
+}
+
 /* rtw89_phy_edcca_init (rtw8852b_edcca_regs, PHY_0) */
 static void
 rtwb_dm_edcca_init(struct rtwb_softc *sc)
