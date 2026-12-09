@@ -1806,10 +1806,9 @@ rtwb_coex_fw_set_policy(struct rtwb_softc *sc, uint16_t policy_type,
 	else
 		btc->btc_ctrl_lps = dm->lps_ctrl_scbd;
 
-	/*
-	 * rtw89_set_coex_ctrl_lps(): with btc_ctrl_lps set, rtw89 leaves LPS
-	 * here. rtwb never enters LPS, so there is nothing to leave.
-	 */
+	/* rtw89_set_coex_ctrl_lps: coex takes power save over */
+	if (btc->btc_ctrl_lps)
+		rtwb_leave_lps(sc);
 
 	if (rtwb_coex_send_fw_cmd(sc, SET_CX_POLICY, btc->policy,
 	    btc->policy_len) == 0) {
@@ -3275,14 +3274,17 @@ rtwb_coex_ntfy_radio_state(struct rtwb_softc *sc, int rf_state)
 	case BTC_RFCTRL_WL_OFF:
 		wl->rf_off = 1;
 		wl->lps = BTC_LPS_OFF;
+		wl->busy = 0;
 		break;
 	case BTC_RFCTRL_FW_CTRL:
 		wl->rf_off = 0;
 		wl->lps = BTC_LPS_RF_OFF;
+		wl->busy = 0;
 		break;
 	case BTC_RFCTRL_LPS_WL_ON:	/* LPS-Protocol (RFon) */
 		wl->rf_off = 0;
 		wl->lps = BTC_LPS_RF_ON;
+		wl->busy = 0;
 		break;
 	case BTC_RFCTRL_WL_ON:
 	default:

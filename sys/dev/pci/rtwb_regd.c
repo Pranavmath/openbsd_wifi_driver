@@ -243,6 +243,8 @@ rtwb_regd_notifier(struct rtwb_softc *sc, const char *alpha2)
 
 	rw_assert_wrlock(&sc->sc_ioctl_rwl);
 
+	rtwb_leave_ps_mode(sc);
+
 	if (!txp->programmed) {
 		/* rtw89_regd_notifier_apply */
 		txp->regd = rtwb_regd_find_reg_by_name(sc, alpha2);

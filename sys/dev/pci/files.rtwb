@@ -22,3 +22,4 @@ file	dev/pci/rtwb_rx.c		rtwb
 file	dev/pci/rtwb_tx.c		rtwb
 file	dev/pci/rtwb_coex.c		rtwb
 file	dev/pci/rtwb_scan.c		rtwb
+file	dev/pci/rtwb_ps.c		rtwb

@@ -278,9 +278,9 @@ rtwb_core_tx_update_data_info(struct rtwb_softc *sc,
 
 /*
  * rtw89_core_tx_update_desc_info for a frame from net80211, with
- * rtw89_core_get_tx_type.
+ * rtw89_core_get_tx_type. Returns whether the frame is of the MGMT type.
  */
-static void
+static int
 rtwb_core_tx_update_desc_info(struct rtwb_softc *sc,
     struct rtwb_tx_desc_info *desc, struct mbuf *m, struct ieee80211_node *ni)
 {
@@ -299,10 +299,12 @@ rtwb_core_tx_update_desc_info(struct rtwb_softc *sc,
 	    (type == IEEE80211_FC0_TYPE_DATA &&
 	    (subtype == IEEE80211_FC0_SUBTYPE_NODATA ||
 	    subtype == (IEEE80211_FC0_SUBTYPE_QOS |
-	    IEEE80211_FC0_SUBTYPE_NODATA))))
+	    IEEE80211_FC0_SUBTYPE_NODATA)))) {
 		rtwb_core_tx_update_mgmt_info(sc, desc, ni);
-	else
-		rtwb_core_tx_update_data_info(sc, desc, m, ni);
+		return 1;
+	}
+	rtwb_core_tx_update_data_info(sc, desc, m, ni);
+	return 0;
 }
 
 /* rtw89_core_fill_txdesc: WD body and, with en_wd_info, WD info. */
@@ -362,7 +364,9 @@ rtwb_tx(struct rtwb_softc *sc, struct mbuf *m, struct ieee80211_node *ni)
 	int error;
 
 	rtwb_traffic_stats_accu(sc, m, 1);
-	rtwb_core_tx_update_desc_info(sc, &desc, m, ni);
+	/* rtw89_core_tx_wake: the 8852B wakes for MGMT frames only. */
+	if (rtwb_core_tx_update_desc_info(sc, &desc, m, ni))
+		rtwb_mac_notify_wake(sc);
 	if ((error = rtwb_pci_tx_write(sc, m, ni, &desc)) != 0) {
 		printf("%s: failed to transmit skb to HCI\n", DEVNAME(sc));
 		return error;

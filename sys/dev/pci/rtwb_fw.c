@@ -651,6 +651,8 @@ rtwb_fw_download_once(struct rtwb_softc *sc)
 	sc->sc_h2c_seq = 0;
 	sc->sc_h2c_counter = 0;
 	sc->sc_c2h_counter = 0;
+	sc->sc_rpwm_seq_num = RPWM_SEQ_NUM_MAX;
+	sc->sc_cpwm_seq_num = CPWM_SEQ_NUM_MAX;
 	delay(5000);
 	if ((error = rtwb_fw_check_rdy(sc)) != 0)
 		goto fail;
@@ -1892,6 +1894,28 @@ rtwb_fw_h2c_ra(struct rtwb_softc *sc, const struct rtwb_ra_info *ra, int csi)
 
 	return rtwb_fw_h2c_send(sc, H2C_CAT_OUTSRC, H2C_CL_OUTSRC_RA,
 	    H2C_FUNC_OUTSRC_RA_MACIDCFG, 0, 0, h2c, sizeof(h2c));
+}
+
+/*
+ * rtw89_fw_h2c_lps_parm: enter (LEGACY) or leave (ACTIVE) leisure power
+ * save; leaving asks for a done ack.
+ */
+int
+rtwb_fw_h2c_lps_parm(struct rtwb_softc *sc, uint8_t macid, uint8_t psmode,
+    uint8_t lastrpwm)
+{
+	uint32_t h2c[H2C_LPS_PARM_LEN / 4];
+
+	h2c[0] = htole32(FIELD_PREP(RTW89_H2C_LPS_PARM_W0_MACID, macid) |
+	    FIELD_PREP(RTW89_H2C_LPS_PARM_W0_PSMODE, psmode) |
+	    FIELD_PREP(RTW89_H2C_LPS_PARM_W0_RLBM, 1) |
+	    FIELD_PREP(RTW89_H2C_LPS_PARM_W0_SMARTPS, 1) |
+	    FIELD_PREP(RTW89_H2C_LPS_PARM_W0_AWAKEINTERVAL, 1));
+	h2c[1] = htole32(FIELD_PREP(RTW89_H2C_LPS_PARM_W1_LASTRPWM, lastrpwm));
+
+	return rtwb_fw_h2c_send(sc, H2C_CAT_MAC, H2C_CL_MAC_PS,
+	    H2C_FUNC_MAC_LPS_PARM, 0, psmode == RTW89_MAC_AX_PS_MODE_ACTIVE,
+	    h2c, sizeof(h2c));
 }
 
 /* rtw89_fw_h2c_tp_offload: the link's throughput, every track period. */

@@ -1246,6 +1246,7 @@ struct rtwb_sar_parm {			/* struct rtw89_sar_parm */
 struct aml_node;
 
 #define RTWB_TRACK_WORK_PERIOD	2	/* seconds, RTW89_TRACK_WORK_PERIOD */
+#define RTWB_TRACK_PS_WORK_PERIOD 100	/* ms, RTW89_TRACK_PS_WORK_PERIOD */
 
 struct rtwb_softc {
 	struct device		sc_dev;
@@ -1285,6 +1286,8 @@ struct rtwb_softc {
 	struct taskq		*sc_taskq;
 	struct timeout		sc_track_to;
 	struct task		sc_track_task;	/* rtwdev->track_work */
+	struct timeout		sc_track_ps_to;
+	struct task		sc_track_ps_task; /* rtwdev->track_ps_work */
 	struct task		sc_regd_task;	/* cfg80211 regulatory hints */
 	struct task		sc_newstate_task; /* net80211 state changes */
 	enum ieee80211_state	sc_ns_nstate;	/* for sc_newstate_task */
@@ -1306,6 +1309,16 @@ struct rtwb_softc {
 
 	struct rtwb_stats	sc_stats;
 	struct rtwb_traffic_stats sc_tfc;
+	struct rtwb_traffic_stats sc_tfc_ps;	/* rtwvif->stats_ps, 100 ms */
+
+	/* Power save (rtwb_ps.c) */
+	uint8_t			sc_ps_mode;	/* RTW89_PS_MODE_* */
+	int			sc_lps_enabled;	/* rtwdev->lps_enabled */
+	int			sc_lps_on;	/* RTW89_FLAG_LEISURE_PS */
+	int			sc_low_power;	/* RTW89_FLAG_LOW_POWER_MODE */
+	uint8_t			sc_rpwm_seq_num;
+	uint8_t			sc_cpwm_seq_num;
+	struct mutex		sc_rpwm_mtx;	/* rtwdev->rpwm_lock */
 
 	uint8_t			sc_cv;		/* chip cut version */
 	uint8_t			sc_acv;		/* analog cut version */
@@ -1666,6 +1679,7 @@ int	rtwb_fw_h2c_assoc_cmac_tbl(struct rtwb_softc *);
 int	rtwb_fw_h2c_ra(struct rtwb_softc *, const struct rtwb_ra_info *, int);
 int	rtwb_fw_h2c_set_bcn_fltr_cfg(struct rtwb_softc *, int);
 int	rtwb_fw_h2c_tp_offload(struct rtwb_softc *);
+int	rtwb_fw_h2c_lps_parm(struct rtwb_softc *, uint8_t, uint8_t, uint8_t);
 int	rtwb_fw_h2c_rssi_offload(struct rtwb_softc *, uint8_t, uint8_t);
 int	rtwb_fw_h2c_set_edca(struct rtwb_softc *, uint8_t, uint32_t);
 int	rtwb_fw_h2c_ba_cam(struct rtwb_softc *, int, uint8_t, uint16_t,
@@ -1697,6 +1711,16 @@ int	rtwb_sta_has_beamformer_cap(const struct rtwb_sta *);
 void	rtwb_phy_ra_assoc(struct rtwb_softc *);
 void	rtwb_phy_ra_update(struct rtwb_softc *);
 void	rtwb_phy_ra_bw_changed(struct rtwb_softc *);
+
+/* rtwb_ps.c */
+void	rtwb_ps_update_mode(struct rtwb_softc *);
+void	rtwb_mac_notify_wake(struct rtwb_softc *);
+void	rtwb_leave_ps_mode(struct rtwb_softc *);
+void	rtwb_leave_lps(struct rtwb_softc *);
+void	rtwb_recalc_lps(struct rtwb_softc *);
+void	rtwb_enter_lps_track(struct rtwb_softc *);
+void	rtwb_track_ps_timeout(void *);
+void	rtwb_track_ps_task(void *);
 void	rtwb_phy_ra_recalc_agg_limit(struct rtwb_softc *);
 void	rtwb_phy_c2h_ra_rpt(struct rtwb_softc *, const uint8_t *, uint32_t);
 
@@ -1705,6 +1729,7 @@ void	rtwb_phy_dm_init(struct rtwb_softc *);
 void	rtwb_phy_ctrl_btg_bt_rx(struct rtwb_softc *, int);
 void	rtwb_phy_set_gain_offset(struct rtwb_softc *, uint8_t);
 void	rtwb_dm_physts_parsing_init(struct rtwb_softc *);
+void	rtwb_dm_env_monitor_init(struct rtwb_softc *);
 void	rtwb_dm_bb_ctrl_rx_path(struct rtwb_softc *, uint8_t);
 void	rtwb_dm_set_txpwr_ref(struct rtwb_softc *, int16_t);
 void	rtwb_dm_dig_suspend(struct rtwb_softc *);
@@ -1773,6 +1798,8 @@ void	rtwb_sar_init(struct rtwb_softc *);
 int8_t	rtwb_sar_query(struct rtwb_softc *, const struct rtwb_sar_parm *);
 int	rtwb_sar_track(struct rtwb_softc *);
 void	rtwb_traffic_stats_accu(struct rtwb_softc *, struct mbuf *, int);
+int	rtwb_traffic_stats_calc(struct rtwb_softc *, struct rtwb_traffic_stats *,
+	    int);
 
 /* rtwb_efuse.c */
 int	rtwb_efuse_read_fw_secure(struct rtwb_softc *);

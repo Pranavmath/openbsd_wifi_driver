@@ -129,6 +129,9 @@ rtwb_attach(struct device *parent, struct device *self, void *aux)
 	mq_init(&sc->sc_c2h_queue, RTWB_RXBD_NUM, IPL_NET);
 	task_set(&sc->sc_c2h_task, rtwb_fw_c2h_work, sc);
 	timeout_set(&sc->sc_track_to, rtwb_track_timeout, sc);
+	timeout_set(&sc->sc_track_ps_to, rtwb_track_ps_timeout, sc);
+	task_set(&sc->sc_track_ps_task, rtwb_track_ps_task, sc);
+	mtx_init(&sc->sc_rpwm_mtx, IPL_NET);
 	task_set(&sc->sc_track_task, rtwb_track_task, sc);
 	timeout_set(&sc->sc_cfo_to, rtwb_dm_cfo_timeout, sc);
 	task_set(&sc->sc_cfo_task, rtwb_dm_cfo_track_task, sc);
@@ -236,6 +239,7 @@ out:
 		return;
 
 	sc->sc_flags |= RTWB_F_PROBE_DONE;
+	rtwb_ps_update_mode(sc);	/* rtw89_core_init */
 	/* rtw89_core_register_hw: rtw89_btc_init */
 	rtwb_coex_init(sc);
 
@@ -272,7 +276,10 @@ rtwb_ifattach(struct rtwb_softc *sc)
 	ic->ic_caps = IEEE80211_C_MONITOR | IEEE80211_C_SHPREAMBLE |
 	    IEEE80211_C_SHSLOT | IEEE80211_C_QOS | IEEE80211_C_TX_AMPDU |
 	    IEEE80211_C_SCANALL |	/* firmware scans all channels */
-	    IEEE80211_C_SCANALLBAND;	/* in both bands at once */
+	    IEEE80211_C_SCANALLBAND |	/* in both bands at once */
+	    IEEE80211_C_PMGT;
+	/* Power save on by default, as for mac80211 and iwx. */
+	ic->ic_flags |= IEEE80211_F_PMGTON;
 	IEEE80211_ADDR_COPY(ic->ic_myaddr, sc->sc_efuse.addr);
 
 	/*
@@ -390,6 +397,15 @@ rtwb_ioctl(struct ifnet *ifp, u_long cmd, caddr_t data)
 		    (ifp->if_flags & (IFF_UP | IFF_RUNNING)) ==
 		    (IFF_UP | IFF_RUNNING)) {
 			rtwb_set_ieee_channel(sc, ic->ic_ibss_chan);
+			error = 0;
+		}
+		break;
+	case SIOCS80211POWER:
+		/* Power save changes take effect without a reset. */
+		error = ieee80211_ioctl(ifp, cmd, data);
+		if (error == ENETRESET) {
+			if (ifp->if_flags & IFF_RUNNING)
+				rtwb_recalc_lps(sc);
 			error = 0;
 		}
 		break;
@@ -584,8 +600,11 @@ rtwb_chan_task(void *arg)
 	rw_enter_write(&sc->sc_ioctl_rwl);
 	if ((ic->ic_if.if_flags & IFF_RUNNING) &&
 	    ic->ic_opmode == IEEE80211_M_STA &&
-	    ic->ic_state == IEEE80211_S_RUN && rtwb_bss_rechan(sc))
-		rtwb_phy_ra_bw_changed(sc);
+	    ic->ic_state == IEEE80211_S_RUN) {
+		rtwb_leave_ps_mode(sc);	/* rtw89_ops_change_chanctx */
+		if (rtwb_bss_rechan(sc))
+			rtwb_phy_ra_bw_changed(sc);
+	}
 	rw_exit_write(&sc->sc_ioctl_rwl);
 }
 
@@ -742,6 +761,7 @@ rtwb_newstate_task(void *arg)
 	nstate = sc->sc_ns_nstate;
 	ostate = ic->ic_state;
 
+	rtwb_leave_ps_mode(sc);	/* rtw89_ops_sta_state, _bss_info_changed */
 	if (nstate <= ostate && ostate >= IEEE80211_S_AUTH)
 		rtwb_bss_leave(sc, ostate);
 
@@ -759,6 +779,8 @@ rtwb_newstate_task(void *arg)
 		break;
 	}
 	sc->sc_newstate(ic, nstate, sc->sc_ns_arg);
+	if (nstate == IEEE80211_S_RUN)
+		rtwb_recalc_lps(sc);	/* BSS_CHANGED_PS */
 out:
 	splx(s);
 	rw_exit_write(&sc->sc_ioctl_rwl);
@@ -988,6 +1010,9 @@ rtwb_bss_leave(struct rtwb_softc *sc, enum ieee80211_state ostate)
 	int tid;
 
 	if (ostate == IEEE80211_S_RUN) {
+		/* rtw89_ops_flush; mac80211 clears vif->cfg.ps */
+		sc->sc_lps_enabled = 0;
+		rtwb_leave_lps(sc);
 		rtwb_fw_pkt_drop_sta(sc);
 		for (tid = 0; tid < IEEE80211_NUM_TID; tid++)
 			rtwb_fw_h2c_ba_cam(sc, 0, tid, 0, 0);
@@ -1066,6 +1091,7 @@ rtwb_conf_tx_task(void *arg)
 	    ic->ic_state < IEEE80211_S_ASSOC ||
 	    !(ic->ic_bss->ni_flags & IEEE80211_NODE_QOS))
 		goto out;
+	rtwb_leave_ps_mode(sc);	/* rtw89_ops_conf_tx */
 
 	/*
 	 * rtw89_aifsn_to_aifs: bss_conf->use_short_slot, which mac80211
@@ -1184,6 +1210,7 @@ rtwb_ba_task(void *arg)
 	    ic->ic_state != IEEE80211_S_RUN)
 		goto out;
 	ni = ic->ic_bss;
+	rtwb_leave_ps_mode(sc);	/* rtw89_ops_ampdu_action */
 
 	for (tid = 0; tid < IEEE80211_NUM_TID; tid++) {
 		if (sc->sc_ba_start_tidmask & (1 << tid)) {
@@ -1285,11 +1312,8 @@ rtwb_core_start(struct rtwb_softc *sc)
 	/* rtw89_hci_start */
 	rtwb_pci_start(sc);
 
-	/*
-	 * rtw89 now arms its periodic track works; of the power save one
-	 * (track_ps_work) nothing is ported yet.
-	 */
 	timeout_add_sec(&sc->sc_track_to, RTWB_TRACK_WORK_PERIOD);
+	timeout_add_msec(&sc->sc_track_ps_to, RTWB_TRACK_PS_WORK_PERIOD);
 	sc->sc_flags |= RTWB_F_RUNNING;
 
 	/* rtw89_chip_rfk_init_late is NULL for the 8852B. */
@@ -1318,6 +1342,8 @@ rtwb_core_stop(struct rtwb_softc *sc)
 	task_del(sc->sc_taskq, &sc->sc_c2h_task);
 	timeout_del(&sc->sc_track_to);
 	task_del(sc->sc_taskq, &sc->sc_track_task);
+	timeout_del(&sc->sc_track_ps_to);
+	task_del(sc->sc_taskq, &sc->sc_track_ps_task);
 	timeout_del(&sc->sc_cfo_to);
 	task_del(sc->sc_taskq, &sc->sc_cfo_task);
 	timeout_del(&sc->sc_btc.devinfo_to);
@@ -1386,13 +1412,14 @@ rtwb_print_link_stats(struct rtwb_softc *sc)
  * rtw89_traffic_stats_accu: count a unicast data frame, as mac80211
  * hands it over (802.11 header included; on receive, FCS included).
  * rtw89 keeps device and per-interface statistics; with one interface
- * they count the same frames, so rtwb keeps one set.
+ * they count the same frames, so rtwb keeps one set for track_work, and
+ * the interface's set for track_ps_work (stats_ps).
  */
 void
 rtwb_traffic_stats_accu(struct rtwb_softc *sc, struct mbuf *m, int tx)
 {
-	struct rtwb_traffic_stats *stats = &sc->sc_tfc;
 	const struct ieee80211_frame *wh;
+	uint32_t len = m->m_pkthdr.len;
 
 	if (m->m_len < sizeof(*wh))
 		return;
@@ -1402,19 +1429,23 @@ rtwb_traffic_stats_accu(struct rtwb_softc *sc, struct mbuf *m, int tx)
 		return;
 
 	if (tx) {
-		stats->tx_cnt++;
-		stats->tx_unicast += m->m_pkthdr.len;
+		sc->sc_tfc.tx_cnt++;
+		sc->sc_tfc.tx_unicast += len;
+		sc->sc_tfc_ps.tx_cnt++;
+		sc->sc_tfc_ps.tx_unicast += len;
 	} else {
-		stats->rx_cnt++;
-		stats->rx_unicast += m->m_pkthdr.len;
+		sc->sc_tfc.rx_cnt++;
+		sc->sc_tfc.rx_unicast += len;
+		sc->sc_tfc_ps.rx_cnt++;
+		sc->sc_tfc_ps.rx_unicast += len;
 	}
 }
 
-/* rtw89_get_traffic_level for RTW89_TFC_INTERVAL_2SEC */
+/* rtw89_get_traffic_level */
 static uint8_t
-rtwb_traffic_level(uint32_t throughput, uint32_t cnt)
+rtwb_traffic_level(uint32_t throughput, uint32_t cnt, int interval)
 {
-	if (cnt < 100)
+	if (cnt < (interval == RTW89_TFC_INTERVAL_2SEC ? 100 : 5))
 		return RTW89_TFC_IDLE;
 	if (throughput > 50)
 		return RTW89_TFC_HIGH;
@@ -1423,6 +1454,15 @@ rtwb_traffic_level(uint32_t throughput, uint32_t cnt)
 	if (throughput > 2)
 		return RTW89_TFC_LOW;
 	return RTW89_TFC_ULTRA_LOW;
+}
+
+/* rtw89_bytes_to_mbps */
+static uint32_t
+rtwb_bytes_to_mbps(uint64_t bytes, int interval)
+{
+	if (interval == RTW89_TFC_INTERVAL_2SEC)
+		return bytes >> 18;		/* bytes/2s --> Mbps */
+	return (bytes * 10) >> 17;		/* bytes/100ms --> Mbps */
 }
 
 /*
@@ -1440,26 +1480,26 @@ rtwb_ewma_tp_add(unsigned long *avg, uint32_t val)
 }
 
 /*
- * rtw89_traffic_stats_calc for RTW89_TFC_INTERVAL_2SEC: the period's
- * throughput (bytes >> 18 is Mbps over two seconds) and traffic levels.
- * Returns whether a level changed.
+ * rtw89_traffic_stats_calc: the period's throughput and traffic levels.
+ * Returns whether a level changed. (The active histogram rtw89 keeps per
+ * interface only matters for the 8852A.)
  */
-static int
-rtwb_traffic_stats_calc(struct rtwb_softc *sc)
+int
+rtwb_traffic_stats_calc(struct rtwb_softc *sc, struct rtwb_traffic_stats *stats,
+    int interval)
 {
-	struct rtwb_traffic_stats *stats = &sc->sc_tfc;
 	uint8_t tx_lv = stats->tx_tfc_lv, rx_lv = stats->rx_tfc_lv;
 	int s;
 
 	s = splnet();	/* the TX and RX paths count at IPL_NET */
 	stats->tx_throughput = rtwb_ewma_tp_add(&stats->tx_ewma_tp,
-	    stats->tx_unicast >> 18);
+	    rtwb_bytes_to_mbps(stats->tx_unicast, interval));
 	stats->rx_throughput = rtwb_ewma_tp_add(&stats->rx_ewma_tp,
-	    stats->rx_unicast >> 18);
+	    rtwb_bytes_to_mbps(stats->rx_unicast, interval));
 	stats->tx_tfc_lv = rtwb_traffic_level(stats->tx_throughput,
-	    stats->tx_cnt);
+	    stats->tx_cnt, interval);
 	stats->rx_tfc_lv = rtwb_traffic_level(stats->rx_throughput,
-	    stats->rx_cnt);
+	    stats->rx_cnt, interval);
 	stats->tx_unicast = stats->rx_unicast = 0;
 	stats->tx_cnt = stats->rx_cnt = 0;
 	splx(s);
@@ -1484,8 +1524,9 @@ rtwb_track_timeout(void *arg)
  * TX PHY capability) and antenna diversity (one-path chips); UL TB
  * control, which without HE trigger frames (no 11ax in net80211) only
  * rewrites its default band edge and TX shape; the hardware rfkill
- * switch poll; channel context and MLO tracking (no counterpart). LPS
- * is never enabled, so neither beacon tracking nor the LPS entry run.
+ * switch poll; channel context and MLO tracking (no counterpart); beacon
+ * tracking (a firmware feature of later versions). LPS is left before
+ * the work and entered again after it if traffic allows (rtwb_ps.c).
  */
 void
 rtwb_track_task(void *arg)
@@ -1501,18 +1542,21 @@ rtwb_track_task(void *arg)
 	timeout_add_sec(&sc->sc_track_to, RTWB_TRACK_WORK_PERIOD);
 
 	/* rtw89_traffic_stats_track */
-	tfc_changed = rtwb_traffic_stats_calc(sc);
+	tfc_changed = rtwb_traffic_stats_calc(sc, &sc->sc_tfc,
+	    RTW89_TFC_INTERVAL_2SEC);
 	rtwb_fw_h2c_tp_offload(sc);
 
 	if (ic->ic_state == IEEE80211_S_SCAN)	/* rtwdev->scanning */
 		goto out;
+
+	rtwb_leave_lps(sc);
 
 	if (tfc_changed) {
 		rtwb_pci_recalc_int_mit(sc);
 		rtwb_coex_ntfy_wl_sta(sc);
 	}
 	rtwb_mac_bf_monitor_track(sc);
-	/* rtw89_core_bcn_track needs LPS, which rtwb never enables. */
+	/* rtw89_core_bcn_track: no BEACON_TRACKING before 0.29.128.0 */
 	rtwb_dm_stat_track(sc);
 	rtwb_dm_env_monitor_track(sc);
 	rtwb_dm_dig(sc);
@@ -1522,6 +1566,8 @@ rtwb_track_task(void *arg)
 	rtwb_dm_edcca_track(sc);
 	if (rtwb_sar_track(sc))
 		rtwb_core_set_chip_txpwr(sc);
+
+	rtwb_enter_lps_track(sc);
 out:
 	rw_exit_write(&sc->sc_ioctl_rwl);
 }

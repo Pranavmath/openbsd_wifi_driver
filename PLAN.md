@@ -356,7 +356,7 @@ same per-frame value), TX rate (RA report) and RX rate in Mbit/s; SNR is
 rtwb's only (Alpine's rtw89 has no debugfs). Coverage consistency needs
 the real laptop moved around (M6). First results: signal matches Linux
 (-57 vs -57 dBm); idle RTT 3 ms vs Linux 60 ms (mac80211 power save
-wakes per beacon; rtwb has no LPS), loaded RTT p50 ~20 ms vs ~70 ms
+wakes per beacon; rtwb had no LPS yet, see M4 step 3), loaded RTT p50 ~20 ms vs ~70 ms
 (Linux queues more). Single-stream throughput varies a lot run to run
 on this network (same rtwb build: 65/68 then 87/80 Mbps down/up, an
 hour apart); judge throughput changes over several rounds, not one.
@@ -468,6 +468,23 @@ then a light `./t bench` (~5 min, one round of each driver). Also `--scan 2`/`sc
    capture summary counted only frames with a signal, and most 5 GHz
    frames are ACK/CTS, which have no PHY status. Plain tcpdump sees
    ~680 frames/s on channel 36; the summary now counts all frames.)
+3. Power save (LPS): done (2026-12-08). rtwb_ps.c ports rtw89 ps.c, the
+   RPWM/CPWM handshake of mac.c and the LPS entry checks of core.c. For
+   the 8852B with firmware 0.29.29.19 the deep power mode is clock
+   gating (NO_LPS_PG), with no PCIe mode switch (low_power_hci_modes 0)
+   and TX_WAKE for management frames. As with mac80211, LPS is allowed
+   on an associated station with power save on; that is
+   IEEE80211_F_PMGTON (`ifconfig rtwb0 [-]powersave`), on by default as
+   for iwx, and toggling it takes effect without a reset. It enters
+   below the MID traffic level every 100 ms (track_ps_work) and at the
+   end of every 2 s track_work, which leaves LPS first. Every task that
+   touches the chip leaves the deep power mode first, as the mac80211
+   ops do. Verification: the LPS_PARM H2Cs (enter 0x1110100/0, leave
+   0x1110000/0x600 with done ack) match Linux's exactly, every leave
+   is acked, the RPWM writes (0x8005/0xa005, 0x5000/0x7000) are the
+   ones in Linux's trace, and tracecheck is clean. Light bench:
+   112/94 Mbps, 0% loss, idle RTT median 67 ms (Linux 60 ms; 3 ms
+   before, when the radio never slept).
 3. M5 (WPA2-PSK, hardware CCMP via rtw89 sec_cam), then M6.
 
 **Beacon loss:** the firmware reports 60 missed beacons (BCNFLTR_RPT);
@@ -481,8 +498,8 @@ SCAN if the AP is gone.
 in seconds, and macros only referenced through other macros are dropped).
 Add new definitions by hand until it is fixed.
 
-**Not ported yet** (Linux does these, we don't): LPS/IPS power save
-(and with it beacon tracking), LED, mac80211 default-WMM EDCA at disconnect, USR_EDCA, HE
+**Not ported yet** (Linux does these, we don't): IPS (rtw89 enters it
+only with no interface up; rtwb powers the chip off instead), LED, mac80211 default-WMM EDCA at disconnect, USR_EDCA, HE
 (net80211 has no 11ax), cfg80211 beacon hints, HT/VHT IEs in probe
 requests, BAR on TX failure. Coex runs; its BT-enabled state depends on
 how many BT scoreboard C2Hs arrive before radio-off (same logic as rtw89).

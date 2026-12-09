@@ -380,6 +380,9 @@ rtwb_mac_power_off(struct rtwb_softc *sc)
 {
 	int error;
 
+	if (sc->sc_flags & RTWB_F_FW_RDY)
+		rtwb_leave_ps_mode(sc);
+
 	error = rtwb_pwr_off_func(sc);
 	if (error)
 		return error;

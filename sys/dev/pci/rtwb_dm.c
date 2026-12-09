@@ -312,7 +312,7 @@ rtwb_dm_ifs_clm_setting_init(struct rtwb_softc *sc)
 }
 
 /* rtw89_phy_env_monitor_init (__rtw89_phy_env_monitor_init) */
-static void
+void
 rtwb_dm_env_monitor_init(struct rtwb_softc *sc)
 {
 	rtwb_dm_ccx_top_setting_init(sc);
@@ -1198,8 +1198,7 @@ rtwb_dm_cfo_dm(struct rtwb_softc *sc)
 
 /*
  * rtw89_phy_cfo_track_work: while TX is fast, CFO tracking runs every
- * CFO_COMP_PERIOD ms instead of with the track task. rtwb never enters
- * power save, so rtw89_leave_ps_mode has nothing to do.
+ * CFO_COMP_PERIOD ms instead of with the track task.
  */
 void
 rtwb_dm_cfo_timeout(void *arg)
@@ -1217,6 +1216,7 @@ rtwb_dm_cfo_track_task(void *arg)
 
 	rw_enter_write(&sc->sc_ioctl_rwl);
 	if ((sc->sc_flags & RTWB_F_RUNNING) && cfo->cfo_trig_by_timer_en) {
+		rtwb_leave_ps_mode(sc);
 		rtwb_dm_cfo_dm(sc);
 		timeout_add_msec(&sc->sc_cfo_to, cfo->cfo_timer_ms);
 	}
