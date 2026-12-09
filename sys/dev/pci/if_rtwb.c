@@ -77,6 +77,10 @@ void	rtwb_bss_assoc(struct rtwb_softc *);
 void	rtwb_bss_leave(struct rtwb_softc *, enum ieee80211_state);
 void	rtwb_updateedca(struct ieee80211com *);
 void	rtwb_updateslot(struct ieee80211com *);
+void	rtwb_conf_tx_ac(struct rtwb_softc *, uint8_t, uint8_t, uint8_t,
+	    uint8_t, uint16_t, int);
+void	rtwb_set_wmm_default(struct rtwb_softc *, int, int, int);
+int	rtwb_bss_use_11b(struct rtwb_softc *, struct ieee80211_node *);
 void	rtwb_conf_tx_task(void *);
 int	rtwb_ampdu_rx_start(struct ieee80211com *, struct ieee80211_node *,
 	    uint8_t);
@@ -673,6 +677,8 @@ rtwb_init(struct ifnet *ifp)
 		rtwb_dm_physts_parsing_init(sc);
 		ieee80211_new_state(ic, IEEE80211_S_RUN, -1);
 	} else {
+		/* ieee80211_do_open: no QoS yet, long slot, no channel */
+		rtwb_set_wmm_default(sc, 0, 0, 0);
 		rtwb_mac_configure_filter(sc);
 		rtwb_set_default_channel(sc);
 		ieee80211_begin_scan(ifp);
@@ -1039,9 +1045,17 @@ rtwb_bss_leave(struct rtwb_softc *sc, enum ieee80211_state ostate)
 	IEEE80211_ADDR_COPY(vif->bssid_cam.bssid, vif->bssid);
 	rtwb_fw_h2c_cam(sc);
 
-	/* cfg80211: disconnected */
-	if (ostate == IEEE80211_S_RUN)
+	if (ostate == IEEE80211_S_RUN) {
+		/*
+		 * ieee80211_set_disassoc: back to the defaults, after
+		 * mac80211 has reset the slot time to long.
+		 */
+		rtwb_set_wmm_default(sc,
+		    rtwb_bss_use_11b(sc, sc->sc_ic.ic_bss), 0, 0);
+
+		/* cfg80211: disconnected */
 		rtwb_regd_hint_disconnect(sc);
+	}
 }
 
 /*
@@ -1067,10 +1081,79 @@ rtwb_updateslot(struct ieee80211com *ic)
 }
 
 /*
- * rtw89_conf_tx: the BSS's EDCA parameters, by mac80211's access
- * category order. net80211's EDCA_AC_* numbering is the firmware's
- * (ac_to_fw_idx), and its ECW and TXOP limit units are mac80211's. A
+ * __rtw89_conf_tx for one access category (net80211's EDCA_AC_*, which
+ * is the firmware's numbering, ac_to_fw_idx): its EDCA parameters, with
+ * ECW and TXOP limit in mac80211's units, and rtw89_aifsn_to_aifs. A
  * station has no MU EDCA parameters without HE.
+ */
+void
+rtwb_conf_tx_ac(struct rtwb_softc *sc, uint8_t ac, uint8_t aifsn,
+    uint8_t ecwmin, uint8_t ecwmax, uint16_t txop, int short_slot)
+{
+	uint8_t slot_time = short_slot ? 9 : 20;
+	uint8_t sifs = sc->sc_chan.band_type == RTW89_BAND_2G ? 10 : 16;
+	uint32_t val;
+
+	val = FIELD_PREP(FW_EDCA_PARAM_TXOPLMT_MSK, txop) |
+	    FIELD_PREP(FW_EDCA_PARAM_CWMAX_MSK, ecwmax) |
+	    FIELD_PREP(FW_EDCA_PARAM_CWMIN_MSK, ecwmin) |
+	    FIELD_PREP(FW_EDCA_PARAM_AIFS_MSK, aifsn * slot_time + sifs);
+	rtwb_fw_h2c_set_edca(sc, ac, val);
+}
+
+/*
+ * mac80211's ieee80211_set_wmm_default: the 802.11-2007 Table 7-37
+ * defaults, the same for every access category (DCF) unless QoS is
+ * enabled. In mac80211's access category order; the world regulatory
+ * rules have no WMM limits.
+ */
+void
+rtwb_set_wmm_default(struct rtwb_softc *sc, int use_11b, int enable_qos,
+    int short_slot)
+{
+	uint8_t ecwmin = use_11b ? 5 : 4;	/* aCWmin 31 or 15 */
+	uint8_t ecwmax = 10;			/* aCWmax 1023 */
+
+	if (!enable_qos) {
+		rtwb_conf_tx_ac(sc, EDCA_AC_VO, 2, ecwmin, ecwmax, 0,
+		    short_slot);
+		rtwb_conf_tx_ac(sc, EDCA_AC_VI, 2, ecwmin, ecwmax, 0,
+		    short_slot);
+		rtwb_conf_tx_ac(sc, EDCA_AC_BE, 2, ecwmin, ecwmax, 0,
+		    short_slot);
+		rtwb_conf_tx_ac(sc, EDCA_AC_BK, 2, ecwmin, ecwmax, 0,
+		    short_slot);
+		return;
+	}
+	rtwb_conf_tx_ac(sc, EDCA_AC_VO, 2, ecwmin - 2, ecwmin - 1,
+	    use_11b ? 3264 / 32 : 1504 / 32, short_slot);
+	rtwb_conf_tx_ac(sc, EDCA_AC_VI, 2, ecwmin - 1, ecwmin,
+	    use_11b ? 6016 / 32 : 3008 / 32, short_slot);
+	rtwb_conf_tx_ac(sc, EDCA_AC_BE, 3, ecwmin, ecwmax, 0, short_slot);
+	rtwb_conf_tx_ac(sc, EDCA_AC_BK, 7, ecwmin, ecwmax, 0, short_slot);
+}
+
+/*
+ * mac80211's use_11b: on 2 GHz, unless the BSS has a rate above
+ * 11 Mbit/s (operating_11g_mode).
+ */
+int
+rtwb_bss_use_11b(struct rtwb_softc *sc, struct ieee80211_node *ni)
+{
+	int i;
+
+	if (sc->sc_chan.band_type != RTW89_BAND_2G)
+		return 0;
+	for (i = 0; i < ni->ni_rates.rs_nrates; i++)
+		if ((ni->ni_rates.rs_rates[i] & IEEE80211_RATE_VAL) > 22)
+			return 0;
+	return 1;
+}
+
+/*
+ * rtw89_conf_tx: the BSS's EDCA parameters, by mac80211's access
+ * category order. Without them (no WMM), mac80211 uses its defaults
+ * with QoS enabled (ieee80211_assoc_config_link).
  */
 void
 rtwb_conf_tx_task(void *arg)
@@ -1080,38 +1163,35 @@ rtwb_conf_tx_task(void *arg)
 	};
 	struct rtwb_softc *sc = arg;
 	struct ieee80211com *ic = &sc->sc_ic;
+	struct ieee80211_node *ni = ic->ic_bss;
 	const struct ieee80211_edca_ac_params *ac;
-	uint8_t slot_time, sifs, aifs;
-	uint32_t val;
-	int i;
+	int i, short_slot;
 
 	rw_enter_write(&sc->sc_ioctl_rwl);
 	if (!(ic->ic_if.if_flags & IFF_RUNNING) ||
 	    ic->ic_opmode != IEEE80211_M_STA ||
-	    ic->ic_state < IEEE80211_S_ASSOC ||
-	    !(ic->ic_bss->ni_flags & IEEE80211_NODE_QOS))
+	    ic->ic_state < IEEE80211_S_ASSOC)
 		goto out;
 	rtwb_leave_ps_mode(sc);	/* rtw89_ops_conf_tx */
 
 	/*
-	 * rtw89_aifsn_to_aifs: bss_conf->use_short_slot, which mac80211
-	 * always sets on 5 GHz (ieee80211_handle_bss_capability).
+	 * bss_conf->use_short_slot, which mac80211 always sets on 5 GHz
+	 * (ieee80211_handle_bss_capability).
 	 */
-	if (sc->sc_chan.band_type == RTW89_BAND_2G) {
-		slot_time = (ic->ic_flags & IEEE80211_F_SHSLOT) ? 9 : 20;
-		sifs = 10;
-	} else {
-		slot_time = 9;
-		sifs = 16;
+	if (sc->sc_chan.band_type == RTW89_BAND_2G)
+		short_slot = (ic->ic_flags & IEEE80211_F_SHSLOT) != 0;
+	else
+		short_slot = 1;
+
+	if (!(ni->ni_flags & IEEE80211_NODE_QOS)) {
+		rtwb_set_wmm_default(sc, rtwb_bss_use_11b(sc, ni), 1,
+		    short_slot);
+		goto out;
 	}
 	for (i = 0; i < nitems(acs); i++) {
 		ac = &ic->ic_edca_ac[acs[i]];
-		aifs = ac->ac_aifsn * slot_time + sifs;
-		val = FIELD_PREP(FW_EDCA_PARAM_TXOPLMT_MSK, ac->ac_txoplimit) |
-		    FIELD_PREP(FW_EDCA_PARAM_CWMAX_MSK, ac->ac_ecwmax) |
-		    FIELD_PREP(FW_EDCA_PARAM_CWMIN_MSK, ac->ac_ecwmin) |
-		    FIELD_PREP(FW_EDCA_PARAM_AIFS_MSK, aifs);
-		rtwb_fw_h2c_set_edca(sc, acs[i], val);
+		rtwb_conf_tx_ac(sc, acs[i], ac->ac_aifsn, ac->ac_ecwmin,
+		    ac->ac_ecwmax, ac->ac_txoplimit, short_slot);
 	}
 out:
 	rw_exit_write(&sc->sc_ioctl_rwl);

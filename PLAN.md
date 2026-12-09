@@ -485,6 +485,17 @@ then a light `./t bench` (~5 min, one round of each driver). Also `--scan 2`/`sc
    ones in Linux's trace, and tracecheck is clean. Light bench:
    112/94 Mbps, 0% loss, idle RTT median 67 ms (Linux 60 ms; 3 ms
    before, when the radio never slept).
+4. Default EDCA: done (2026-12-08). mac80211's ieee80211_set_wmm_default
+   is ported (rtwb_set_wmm_default): DCF defaults at interface up and
+   at disconnect, and QoS defaults when associating with a BSS without
+   WMM parameters. Linux sends the USR_EDCA H2C in a few transient
+   rounds as well (all-zero parameters at interface up, from
+   BSS_CHANGED_ERP_SLOT before mac80211's defaults; the AP's parameters
+   with the long slot just before the short-slot ones at association
+   and again at disconnect); rtwb sends only the final values. These
+   match Linux's exactly (0xa432 at up, the AP's at association,
+   0xa438 at disconnect). The no-WMM path is untested on air (no such
+   AP nearby).
 3. M5 (WPA2-PSK, hardware CCMP via rtw89 sec_cam), then M6.
 
 **Beacon loss:** the firmware reports 60 missed beacons (BCNFLTR_RPT);
@@ -499,7 +510,7 @@ in seconds, and macros only referenced through other macros are dropped).
 Add new definitions by hand until it is fixed.
 
 **Not ported yet** (Linux does these, we don't): IPS (rtw89 enters it
-only with no interface up; rtwb powers the chip off instead), LED, mac80211 default-WMM EDCA at disconnect, USR_EDCA, HE
+only with no interface up; rtwb powers the chip off instead), LED, HE
 (net80211 has no 11ax), cfg80211 beacon hints, HT/VHT IEs in probe
 requests, BAR on TX failure. Coex runs; its BT-enabled state depends on
 how many BT scoreboard C2Hs arrive before radio-off (same logic as rtw89).
