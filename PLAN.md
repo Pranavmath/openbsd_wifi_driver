@@ -399,6 +399,60 @@ after the table above, in order (details under "Done since M4
 progress" below): rtw89's track_work, 40/80 MHz channels, power save,
 default EDCA, HT/VHT in probe requests.
 
+### M5 progress (2026-12-09): WPA2 with hardware CCMP
+
+On the iPhone hotspot ("Pranav Phone", ch 149, VHT80): `./t boot --trace
+--connect 2 --wpa` passes, 0% loss over 5 pings per cycle, tracecheck
+clean. The station link runs at 80 MHz (RA bw 2, VHT MCS 7-9 2SS), so
+that is the first on-air check of the 40/80 MHz station path too.
+
+- rtwb_cam.c: the security CAM half of rtw89 cam.c, in place of
+  rtw89_ops_set_key. Every key is loaded for net80211's software crypto
+  as well (mac80211 keeps its own copy too); a task writes it to the
+  chip (SEC_UPD, then the address CAM entry) and the hardware takes
+  over once it has it. Keys work as soon as net80211 sets them, without
+  iwx's deferred port opening (EBUSY), and frames the hardware did not
+  handle fall back to software. TKIP and BIP stay software only, as in
+  rtw89 for the 8852B (hw_tkip_crypto false; BIP: see PMF).
+- TX: data frames whose key is in the CAM get the CCMP header from the
+  driver (hw_sec_hdr false) and the hardware encrypts; management frames
+  never use the hardware (hw_mgmt_tx_encrypt false). RX: hardware-
+  decrypted frames lose the MIC and get IEEE80211_RXI_HWDEC, so net80211
+  checks the PN after reordering. rtw89's PN/SN check (dropping frames
+  whose PN is new but SN old, on TIDs with an RX BA session) is ported.
+- Link statistics print `crypto: rx H hw S sw, tx H hw S sw` (frames
+  of the BSS by who en/decrypted them). On the hotspot all of them are
+  hardware; the only software-path frames are other BSSs' during scans.
+- Against `./t trace-linux --wpa` (vm/ref/traces/linux-wpa.*, Linux with
+  HE at 80 MHz): SEC_UPD (entries 0 and 1, type CCMP) and the address
+  CAM key fields (W9-W11) equal Linux's; word 8 differs in the HE
+  trigger bit only. Linux runs coex for each key (PACKET_EAPOL_END);
+  so does rtwb since the coex packet notifications are ported (below).
+  On leaving, the PTK goes with the station and the
+  GTK after the BSSID clear; Linux's GTK stays until interface down,
+  but that is wpa_supplicant deleting it on exit, not mac80211.
+- Not tested on air: GTK/PTK rekeying (the hotspot's interval is
+  unknown; the slot logic handles a key replaced in place or under a
+  new ID) and throughput under WPA2 (the hotspot is metered; needs the
+  home network).
+- Harness: `./t boot --connect N --wpa`, `./t trace-linux --wpa|--pmf`,
+  `./t connectcmp --wpa`. The passphrase reaches the guests only over
+  ssh's stdin or a mode-600 initramfs; SEC_UPD key words are zeroed in
+  rtwb's H2C debug dump and when H2C logs are parsed. The Linux VM
+  needs the ccm/ctr/gcm/cmac modules for any key (mac80211 sets up its
+  software crypto for every key).
+- Stanford unchanged: connect x2 0% loss, light bench 114/106 Mbps.
+- Coex packet notifications (rtw89_core_tx_btc_spec_pkt_notify,
+  rtw89_btc_ntfy_specific_packet): EAPOL and DHCP frames sent put coex
+  in BTC_WLINKING until act1 a second later, a key install ends the
+  4-way state, ICMP frames only leave deep power save, ARP is only
+  counted by rtw89 and skipped. Stanford: connect x2, tracecheck clean,
+  light bench 100/105 Mbps.
+- PMF (IEEE80211_C_MFP, protected unicast management frames decrypted
+  by the hardware with the PTK) is built but not committed: it waits
+  for the hotspot (`./t trace-linux --pmf`, then `./t boot --connect 2
+  --wpa`).
+
 ## Handoff (2026-12-08, after M4; harness on -current)
 
 Start of a new session: read this file, `AGENTS.md`, and the memory
