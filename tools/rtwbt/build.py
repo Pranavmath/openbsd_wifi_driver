@@ -7,8 +7,8 @@ import time
 from . import config, ssh
 from .vm import Qemu, daemon_kill, daemon_pid
 
-NAME = "build"
-KERNEL_OUT = os.path.join(config.VM, "tftp-test", "bsd")
+NAME = "build-" + config.OBSD
+KERNEL_OUT = config.KERNEL_OUT
 
 
 def _ensure_overlay(img):
@@ -18,7 +18,11 @@ def _ensure_overlay(img):
 
 
 def up():
-    """Start the build VM if needed and wait until ssh works."""
+    """Start the build VM if needed and wait until ssh works. A build VM
+    of another OpenBSD version is shut down first (same ssh port)."""
+    for other in config.RELEASES:
+        if other != config.OBSD and daemon_pid("build-" + other):
+            _down("build-" + other)
     if not daemon_pid(NAME):
         _ensure_overlay(config.BUILD_IMG)
         Qemu(NAME, disk=config.BUILD_IMG, mem=6144, smp=os.cpu_count() - 2,
@@ -26,16 +30,20 @@ def up():
     ssh.wait_up(config.BUILD_SSH_PORT)
 
 
-def down():
-    if daemon_pid(NAME):
+def _down(name):
+    if daemon_pid(name):
         try:
             ssh.run(config.BUILD_SSH_PORT, "shutdown -p now", check=False, timeout=10)
             for _ in range(60):
-                if not daemon_pid(NAME):
+                if not daemon_pid(name):
                     return
                 time.sleep(0.5)
         finally:
-            daemon_kill(NAME)
+            daemon_kill(name)
+
+
+def down():
+    _down(NAME)
 
 
 # Kernel warning flags (sys/arch/amd64/conf/Makefile.amd64, CWARNFLAGS).
@@ -48,9 +56,10 @@ CWARNFLAGS = ["-Werror", "-Wall", "-Wpointer-arith", "-Wmissing-prototypes",
 
 def check():
     """Compile the driver sources on the host against the OpenBSD headers in
-    vm/ref/obsd (syntax and warnings only, seconds instead of a VM build)."""
-    obsd = os.path.join(config.VM, "ref", "obsd", "sys")
-    inc = os.path.join(config.VM, "hostinc")
+    the selected OpenBSD's kernel source (syntax and warnings only, seconds
+    instead of a VM build)."""
+    obsd = config.OBSD_SYS
+    inc = config.HOSTINC
     machine = os.path.join(inc, "machine")
     if not os.path.islink(machine):
         os.makedirs(inc, exist_ok=True)
@@ -75,7 +84,7 @@ def check():
 
 
 def kernel():
-    """Sync sources, build the RTWB kernel, copy it to vm/tftp-test/bsd."""
+    """Sync sources, build the RTWB kernel, copy it to config.KERNEL_OUT."""
     up()
     port = config.BUILD_SSH_PORT
     t0 = time.monotonic()

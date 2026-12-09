@@ -514,15 +514,32 @@ then a light `./t bench` (~5 min, one round of each driver). Also `--scan 2`/`sc
    MCS 32, which rtwb leaves out. VHT is identical. Scan results
    unchanged.
 
+**Paused 2026-12-08 (resume here):** WPA2/WPA3 on the user's iPhone
+hotspot ("Pranav Phone", ch 149 VHT80, WPA2/WPA3 transition, MFP capable,
+BIP-CMAC, SAE H2E advertised, HE). PSK only in vm/secrets/hotspot-psk
+(gitignored; never commit or print it). Tiny traffic only over the
+hotspot (user's data plan). The harness now selects the OpenBSD version
+with RTWB_OBSD (default "snapshot" = -current of 2026-12-07 with WPA3,
+kernel source openbsd/src 674bbb69; "8.0" = the release), each under
+vm/obsd/<version>; `./t fetch` downloads and verifies a version. On the
+snapshot everything checked matches 8.0: connect x2 0% loss, tracecheck
+clean, scancmp/chancmp/updowncmp same as 8.0. Light benches (2 each,
+interleaved): snapshot 113/93 and 115/113 Mbps down/up, idle RTT 67 ms;
+8.0 113/113 and 116/110, idle RTT 58-66 ms; signal -51 dBm, TX/RX
+173.3 Mbit/s on both. No difference beyond run-to-run noise.
+Next steps: (1) WPA2: port rtw89 sec_cam (hardware CCMP keys) +
+net80211 set_key/delete_key; record a Linux WPA2 reference connect to
+the hotspot for the register allowlist; (2) PMF (IEEE80211_C_MFP);
+(3) WPA3/SAE on the snapshot (H2E only in OpenBSD).
+
 **Next:**
 1. Decision pending with the user: 802.11ax (HE). net80211 in OpenBSD
    8.0 has HE station support (see section 7). It would not help on
    Stanford (Linux uses VHT there too) and needs an 11ax AP to verify,
    e.g. the user's home router.
 2. M6: install and run on the laptop's real OpenBSD.
-3. At the user's home network (WPA2; never neighbours' APs): M5
-   (WPA2-PSK, hardware CCMP via rtw89 sec_cam), the on-air 40/80 MHz
-   station test, and HE if approved.
+3. M5 on the hotspot (above). The hotspot is VHT80 and HE, so it can
+   also cover the on-air 80 MHz station test and HE if approved.
 4. Low value, not planned: LED (laptops usually have none wired to the
    chip; it would mean GPIO writes for nothing visible) and cfg80211
    beacon hints (lift passive-scan flags where APs are seen; matters

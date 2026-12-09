@@ -9,7 +9,7 @@ import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools"))
 
-from rtwbt import bench, build, card, config, install, linuxref, testvm  # noqa: E402
+from rtwbt import bench, build, card, config, fetch, install, linuxref, testvm  # noqa: E402
 from rtwbt.vm import Qemu  # noqa: E402
 
 
@@ -532,7 +532,10 @@ def main():
     sub.add_parser("make-base", help="install OpenBSD into vm/base.qcow2 (once)")
     sub.add_parser("check", help="compile-check the driver on the host (seconds)")
     sub.add_parser("build", help="build the RTWB kernel in the build VM")
+    sub.add_parser("build-up", help="start the build VM")
     sub.add_parser("build-down", help="shut down the build VM")
+    sub.add_parser("fetch", help="download and verify the selected OpenBSD's "
+                   "install sets and kernel source (RTWB_OBSD)")
     b = sub.add_parser("boot", help="boot the test VM with the card and inspect it")
     b.add_argument("--stock", action="store_true", help="stock GENERIC.MP kernel from disk")
     b.add_argument("--no-card", action="store_true", help="don't pass the card through")
@@ -606,8 +609,12 @@ def main():
         return 0 if build.check() else 1
     elif args.cmd == "build":
         build.kernel()
+    elif args.cmd == "build-up":
+        build.up()
     elif args.cmd == "build-down":
         build.down()
+    elif args.cmd == "fetch":
+        fetch.fetch()
     elif args.cmd == "boot":
         return cmd_boot(args)
     elif args.cmd == "bench":

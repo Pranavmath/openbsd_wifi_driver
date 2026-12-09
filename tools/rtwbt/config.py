@@ -4,17 +4,32 @@ import os
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 VM = os.path.join(ROOT, "vm")            # all generated state (gitignored)
-DL = os.path.join(VM, "dl")              # downloaded OpenBSD release files
 RUN = os.path.join(VM, "run")            # per-VM sockets and logs
 SSH_DIR = os.path.join(VM, "ssh")
 SSH_KEY = os.path.join(SSH_DIR, "id_ed25519")
 
-OBSD_REL = "8.0"
-OBSD_SETS_REL = "80"
+# The OpenBSD the driver is built and tested on: "snapshot" (-current, the
+# default) or "8.0" (the release), chosen with RTWB_OBSD. Each has its own
+# downloads, images, kernel source tree and built kernel under
+# vm/obsd/<version>; the Linux reference and the traces are shared.
+OBSD = os.environ.get("RTWB_OBSD", "snapshot")
+RELEASES = {
+    # version: (directory on the mirror, set name suffix)
+    "8.0": ("8.0", "80"),
+    "snapshot": ("snapshots", "80"),
+}
+if OBSD not in RELEASES:
+    raise SystemExit(f"RTWB_OBSD={OBSD}: not one of {', '.join(RELEASES)}")
+OBSD_REL, OBSD_SETS_REL = RELEASES[OBSD]
+OBSD_DIR = os.path.join(VM, "obsd", OBSD)
+DL = os.path.join(OBSD_DIR, "dl")              # downloaded install sets, sys.tar.gz
+OBSD_SYS = os.path.join(OBSD_DIR, "src", "sys")  # kernel source (host compile check)
+HOSTINC = os.path.join(OBSD_DIR, "hostinc")    # generated headers for the check
+KERNEL_OUT = os.path.join(OBSD_DIR, "tftp-test", "bsd")  # last built test kernel
 
-BASE_IMG = os.path.join(VM, "base.qcow2")    # pristine install, never written after setup
-BUILD_IMG = os.path.join(VM, "build.qcow2")  # overlay on base: build VM
-TEST_IMG = os.path.join(VM, "test.qcow2")    # overlay on base: test VM template
+BASE_IMG = os.path.join(OBSD_DIR, "base.qcow2")    # pristine install, never written after setup
+BUILD_IMG = os.path.join(OBSD_DIR, "build.qcow2")  # overlay on base: build VM
+TEST_IMG = os.path.join(OBSD_DIR, "test.qcow2")    # overlay on base: test VM template
 
 # Stock Realtek firmware, taken unmodified from the host's linux-firmware.
 FW_NAME = "rtw8852b_fw-2.bin"
