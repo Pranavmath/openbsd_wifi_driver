@@ -56,16 +56,21 @@
 #include <dev/pci/if_rtwbreg.h>
 #include <dev/pci/if_rtwbvar.h>
 
-/* Header, SSID, Supported Rates and Extended Supported Rates. */
+/*
+ * Header, SSID, Supported Rates, Extended Supported Rates, HT and VHT
+ * Capabilities.
+ */
 #define RTWB_PROBE_REQ_MAXLEN	(sizeof(struct ieee80211_frame) + \
 	2 + IEEE80211_NWID_LEN + 2 + IEEE80211_RATE_SIZE + \
-	2 + IEEE80211_RATE_MAXSIZE)
+	2 + IEEE80211_RATE_MAXSIZE + 2 + 26 + 2 + 12)
 
 /*
  * ieee80211_probereq_get with the band's elements (mac80211's
  * ieee80211_build_preq_ies): a broadcast probe request for `ssid' from
- * our address. Only the rates are advertised, since rtwb configures no
- * HT, VHT or HE capabilities; like mac80211, none is marked basic.
+ * our address. The rates (like mac80211, none marked basic), then the
+ * HT capabilities and, on 5 GHz, the VHT capabilities, as in our
+ * association requests. mac80211 adds no WMM element (net80211's own
+ * probe requests do). No HE capabilities: rtwb does not enable HE.
  */
 static size_t
 rtwb_scan_probe_req(struct rtwb_softc *sc, uint8_t *buf, int band,
@@ -100,6 +105,10 @@ rtwb_scan_probe_req(struct rtwb_softc *sc, uint8_t *buf, int band,
 		for (i = IEEE80211_RATE_SIZE; i < rs->rs_nrates; i++)
 			*frm++ = rs->rs_rates[i] & IEEE80211_RATE_VAL;
 	}
+	if (ic->ic_flags & IEEE80211_F_HTON)
+		frm = ieee80211_add_htcaps(frm, ic);
+	if ((ic->ic_flags & IEEE80211_F_VHTON) && band == RTW89_BAND_5G)
+		frm = ieee80211_add_vhtcaps(frm, ic);
 	return frm - buf;
 }
 

@@ -22,7 +22,8 @@ Scope: personal laptop use only; no upstreaming. Networks that must work:
 | "Stanford" (campus) | Open, MAC registration | First target |
 | Home / phone hotspot | WPA2-PSK (CCMP) | Required, after speed work |
 
-Out of scope for now: 802.11ax (OpenBSD net80211 has no HE support), WPA3,
+Out of scope for now: 802.11ax (see section 7: OpenBSD 8.0's net80211 has
+HE station support after all, unused by any driver yet), WPA3,
 802.1X/eduroam, Bluetooth (separate USB function), suspend/resume, AP mode.
 Any of these can be revisited later.
 
@@ -496,6 +497,13 @@ then a light `./t bench` (~5 min, one round of each driver). Also `--scan 2`/`sc
    match Linux's exactly (0xa432 at up, the AP's at association,
    0xa438 at disconnect). The no-WMM path is untested on air (no such
    AP nearby).
+5. Probe requests: done (2026-12-08). The firmware's probe requests now
+   carry the HT capabilities and, on 5 GHz, the VHT capabilities, as
+   mac80211's do (built with net80211's ieee80211_add_htcaps and
+   _vhtcaps, so they match our association requests). Against Linux's:
+   the same elements except HE, and the HT capabilities differ only in
+   MCS 32, which rtwb leaves out. VHT is identical. Scan results
+   unchanged.
 3. M5 (WPA2-PSK, hardware CCMP via rtw89 sec_cam), then M6.
 
 **Beacon loss:** the firmware reports 60 missed beacons (BCNFLTR_RPT);
@@ -511,8 +519,9 @@ Add new definitions by hand until it is fixed.
 
 **Not ported yet** (Linux does these, we don't): IPS (rtw89 enters it
 only with no interface up; rtwb powers the chip off instead), LED, HE
-(net80211 has no 11ax), cfg80211 beacon hints, HT/VHT IEs in probe
-requests, BAR on TX failure. Coex runs; its BT-enabled state depends on
+(out of scope, see section 7), cfg80211 beacon hints. Not needed:
+BAR on TX failure (mac80211 sends one only when the driver reports
+IEEE80211_TX_STAT_AMPDU_NO_BACK, which rtw89 never does). Coex runs; its BT-enabled state depends on
 how many BT scoreboard C2Hs arrive before radio-off (same logic as rtw89).
 
 **Known deviations:** TX A-MPDU on open networks (approved, see M4);
@@ -528,8 +537,13 @@ always claims the interrupt (fine with MSI).
 - **Calibration / PHY complexity** is the bulk of rtw89 8852B code. Porting
   verbatim and diffing against the trace is the mitigation; reinventing it
   is not an option (both for safety and correctness).
-- **net80211 limits**: no 11ax; VHT/Tx-aggregation maturity to be verified.
-  Not a blocker for the 173 Mbps campus link.
+- **net80211 limits**: VHT/Tx-aggregation maturity to be verified. Not a
+  blocker for the 173 Mbps campus link. The early "no 11ax" assumption
+  was wrong for OpenBSD 8.0: net80211 has HE station support (HE
+  capabilities/operation parsing, IEEE80211_MODE_11AX, ieee80211_add_hecaps
+  in probe and association requests), though no in-tree driver enables
+  it yet (qwx/qwz don't). HE in rtwb would mean the rtw89 HE paths
+  (RA, CMAC table, HE PHY settings) on top of it; not started.
 - **Firmware/version coupling**: firmware H2C formats change across
   versions. Pin one firmware version and port the matching rtw89 revision.
 - **Campus MAC registration**: driver must use the efuse MAC (no
