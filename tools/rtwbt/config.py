@@ -46,3 +46,18 @@ TEST_SSH_PORT = 2202
 
 # Address the guest uses to reach the harness' HTTP server (slirp guestfwd).
 GUEST_HTTP_ADDR = "10.0.2.100"
+
+# The WPA2/WPA3 test network: the user's phone hotspot (only visible while
+# its Personal Hotspot screen is open; traffic goes over their data plan,
+# so tests over it stay tiny). The passphrase lives only in this file
+# (gitignored, mode 600) and must never be printed, logged or committed.
+HOTSPOT_SSID = "Pranav Phone"
+HOTSPOT_PSK_FILE = os.path.join(VM, "secrets", "hotspot-psk")
+
+
+def hotspot_psk():
+    with open(HOTSPOT_PSK_FILE) as f:
+        psk = f.read().strip()
+    if not 8 <= len(psk) <= 63:
+        raise SystemExit(f"{HOTSPOT_PSK_FILE}: not a WPA passphrase")
+    return psk

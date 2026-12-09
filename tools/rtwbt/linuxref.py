@@ -207,6 +207,53 @@ ip link set wlan0 down
 sleep 1
 """ + FTRACE_DUMP
 
+# WPA2-PSK (CCMP, no management frame protection) to the phone hotspot,
+# with the same stages as `./t boot --connect N --wpa`: wpa_supplicant
+# joins, DHCP, 5 pings (the hotspot uses the user's data plan), then
+# disconnect. /etc/wpa.conf (with the passphrase) is only in the
+# initramfs, which build_initramfs keeps private.
+WPA_SCRIPT = FTRACE_SETUP + r"""
+mark up
+ip link set wlan0 up
+sleep 1
+mark scan
+iw dev wlan0 scan > /tmp/scan
+awk '/^BSS/ {b=substr($2,1,17)} /freq:/ {f=int($2)} /signal:/ {s=$2}
+    /SSID:/ {sub(/^[ \t]*SSID: /, ""); print "RTWB:   " b, f, s, $0}' /tmp/scan
+mark connect
+wpa_supplicant -D nl80211 -i wlan0 -c /etc/wpa.conf > /tmp/wpa.log 2>&1 &
+i=0
+until grep -q CTRL-EVENT-CONNECTED /tmp/wpa.log || [ $i -ge 40 ]; do
+	sleep 1; i=$((i+1))
+done
+grep -E 'CTRL-EVENT|WPA:' /tmp/wpa.log | sed 's/^/RTWB: wpa: /'
+iw dev wlan0 link
+mark dhcp
+udhcpc -i wlan0 -n -q -t 10 -s /usr/share/udhcpc/default.script
+mark ping
+ping -c 5 -W 2 1.1.1.1
+iw dev wlan0 station dump
+mark disconnect
+killall wpa_supplicant
+sleep 2
+mark down
+ip link set wlan0 down
+sleep 1
+""" + FTRACE_DUMP
+
+
+def wpa_conf(ssid, psk):
+    """wpa_supplicant.conf for WPA2-PSK with CCMP only and no PMF, as rtwb
+    supports it."""
+    def q(s):
+        if '"' in s or "\n" in s:
+            raise SystemExit("unsupported character in SSID or passphrase")
+        return '"' + s + '"'
+    return (f"network={{\n\tssid={q(ssid)}\n\tpsk={q(psk)}\n"
+            "\tkey_mgmt=WPA-PSK\n\tproto=RSN\n\tpairwise=CCMP\n"
+            "\tgroup=CCMP\n\tieee80211w=0\n\tscan_ssid=0\n}\n")
+
+
 # Throughput benchmark (see bench.py): join as SCRIPT does, start the
 # listeners, report the address, wait for the host to say "done" on the
 # console, report the link. No ftrace, and the VM runs untraced.
@@ -244,9 +291,14 @@ def bench_script(listeners):
 MODULES = ["af_packet", "rtw89_8852be"]
 
 
-def _modules():
+# mac80211 sets up its software crypto for every key, also those the
+# hardware handles, and fails the key without these.
+CRYPTO_MODULES = ["ccm", "ctr", "gcm", "cmac"]
+
+
+def _modules(extra=()):
     paths = []
-    for mod in MODULES:
+    for mod in MODULES + list(extra):
         out = subprocess.run(["modprobe", "--show-depends", mod],
                              capture_output=True, text=True, check=True).stdout
         for line in out.splitlines():
@@ -277,7 +329,11 @@ def _btf_offsets():
             "@DESCLEN@": desc_size}
 
 
-def build_initramfs(script=SCRIPT):
+def build_initramfs(script=SCRIPT, bins=(), files=None, modules=()):
+    """The reference VM's initramfs: busybox, iw and `bins', the rtw89
+    modules and firmware, the init and `script'. `files' maps paths in
+    the image to contents; with any, the image is readable only by the
+    user and the staging tree is removed afterwards."""
     root = os.path.join(config.VM, "linuxref", "root")
     shutil.rmtree(root, ignore_errors=True)
     for d in ["bin", "proc", "sys", "dev", "lib/modules", "lib/firmware/rtw89",
@@ -285,13 +341,13 @@ def build_initramfs(script=SCRIPT):
         os.makedirs(os.path.join(root, d), exist_ok=True)
     shutil.copy("/bin/busybox", os.path.join(root, "bin/busybox"))
     _copy_lib_closure("/bin/busybox", root)
-    for b in BINS:
+    for b in list(BINS) + list(bins):
         shutil.copy(b, os.path.join(root, "bin", os.path.basename(b)))
         _copy_lib_closure(b, root)
     shutil.copy("/usr/share/udhcpc/default.script",
                 os.path.join(root, "usr/share/udhcpc/default.script"))
     order = []
-    for m in _modules():
+    for m in _modules(modules):
         name = os.path.basename(m)
         if name.endswith(".gz"):
             name = name[:-3]
@@ -304,6 +360,12 @@ def build_initramfs(script=SCRIPT):
         f.write("\n".join(order) + "\n")
     for fw in FW_FILES:
         shutil.copy(os.path.join("/lib/firmware", fw), os.path.join(root, "lib/firmware", fw))
+    for path, data in (files or {}).items():
+        dst = os.path.join(root, path.lstrip("/"))
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(data)
     with open(os.path.join(root, "init"), "w") as f:
         f.write(INIT)
     os.chmod(os.path.join(root, "init"), 0o755)
@@ -318,6 +380,11 @@ def build_initramfs(script=SCRIPT):
                            text=True, check=True).stdout
     cpio = subprocess.run(["cpio", "-o", "-H", "newc"], cwd=root, input=files.encode(),
                           capture_output=True, check=True).stdout
-    with gzip.open(img, "wb", compresslevel=1) as f:
+    fd = os.open(img, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "wb") as raw, \
+            gzip.GzipFile(fileobj=raw, mode="wb", compresslevel=1) as f:
         f.write(cpio)
+    if files:
+        shutil.rmtree(root, ignore_errors=True)
     return img

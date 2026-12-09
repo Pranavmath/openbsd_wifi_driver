@@ -37,7 +37,8 @@ def cmd_boot(args):
         if args.scan:
             scan_test(t, args.scan)
         if args.connect:
-            ok = connect_test(t, args.connect)
+            ok = connect_test(t, args.connect,
+                              HOTSPOT if args.wpa else STANFORD)
         if args.shell:
             os.system(f"ssh -i {config.SSH_KEY} -p {config.TEST_SSH_PORT} "
                       "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "
@@ -143,7 +144,20 @@ def scan_test(t, cycles):
          "grep -vE '^rtwb0: (h2c|c2h) ' | grep -vE 'hw scan: band' | tail -60")
 
 
-CONNECT_SSID = "Stanford"
+class Network:
+    """A network the connect test joins: its SSID, whether it is WPA2-PSK
+    (the passphrase comes from config.hotspot_psk), whether only its 5 GHz
+    BSSs count, and how many pings go over it."""
+
+    def __init__(self, ssid, wpa, only_5ghz, pings):
+        self.ssid, self.wpa, self.only_5ghz, self.pings = \
+            ssid, wpa, only_5ghz, pings
+
+
+# The campus network (open), and the phone hotspot for WPA2: tiny traffic
+# only there, it goes over the user's data plan.
+STANFORD = Network("Stanford", wpa=False, only_5ghz=True, pings=20)
+HOTSPOT = Network(config.HOTSPOT_SSID, wpa=True, only_5ghz=False, pings=5)
 
 
 def _wait(t, cond, secs):
@@ -153,35 +167,56 @@ def _wait(t, cond, secs):
     return r.returncode == 0
 
 
-def _pick_bss(t):
-    """Scan from routing domain 1 and return the campus network's
-    strongest 5 GHz BSS (as linuxref.SCRIPT picks it) as (bssid, chan,
-    signal, unit), or None. rtwb0 stays in domain 1, which has no other
-    interface, so all its traffic goes over the air (the test VM's own
-    NIC is in domain 0)."""
+def _sh_quote(s):
+    return "'" + s.replace("'", "'\\''") + "'"
+
+
+# One BSS in `ifconfig scan' output; ifconfig quotes SSIDs with spaces.
+_SCAN_BSS = re.compile(r'nwid ("(?:[^"\\]|\\.)*"|\S+) chan (\d+) bssid (\S+) '
+                       r'(-?\d+)(dBm|%)')
+
+
+def _pick_bss(t, net):
+    """Scan from routing domain 1 and return the network's strongest BSS
+    (5 GHz only for the campus network, as linuxref.SCRIPT picks it) as
+    (bssid, chan, signal, unit), or None. rtwb0 stays in domain 1, which
+    has no other interface, so all its traffic goes over the air (the
+    test VM's own NIC is in domain 0)."""
     r = t.sh("echo RTWB-STAGE scan > /dev/console; "
              "ifconfig rtwb0 rdomain 1 nwid rtwb-no-such-network up && "
              "sleep 8 && ifconfig rtwb0 scan; ifconfig rtwb0 down -nwid",
              capture=True, timeout=90)
     best = None
     for l in r.stdout.decode(errors="replace").splitlines():
-        m = re.search(r"nwid (\S+) chan (\d+) bssid (\S+) (-?\d+)(dBm|%)", l)
-        if m and m[1] == CONNECT_SSID and int(m[2]) > 14 and \
+        m = _SCAN_BSS.search(l)
+        if not m:
+            continue
+        ssid = m[1][1:-1] if m[1].startswith('"') else m[1]
+        if ssid == net.ssid and (int(m[2]) > 14 or not net.only_5ghz) and \
                 (best is None or int(m[4]) > best[2]):
             best = (m[3], int(m[2]), int(m[4]), m[5])
+    band = "5 GHz " if net.only_5ghz else ""
     if best is None:
         print(r.stdout.decode(errors="replace"))
-        print(f"no 5 GHz BSS of {CONNECT_SSID} found")
+        print(f"no {band}BSS of {net.ssid} found")
         return None
-    print(f"== {CONNECT_SSID}: strongest 5 GHz BSS {best[0]}, "
+    print(f"== {net.ssid}: strongest {band}BSS {best[0]}, "
           f"chan {best[1]}, signal {best[2]}{best[3]}")
     return best
 
 
-def _join(t, bss, tag, debug=True):
+def _put_psk(t):
+    """Copy the WPA passphrase to /tmp/psk in the guest, over ssh's stdin
+    (never on a command line or in a log)."""
+    t.sh("umask 077 && cat > /tmp/psk", input=config.hotspot_psk().encode())
+
+
+def _join(t, net, bss, tag, debug=True):
     """Associate with BSS and get a DHCP lease; True on success."""
+    wpa = ('wpakey "$(cat /tmp/psk)" wpaprotos wpa2 wpaakms psk ' if net.wpa
+           else "")
     t.sh(f"echo RTWB-STAGE connect {tag} > /dev/console; "
-         f"ifconfig rtwb0 nwid {CONNECT_SSID} bssid {bss[0]} "
+         f"ifconfig rtwb0 nwid {_sh_quote(net.ssid)} {wpa}bssid {bss[0]} "
          f"{'debug ' if debug else ''}up", timeout=60)
     if not _wait(t, "ifconfig rtwb0 | grep -q 'status: active'", 40):
         print("   FAIL: not associated after 40s")
@@ -195,24 +230,26 @@ def _join(t, bss, tag, debug=True):
     return True
 
 
-def connect_test(t, cycles):
-    """Station mode: connect to the campus network, get an address by
-    DHCP and ping through it, then disconnect (`down'); N times."""
+def connect_test(t, cycles, net=STANFORD):
+    """Station mode: connect to the network, get an address by DHCP and
+    ping through it, then disconnect (`down'); N times."""
     t.sh("dmesg > /tmp/dmesg.boot")
-    best = _pick_bss(t)
+    if net.wpa:
+        _put_psk(t)
+    best = _pick_bss(t, net)
     if best is None:
         print("connect: FAILED")
         return False
     ok = True
     for i in range(1, cycles + 1):
         print(f"== connect {i}")
-        if not _join(t, best, i):
+        if not _join(t, net, best, i):
             ok = False
         else:
             t.sh("route -T 1 -n get 1.1.1.1 | grep -E 'gateway|interface'; "
                  "netstat -I rtwb0 -n | sed -n 2p > /tmp/pkts.0", timeout=30)
             r = t.sh(f"echo RTWB-STAGE ping {i} > /dev/console; "
-                     "ping -V 1 -c 20 -w 2 1.1.1.1", check=False,
+                     f"ping -V 1 -c {net.pings} -w 2 1.1.1.1", check=False,
                      capture=True, timeout=90)
             out = r.stdout.decode(errors="replace")
             print("   " + "\n   ".join(l for l in out.splitlines()
@@ -228,7 +265,9 @@ def connect_test(t, cycles):
         t.sh(f"echo RTWB-STAGE down {i} > /dev/console; "
              "ifconfig rtwb0 down -inet && ifconfig rtwb0 -debug && "
              "sleep 1", timeout=60)
-    t.sh("ifconfig rtwb0 -nwid -bssid rdomain 0")
+    t.sh("ifconfig rtwb0 -nwid -bssid -wpakey rdomain 0; rm -f /tmp/psk")
+    t.sh("netstat -W rtwb0 | grep -iE 'ccmp|crypt|wep|replay|unencrypted' "
+         "|| true", timeout=30)
     t.sh("dmesg | diff /tmp/dmesg.boot - | sed -n 's/^> //p' | "
          "grep -vE '^rtwb0: (h2c|c2h) ' | grep -vE 'hw scan: band' | tail -80")
     print("connect: " + ("OK" if ok else "FAILED"))
@@ -242,8 +281,8 @@ def bench_obsd(verbose=False):
         if t.panicked:
             print(f"KERNEL PANIC; see {t.vm.path('serial.log')}")
             return None
-        bss = _pick_bss(t)
-        if bss is None or not _join(t, bss, "bench", debug=False):
+        bss = _pick_bss(t, STANFORD)
+        if bss is None or not _join(t, STANFORD, bss, "bench", debug=False):
             return None
         r = t.sh("ifconfig rtwb0 | awk '/inet /{print $2}'", capture=True)
         ip = r.stdout.decode().strip()
@@ -272,7 +311,7 @@ def bench_obsd(verbose=False):
         time.sleep(1)
     log = open(t.vm.path("serial.log"), errors="replace").read()
     for l in log.splitlines():
-        if re.match(r"rtwb0: (rx data|rx MPDUs|tx: |signal avg|cfo: )", l):
+        if re.match(r"rtwb0: (rx data|rx MPDUs|tx: |crypto: |signal avg|cfo: )", l):
             print("   " + l.strip())
     _obsd_link(log, res.link)
     return res
@@ -408,9 +447,18 @@ def cmd_trace_linux(args):
         script = linuxref.MONITOR_SCRIPT
     elif args.scan:
         script = linuxref.SCAN_SCRIPT
+    elif args.wpa:
+        script = linuxref.WPA_SCRIPT
     else:
         script = linuxref.SCRIPT
-    img = linuxref.build_initramfs(script=script)
+    if args.wpa:
+        img = linuxref.build_initramfs(
+            script=script, bins=["/sbin/wpa_supplicant"],
+            modules=linuxref.CRYPTO_MODULES,
+            files={"/etc/wpa.conf": linuxref.wpa_conf(config.HOTSPOT_SSID,
+                                                      config.hotspot_psk())})
+    else:
+        img = linuxref.build_initramfs(script=script)
     card.to_vfio()
     with Qemu("linuxref", kernel="/boot/vmlinuz-lts", initrd=img,
               append="console=ttyS0 loglevel=7", mem=1024, smp=2,
@@ -430,7 +478,7 @@ def cmd_tracecheck(args):
     refs = [os.path.join(config.VM, "ref", "traces", f)
             for f in ("linux-probe.log", "linux-connect.log",
                       "linux-connect-2.log", "linux-connect-h2c.log",
-                      "linux-updown.log")]
+                      "linux-updown.log", "linux-wpa.log")]
     # Registers rtw89 writes only on data-dependent branches the reference
     # runs never took. Each entry must cite the rtw89 code that writes it.
     allowed = {
@@ -504,8 +552,9 @@ def cmd_connectcmp(args):
     from rtwbt import connectcmp
     ref = os.path.join(config.VM, "ref", "traces")
     run = os.path.join(config.RUN, "test")
-    connectcmp.compare(os.path.join(ref, "linux-connect-h2c.log"),
-                       os.path.join(ref, "linux-connect-h2c.console"),
+    name = "linux-wpa" if args.wpa else "linux-connect-h2c"
+    connectcmp.compare(os.path.join(ref, name + ".log"),
+                       os.path.join(ref, name + ".console"),
                        os.path.join(run, "qemu.log"),
                        os.path.join(run, "serial.log"),
                        args.cycle, args.verbose)
@@ -552,8 +601,11 @@ def main():
                    help="station mode: N up/scan/down cycles, then continuous "
                         "scanning (probe requests are transmitted)")
     b.add_argument("--connect", type=int, metavar="N", default=0,
-                   help=f"station mode: N times connect to {CONNECT_SSID}, "
-                        "DHCP, ping 1.1.1.1 over the air, down")
+                   help="station mode: N times connect to Stanford, DHCP, "
+                        "ping 1.1.1.1 over the air, down")
+    b.add_argument("--wpa", action="store_true",
+                   help="with --connect: the WPA2-PSK phone hotspot instead "
+                        "(5 pings; ask the user to open its hotspot screen)")
     bn = sub.add_parser("bench", help="interleaved A/B throughput, rtwb vs "
                         "Linux rtw89, measured on the host's ethernet")
     bn.add_argument("--rounds", type=int, default=1)
@@ -571,6 +623,9 @@ def main():
     tl.add_argument("--wide", action="store_true",
                     help="monitor mode on 40/80 MHz channels: 36 HT40+, 44 VHT80, "
                          "6 HT40+, then 1 (nothing transmitted)")
+    tl.add_argument("--wpa", action="store_true",
+                    help="WPA2-PSK connect to the phone hotspot, DHCP, 5 pings "
+                         "(ask the user to open its hotspot screen first)")
     tl.add_argument("--scan", action="store_true",
                     help="up, scan, scan, down, up, scan, down; records H2C/C2H "
                          "contents (probe requests are transmitted)")
@@ -599,6 +654,8 @@ def main():
                         help="compare last `boot --trace --connect N` with "
                              "Linux's `trace-linux`")
     nc.add_argument("--cycle", type=int, default=1)
+    nc.add_argument("--wpa", action="store_true",
+                    help="against `trace-linux --wpa' (for `boot --connect N --wpa')")
     nc.add_argument("--verbose", action="store_true",
                     help="list the differences")
     args = p.parse_args()

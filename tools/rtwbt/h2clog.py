@@ -33,6 +33,20 @@ def _words_to_bytes(words, n):
     return struct.pack(f"<{len(words)}I", *words)[:n]
 
 
+# H2C_CAT_MAC / H2C_CL_MAC_SEC_CAM / H2C_FUNC_MAC_SEC_UPD carries a key in
+# payload words 2-5 (rtw89_cam_get_sec_key_cmd). The logs hold session
+# keys; nothing parsed from them should show those, so they are zeroed.
+_SEC_UPD = (1, 0xa, 1)
+_SEC_KEY = slice(8 + 8, 8 + 24)
+
+
+def _redact(kind, data):
+    if kind == "h2c" and len(data) >= _SEC_KEY.stop and hdr(kind, data)[:3] == _SEC_UPD:
+        data = data[:_SEC_KEY.start] + bytes(_SEC_KEY.stop - _SEC_KEY.start) + \
+            data[_SEC_KEY.stop:]
+    return data
+
+
 def parse_linux(path):
     out, inside = [], False
     with open(path, errors="replace") as f:
@@ -52,7 +66,7 @@ def parse_linux(path):
             if m:
                 words = [int(w, 16) for chunk in re.findall(r"\{([^}]*)\}", m[3])
                          for w in chunk.split(",")]
-                out.append((m[1], _words_to_bytes(words, int(m[2]))))
+                out.append((m[1], _redact(m[1], _words_to_bytes(words, int(m[2])))))
     return out
 
 
@@ -64,7 +78,7 @@ def parse_ours(path):
             m = _OURS.match(line)
             if m:
                 words = [int(w, 16) for w in m[3].split()]
-                out.append((m[1], _words_to_bytes(words, int(m[2]))))
+                out.append((m[1], _redact(m[1], _words_to_bytes(words, int(m[2])))))
                 continue
             m = _OURS_MARK.search(line)
             if m and not line.startswith("+"):
