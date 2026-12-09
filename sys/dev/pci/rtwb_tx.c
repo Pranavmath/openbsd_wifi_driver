@@ -39,6 +39,8 @@
 #include <net/if_media.h>
 #include <netinet/in.h>
 #include <netinet/if_ether.h>
+#include <netinet/ip.h>
+#include <netinet/udp.h>
 
 #include <net80211/ieee80211_var.h>
 
@@ -369,23 +371,60 @@ rtwb_core_fill_txdesc(const struct rtwb_tx_desc_info *desc, void *txdesc)
 	    FIELD_PREP(RTW89_TXWD_INFO4_HW_RTS_EN, 1));
 }
 
-/* Whether a data frame, not yet encrypted, is an EAPOL frame. */
+/*
+ * rtw89_core_tx_btc_spec_pkt_notify: which of the frames coex is told
+ * about (BTC_PKT_*) a data frame, not yet encrypted, is. rtw89's DHCP
+ * frames are longer than 282 bytes, 802.11 header (and CCMP header)
+ * included; DHCP messages are at least 300 bytes of BOOTP alone.
+ */
 static int
-rtwb_tx_is_eapol(struct mbuf *m)
+rtwb_tx_spec_pkt(struct mbuf *m)
 {
 	const struct ieee80211_frame *wh = mtod(m, struct ieee80211_frame *);
-	const struct llc *llc;
-	u_int hdrlen;
+	struct llc llc;
+	struct ip ip;
+	struct udphdr uh;
+	u_int len = m->m_pkthdr.len, off;
 
-	if ((wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) != IEEE80211_FC0_TYPE_DATA)
-		return 0;
-	hdrlen = ieee80211_get_hdrlen(wh);
-	if (m->m_len < hdrlen + LLC_SNAPFRAMELEN)
-		return 0;
-	llc = (const struct llc *)(mtod(m, uint8_t *) + hdrlen);
-	return llc->llc_dsap == LLC_SNAP_LSAP &&
-	    llc->llc_ssap == LLC_SNAP_LSAP && llc->llc_control == LLC_UI &&
-	    llc->llc_snap.ether_type == htons(ETHERTYPE_EAPOL);
+	if ((wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) !=
+	    IEEE80211_FC0_TYPE_DATA ||
+	    (wh->i_fc[0] & IEEE80211_FC0_SUBTYPE_NODATA))
+		return BTC_PKT_NONE;
+	off = ieee80211_get_hdrlen(wh);
+	if (len < off + LLC_SNAPFRAMELEN)
+		return BTC_PKT_NONE;
+	m_copydata(m, off, LLC_SNAPFRAMELEN, &llc);
+	if (llc.llc_dsap != LLC_SNAP_LSAP || llc.llc_ssap != LLC_SNAP_LSAP ||
+	    llc.llc_control != LLC_UI)
+		return BTC_PKT_NONE;
+	switch (ntohs(llc.llc_snap.ether_type)) {
+	case ETHERTYPE_EAPOL:
+		return BTC_PKT_EAPOL;
+	case ETHERTYPE_ARP:
+		return BTC_PKT_ARP;
+	case ETHERTYPE_IP:
+		break;
+	default:
+		return BTC_PKT_NONE;
+	}
+
+	off += LLC_SNAPFRAMELEN;
+	if (len < off + sizeof(ip))
+		return BTC_PKT_NONE;
+	m_copydata(m, off, sizeof(ip), &ip);
+	if (ip.ip_p == IPPROTO_ICMP)
+		return BTC_PKT_ICMP;
+	if (ip.ip_p != IPPROTO_UDP)
+		return BTC_PKT_NONE;
+	off += ip.ip_hl << 2;
+	if (len < off + sizeof(uh))
+		return BTC_PKT_NONE;
+	m_copydata(m, off, sizeof(uh), &uh);
+	if (((uh.uh_sport == htons(67) && uh.uh_dport == htons(68)) ||
+	    (uh.uh_sport == htons(68) && uh.uh_dport == htons(67))) &&
+	    len > 282)
+		return BTC_PKT_DHCP;
+	return BTC_PKT_NONE;
 }
 
 /*
@@ -434,9 +473,10 @@ rtwb_tx(struct rtwb_softc *sc, struct mbuf *m, struct ieee80211_node *ni)
 	struct rtwb_tx_desc_info desc;
 	struct ieee80211_key *k;
 	const struct rtwb_key *key = NULL;
-	int eapol, error;
+	int pkt, error;
 
-	eapol = rtwb_tx_is_eapol(m);
+	pkt = rtwb_tx_spec_pkt(m);
+	rtwb_coex_ntfy_tx_packet(sc, pkt);
 	if (wh->i_fc[1] & IEEE80211_FC1_PROTECTED) {
 		k = ieee80211_get_txkey(ic, wh, ni);
 		if ((wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) ==
@@ -455,7 +495,8 @@ rtwb_tx(struct rtwb_softc *sc, struct mbuf *m, struct ieee80211_node *ni)
 
 	rtwb_traffic_stats_accu(sc, m, 1);
 	/* rtw89_core_tx_wake: the 8852B wakes for MGMT frames only. */
-	if (rtwb_core_tx_update_desc_info(sc, &desc, m, ni, key, eapol))
+	if (rtwb_core_tx_update_desc_info(sc, &desc, m, ni, key,
+	    pkt == BTC_PKT_EAPOL))
 		rtwb_mac_notify_wake(sc);
 	if ((error = rtwb_pci_tx_write(sc, m, ni, &desc)) != 0) {
 		printf("%s: failed to transmit skb to HCI\n", DEVNAME(sc));

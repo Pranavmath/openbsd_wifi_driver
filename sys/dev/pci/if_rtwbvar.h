@@ -898,7 +898,8 @@ struct rtwb_btc_wl_info {		/* struct rtw89_btc_wl_info */
 	uint8_t		scan;
 	uint8_t		traffic_dir;	/* BIT(RTW89_TFC_UL/DL) */
 	uint8_t		rssi_level;	/* 0..BTC_WL_RSSI_THMAX */
-	uint8_t		_4way;
+	uint8_t		_4way;		/* EAPOL frames sent, act1 pending */
+	uint8_t		dhcp;		/* DHCP frames sent, act1 pending */
 	uint8_t		transacting;	/* (dis)connecting */
 	uint8_t		bg_mode;
 	uint8_t		scan_band;	/* scan_info.band[RTW89_PHY_0] */
@@ -1076,6 +1077,10 @@ struct rtwb_btc {
 	struct task	devinfo_task;
 	struct timeout	act1_to;	/* rtwdev->coex_act1_work */
 	struct task	act1_task;
+	/* rtwdev->btc.{eapol,dhcp,icmp}_notify_work */
+	struct task	eapol_task;
+	struct task	dhcp_task;
+	struct task	icmp_task;
 	/*
 	 * The AP's TX time and retry overrides in the firmware's CMAC table
 	 * (struct rtw89_sta_link), set by the TX limit.
@@ -1222,8 +1227,8 @@ struct rtwb_stats {
 	uint32_t	rx_ampdu_hist[8];
 	uint16_t	rx_ppdu_frames;	/* data frames of the current PPDU */
 	/*
-	 * Protected data frames to and from the BSS, by who en/decrypted
-	 * them: the hardware or net80211.
+	 * Protected frames to and from the BSS, by who en/decrypted them:
+	 * the hardware or net80211.
 	 */
 	uint32_t	rx_hwdec;
 	uint32_t	rx_swdec;
@@ -1821,6 +1826,9 @@ void	rtwb_coex_bt_devinfo_timeout(void *);
 void	rtwb_coex_bt_devinfo_task(void *);
 void	rtwb_coex_ntfy_scan_start(struct rtwb_softc *, uint8_t);
 void	rtwb_coex_ntfy_scan_finish(struct rtwb_softc *);
+void	rtwb_coex_ntfy_specific_packet(struct rtwb_softc *, int);
+void	rtwb_coex_ntfy_tx_packet(struct rtwb_softc *, int);
+void	rtwb_coex_stop(struct rtwb_softc *);
 void	rtwb_coex_c2h_handle(struct rtwb_softc *, const uint8_t *, uint32_t,
 	    uint8_t, uint8_t);
 uint8_t	rtwb_coex_phymap(struct rtwb_softc *, int, uint8_t);

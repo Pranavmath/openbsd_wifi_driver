@@ -27,9 +27,8 @@
  * The BT side is learned from the firmware's BT reports (scoreboard, BT
  * info and coex reports, rtw89_btc_c2h_handle), the Wi-Fi side from the
  * driver's notifications (init, radio state, calibrations, scans, roles
- * and station connection, traffic and RSSI). The packet notifications
- * (DHCP, EAPOL, ...) are not tracked yet, so the 4-way handshake and DHCP
- * states stay clear.
+ * and station connection, traffic and RSSI, and the EAPOL, DHCP and ICMP
+ * frames sent and the keys installed).
  *
  * H2C formats depend on the firmware's coex version. They are those of
  * the rtw89 btc_ver entry for firmware 0.29.29.0 up to (not including)
@@ -985,13 +984,12 @@ rtwb_coex_update_bt_scbd(struct rtwb_softc *sc)
 
 /*
  * btc_scanning_map: the Wi-Fi states coex handles like a scan. Of the
- * others in the map, rtw89 never sets roaming and handshake, and DHCP
- * comes with the packet notifications.
+ * others in the map, rtw89 never sets roaming and handshake.
  */
 static int
 rtwb_coex_wl_scanning(const struct rtwb_btc_wl_info *wl)
 {
-	return wl->scan || wl->transacting || wl->_4way;
+	return wl->scan || wl->transacting || wl->_4way || wl->dhcp;
 }
 
 /*
@@ -2964,7 +2962,7 @@ rtwb_coex_update_btc_state_map(struct rtwb_softc *sc)
 	struct rtwb_btc_wl_info *wl = &btc->wl;
 	struct rtwb_btc_bt_link_info *b = &btc->bt0.link_info;
 
-	if (wl->transacting || wl->_4way)
+	if (wl->transacting || wl->_4way || wl->dhcp)
 		btc->state_map = BTC_WLINKING;
 	else if (wl->scan)
 		btc->state_map = b->inq_pag ? BTC_WSCAN_BSCAN :
@@ -3124,8 +3122,9 @@ rtwb_coex_act1_task(void *arg)
 
 	rw_enter_write(&sc->sc_ioctl_rwl);
 	if (sc->sc_flags & RTWB_F_RUNNING) {
-		/* rtw89 also clears handshake and DHCP, never set here. */
+		/* and handshake, never set */
 		sc->sc_btc.wl._4way = 0;
+		sc->sc_btc.wl.dhcp = 0;
 		rtwb_coex_run(sc, BTC_RSN_ACT1_WORK);
 	}
 	rw_exit(&sc->sc_ioctl_rwl);
@@ -3137,6 +3136,119 @@ rtwb_coex_act1_timeout(void *arg)
 	struct rtwb_softc *sc = arg;
 
 	task_add(sc->sc_taskq, &sc->sc_btc.act1_task);
+}
+
+/*
+ * rtw89_btc_ntfy_specific_packet: the station sent an EAPOL or a DHCP
+ * frame (rtwb_coex_ntfy_tx_packet) or installs a key (EAPOL_END). While
+ * EAPOL or DHCP frames go out, and for a second after the last one,
+ * coex protects the Wi-Fi link as while connecting (BTC_WLINKING). rtw89
+ * only counts ARP and ICMP frames here. Called with sc_ioctl_rwl held.
+ */
+void
+rtwb_coex_ntfy_specific_packet(struct rtwb_softc *sc, int type)
+{
+	struct rtwb_btc *btc = &sc->sc_btc;
+	struct rtwb_btc_wl_info *wl = &btc->wl;
+	struct rtwb_btc_bt_link_info *b = &btc->bt0.link_info;
+	int delay = RTWB_COEX_ACT1_WORK_PERIOD * 1000;
+
+	switch (type) {
+	case BTC_PKT_DHCP:
+		wl->_4way = 0;
+		wl->dhcp = 1;
+		break;
+	case BTC_PKT_EAPOL:
+		wl->_4way = 1;
+		wl->dhcp = 0;
+		if (b->hfp_exist || b->hid_exist)
+			delay /= 2;
+		break;
+	case BTC_PKT_EAPOL_END:
+		wl->_4way = 0;
+		timeout_del(&btc->act1_to);
+		task_del(sc->sc_taskq, &btc->act1_task);
+		break;
+	default:
+		return;
+	}
+
+	if (type != BTC_PKT_EAPOL_END) {
+		/* cancel and requeue coex_act1_work */
+		task_del(sc->sc_taskq, &btc->act1_task);
+		timeout_add_msec(&btc->act1_to, delay);
+	}
+	rtwb_coex_run(sc, BTC_RSN_NTFY_SPECIFIC_PACKET);
+}
+
+/*
+ * rtw89_btc_ntfy_{eapol,dhcp,icmp}_packet_work, which leave the deep
+ * power mode first.
+ */
+static void
+rtwb_coex_packet_task(struct rtwb_softc *sc, int type)
+{
+	rw_enter_write(&sc->sc_ioctl_rwl);
+	if (sc->sc_flags & RTWB_F_RUNNING) {
+		rtwb_leave_ps_mode(sc);
+		rtwb_coex_ntfy_specific_packet(sc, type);
+	}
+	rw_exit(&sc->sc_ioctl_rwl);
+}
+
+static void
+rtwb_coex_eapol_task(void *arg)
+{
+	rtwb_coex_packet_task(arg, BTC_PKT_EAPOL);
+}
+
+static void
+rtwb_coex_dhcp_task(void *arg)
+{
+	rtwb_coex_packet_task(arg, BTC_PKT_DHCP);
+}
+
+static void
+rtwb_coex_icmp_task(void *arg)
+{
+	rtwb_coex_packet_task(arg, BTC_PKT_ICMP);
+}
+
+/*
+ * rtw89_core_tx_btc_spec_pkt_notify: queue the notification of a frame
+ * being sent, from the TX path. rtw89's ARP work only counts the frame.
+ */
+void
+rtwb_coex_ntfy_tx_packet(struct rtwb_softc *sc, int type)
+{
+	struct rtwb_btc *btc = &sc->sc_btc;
+
+	switch (type) {
+	case BTC_PKT_EAPOL:
+		task_add(sc->sc_taskq, &btc->eapol_task);
+		break;
+	case BTC_PKT_DHCP:
+		task_add(sc->sc_taskq, &btc->dhcp_task);
+		break;
+	case BTC_PKT_ICMP:
+		task_add(sc->sc_taskq, &btc->icmp_task);
+		break;
+	}
+}
+
+/* Cancel the coex timers and tasks. Called with sc_ioctl_rwl held. */
+void
+rtwb_coex_stop(struct rtwb_softc *sc)
+{
+	struct rtwb_btc *btc = &sc->sc_btc;
+
+	timeout_del(&btc->devinfo_to);
+	task_del(sc->sc_taskq, &btc->devinfo_task);
+	timeout_del(&btc->act1_to);
+	task_del(sc->sc_taskq, &btc->act1_task);
+	task_del(sc->sc_taskq, &btc->eapol_task);
+	task_del(sc->sc_taskq, &btc->dhcp_task);
+	task_del(sc->sc_taskq, &btc->icmp_task);
 }
 
 /*
@@ -3153,6 +3265,9 @@ rtwb_coex_init(struct rtwb_softc *sc)
 	task_set(&btc->devinfo_task, rtwb_coex_bt_devinfo_task, sc);
 	timeout_set(&btc->act1_to, rtwb_coex_act1_timeout, sc);
 	task_set(&btc->act1_task, rtwb_coex_act1_task, sc);
+	task_set(&btc->eapol_task, rtwb_coex_eapol_task, sc);
+	task_set(&btc->dhcp_task, rtwb_coex_dhcp_task, sc);
+	task_set(&btc->icmp_task, rtwb_coex_icmp_task, sc);
 
 	btc->dm.tdma_now = rtwb_btc_t_def[CXTD_OFF];
 	btc->dm.tdma = rtwb_btc_t_def[CXTD_OFF];

@@ -1440,10 +1440,7 @@ rtwb_core_stop(struct rtwb_softc *sc)
 	task_del(sc->sc_taskq, &sc->sc_track_ps_task);
 	timeout_del(&sc->sc_cfo_to);
 	task_del(sc->sc_taskq, &sc->sc_cfo_task);
-	timeout_del(&sc->sc_btc.devinfo_to);
-	task_del(sc->sc_taskq, &sc->sc_btc.devinfo_task);
-	timeout_del(&sc->sc_btc.act1_to);
-	task_del(sc->sc_taskq, &sc->sc_btc.act1_task);
+	rtwb_coex_stop(sc);
 	mq_purge(&sc->sc_c2h_queue);
 
 	rtwb_coex_ntfy_poweroff(sc);

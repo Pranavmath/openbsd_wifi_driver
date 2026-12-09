@@ -297,8 +297,11 @@ rtwb_key_task(void *arg)
 			}
 			rtwb_cam_sec_key_del(sc, key, 1);
 		}
-		if (key->k != NULL && !key->hw_valid &&
-		    rtwb_cam_sec_key_add(sc, key, i == 0) != 0)
+		if (key->k == NULL || key->hw_valid)
+			continue;
+		/* rtw89_ops_set_key, SET_KEY */
+		rtwb_coex_ntfy_specific_packet(sc, BTC_PKT_EAPOL_END);
+		if (rtwb_cam_sec_key_add(sc, key, i == 0) != 0)
 			printf("%s: failed to add key to sec cam\n",
 			    DEVNAME(sc));
 	}
