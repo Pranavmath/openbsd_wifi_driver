@@ -242,16 +242,18 @@ sleep 1
 """ + FTRACE_DUMP
 
 
-def wpa_conf(ssid, psk):
-    """wpa_supplicant.conf for WPA2-PSK with CCMP only and no PMF, as rtwb
-    supports it."""
+def wpa_conf(ssid, psk, pmf=False):
+    """wpa_supplicant.conf for WPA2-PSK with CCMP only; management frame
+    protection off, or with `pmf' used if the AP can (as net80211 does
+    with IEEE80211_C_MFP), which brings in the SHA256 PSK AKM."""
     def q(s):
         if '"' in s or "\n" in s:
             raise SystemExit("unsupported character in SSID or passphrase")
         return '"' + s + '"'
     return (f"network={{\n\tssid={q(ssid)}\n\tpsk={q(psk)}\n"
-            "\tkey_mgmt=WPA-PSK\n\tproto=RSN\n\tpairwise=CCMP\n"
-            "\tgroup=CCMP\n\tieee80211w=0\n\tscan_ssid=0\n}\n")
+            f"\tkey_mgmt={'WPA-PSK WPA-PSK-SHA256' if pmf else 'WPA-PSK'}\n"
+            "\tproto=RSN\n\tpairwise=CCMP\n\tgroup=CCMP\n"
+            f"\tieee80211w={1 if pmf else 0}\n\tscan_ssid=0\n}}\n")
 
 
 # Throughput benchmark (see bench.py): join as SCRIPT does, start the
