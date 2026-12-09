@@ -476,6 +476,20 @@ that is the first on-air check of the 40/80 MHz station path too.
   the second scan show 0.
 - Stanford after all of it: connect 0% loss, tracecheck clean, light
   bench 115/107 Mbps, idle RTT 60 ms (LPS, Linux 65 ms).
+- WPA3-SAE (hash-to-element; `./t boot --connect 2 --wpa3`) works on
+  the hotspot with no driver change beyond PMF: net80211 runs SAE in
+  the kernel ("SAE authentication success"), connect x2 0% loss,
+  tracecheck clean. Against Linux's SAE connect (`./t trace-linux
+  --wpa3`, vm/ref/traces/linux-wpa3.*; `./t connectcmp --wpa3`) the keys
+  are identical (SEC_UPD PTK/GTK/IGTK, address CAM key words); the join
+  differs only in when the coex reports of LPS entry fall (SAE takes
+  longer in net80211).
+
+### M5 status (2026-12-09): done
+
+WPA2 (hardware CCMP), PMF and WPA3-SAE work on the hotspot; open
+networks unchanged. Not tested on air: GTK/PTK rekeying, throughput
+under WPA2/WPA3 (the hotspot is metered).
 
 ## Handoff (2026-12-08, after M4; harness on -current)
 
