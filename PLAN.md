@@ -644,8 +644,8 @@ the hotspot for the register allowlist; (2) PMF (IEEE80211_C_MFP);
    Stanford (Linux uses VHT there too) and needs an 11ax AP to verify,
    e.g. the user's home router.
 2. M6: install and run on the laptop's real OpenBSD.
-3. M5 on the hotspot (above). The hotspot is VHT80 and HE, so it can
-   also cover the on-air 80 MHz station test and HE if approved.
+3. Done: M5 on the hotspot (WPA2, PMF, WPA3). The hotspot is HE, so
+   it could also verify HE if approved.
 4. Low value, not planned: LED (laptops usually have none wired to the
    chip; it would mean GPIO writes for nothing visible) and cfg80211
    beacon hints (lift passive-scan flags where APs are seen; matters
@@ -673,7 +673,7 @@ before radio-off (same logic as rtw89).
 **Known deviations:** TX A-MPDU on open networks (approved, see M4);
 the rest are conservative: no probes on passive/DFS channels; channel
 flags stay world after a country switch; regdb country list frozen at
-port time; no deauth on interface down (as iwx). The interrupt handler
+port time. The interrupt handler
 always claims the interrupt (fine with MSI).
 
 ## 7. Risks and open questions
