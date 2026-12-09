@@ -22,8 +22,8 @@ Scope: personal laptop use only; no upstreaming. Networks that must work:
 | "Stanford" (campus) | Open, MAC registration | First target |
 | Home / phone hotspot | WPA2-PSK (CCMP) | Required, after speed work |
 
-Out of scope for now: 802.11ax (see section 7: OpenBSD 8.0's net80211 has
-HE station support after all, unused by any driver yet), WPA3,
+Out of scope for now: 802.11ax (decision pending: OpenBSD 8.0's net80211
+has HE station support after all, see section 7), WPA3,
 802.1X/eduroam, Bluetooth (separate USB function), suspend/resume, AP mode.
 Any of these can be revisited later.
 
@@ -389,7 +389,16 @@ Notes:
 - net80211 ignores the ADDBA response's buffer size and keeps 64, so
   rtwb aggregates up to 64 (this AP accepts 64).
 
-## Handoff (2026-12-08, after M4 progress)
+### M4 status (2026-12-08): done
+
+Throughput matches Linux on Stanford (light bench 112-114 down, 94-98
+up Mbps; Linux's VHT-MCS 8 2SS link is the same as ours), with 0% loss
+and Linux-like idle latency now that power save is ported. The work
+after the table above, in order (details under "Done since M4
+progress" below): rtw89's track_work, 40/80 MHz channels, power save,
+default EDCA, HT/VHT in probe requests.
+
+## Handoff (2026-12-08, after M4)
 
 Start of a new session: read this file, `AGENTS.md`, and the memory
 notes. Hardware rules in §2 are absolute.
@@ -399,8 +408,8 @@ notes. Hardware rules in §2 are absolute.
 then a light `./t bench` (~5 min, one round of each driver). Also `--scan 2`/`scancmp`,
 `--monitor`/`chancmp`, `--updown 3`/`updowncmp` for regressions.
 
-**Next:**
-1. Continue porting rtw89's 2 s `track_work`. Done (step 1a): traffic
+**Done since M4 progress** (kept for the record):
+1. rtw89's 2 s `track_work`. Step 1a: traffic
    stats + TP offload (FW_OFLD 0x20), interrupt-mitigation recalc on
    traffic-level change, periodic RA update, SAR; plus the beacon filter
    (FW_OFLD 0x1e at assoc/disassoc) and per-beacon RSSI offload (0x1f).
@@ -504,7 +513,20 @@ then a light `./t bench` (~5 min, one round of each driver). Also `--scan 2`/`sc
    the same elements except HE, and the HT capabilities differ only in
    MCS 32, which rtwb leaves out. VHT is identical. Scan results
    unchanged.
-3. M5 (WPA2-PSK, hardware CCMP via rtw89 sec_cam), then M6.
+
+**Next:**
+1. Decision pending with the user: 802.11ax (HE). net80211 in OpenBSD
+   8.0 has HE station support (see section 7). It would not help on
+   Stanford (Linux uses VHT there too) and needs an 11ax AP to verify,
+   e.g. the user's home router.
+2. M6: install and run on the laptop's real OpenBSD.
+3. At the user's home network (WPA2; never neighbours' APs): M5
+   (WPA2-PSK, hardware CCMP via rtw89 sec_cam), the on-air 40/80 MHz
+   station test, and HE if approved.
+4. Low value, not planned: LED (laptops usually have none wired to the
+   chip; it would mean GPIO writes for nothing visible) and cfg80211
+   beacon hints (lift passive-scan flags where APs are seen; matters
+   little once the AP's country IE is applied).
 
 **Beacon loss:** the firmware reports 60 missed beacons (BCNFLTR_RPT);
 rtwb sends a directed probe as iwx/iwm do, and net80211's management
@@ -519,10 +541,11 @@ Add new definitions by hand until it is fixed.
 
 **Not ported yet** (Linux does these, we don't): IPS (rtw89 enters it
 only with no interface up; rtwb powers the chip off instead), LED, HE
-(out of scope, see section 7), cfg80211 beacon hints. Not needed:
-BAR on TX failure (mac80211 sends one only when the driver reports
-IEEE80211_TX_STAT_AMPDU_NO_BACK, which rtw89 never does). Coex runs; its BT-enabled state depends on
-how many BT scoreboard C2Hs arrive before radio-off (same logic as rtw89).
+(decision pending, see Next), cfg80211 beacon hints. Not needed: BAR
+on TX failure (mac80211 sends one only when the driver reports
+IEEE80211_TX_STAT_AMPDU_NO_BACK, which rtw89 never does). Coex runs;
+its BT-enabled state depends on how many BT scoreboard C2Hs arrive
+before radio-off (same logic as rtw89).
 
 **Known deviations:** TX A-MPDU on open networks (approved, see M4);
 the rest are conservative: no probes on passive/DFS channels; channel
