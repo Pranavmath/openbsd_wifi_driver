@@ -211,7 +211,8 @@ Commands:
 
 | Command | What it does |
 |---|---|
-| `./t make-base` | One-time unattended OpenBSD 8.0 install → `vm/base.qcow2` (~4 min) |
+| `./t fetch` | Download + verify the `RTWB_OBSD` version's sets and kernel source (added 2026-12-08) |
+| `./t make-base` | One-time unattended OpenBSD install → `vm/obsd/<version>/base.qcow2` (~4 min; was `vm/base.qcow2` for 8.0 before 2026-12-08) |
 | `./t build` | Sync `sys/` into the build VM, incremental kernel build (~13 s; first build ~4 min) |
 | `./t boot [--stock] [--no-card] [--trace] [--shell]` | Boot snapshot test VM with the card, show attach/pcidump (~21 s) |
 | `./t trace-linux` | Stock Linux rtw89 in a RAM-only VM: scan, connect, DHCP, ping; records every MMIO + config access |
@@ -398,15 +399,28 @@ after the table above, in order (details under "Done since M4
 progress" below): rtw89's track_work, 40/80 MHz channels, power save,
 default EDCA, HT/VHT in probe requests.
 
-## Handoff (2026-12-08, after M4)
+## Handoff (2026-12-08, after M4; harness on -current)
 
 Start of a new session: read this file, `AGENTS.md`, and the memory
 notes. Hardware rules in §2 are absolute.
 
 **Verify the current state:**
 `./t check && ./t build && ./t boot --trace --connect 2 && ./t tracecheck`,
-then a light `./t bench` (~5 min, one round of each driver). Also `--scan 2`/`scancmp`,
+then a light `./t bench --only obsd` (~3 min). Also `--scan 2`/`scancmp`,
 `--monitor`/`chancmp`, `--updown 3`/`updowncmp` for regressions.
+All of these run on the OpenBSD selected by `RTWB_OBSD`: `snapshot`
+(default, -current of 2026-12-07, which has WPA3/SAE in net80211) or
+`8.0` (the release, kept for comparison). Each version lives under
+`vm/obsd/<version>/` (downloads, base/build/test images, `src/sys` for
+`./t check`, `tftp-test/bsd`); `./t fetch` downloads and verifies a
+version, then `./t make-base` installs it. Only one build VM runs at a
+time (`./t build` shuts down the other version's).
+
+**Resume here:** the "Paused 2026-12-08" paragraph under Next below:
+WPA2 (sec_cam hardware keys) on the user's iPhone hotspot, then PMF,
+then WPA3. Ask the user to open the iPhone's Personal Hotspot screen
+before any test that needs it, and keep hotspot traffic to connect
+tests and a few pings (their data plan).
 
 **Done since M4 progress** (kept for the record):
 1. rtw89's 2 s `track_work`. Step 1a: traffic
