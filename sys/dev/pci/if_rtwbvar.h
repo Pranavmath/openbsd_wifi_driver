@@ -244,6 +244,9 @@ struct rtwb_tx_desc_info {
 	uint8_t		port;
 	uint8_t		stbc;
 	uint8_t		ldpc;
+	uint8_t		sec_en;		/* hardware encrypts */
+	uint8_t		sec_type;	/* RTW89_SEC_KEY_TYPE_* */
+	uint8_t		sec_cam_idx;
 };
 
 struct rtwb_rx_data {
@@ -367,6 +370,9 @@ struct rtwb_chan {
  * There is a single vif: MAC ID 0 on port 0 of MAC/PHY 0, as rtw89
  * allocates them for its first interface.
  */
+#define RTWB_SEC_CAM_IN_ADDR_CAM	7	/* RTW89_SEC_CAM_IN_ADDR_CAM */
+#define RTWB_SN_MASK		0xfff	/* IEEE80211_SN_MASK */
+
 struct rtwb_addr_cam_entry {		/* struct rtw89_addr_cam_entry */
 	uint8_t		addr_cam_idx;
 	uint8_t		offset;
@@ -374,6 +380,10 @@ struct rtwb_addr_cam_entry {		/* struct rtw89_addr_cam_entry */
 	int		valid;
 	uint8_t		sec_ent_mode;
 	uint8_t		bssid_cam_idx;
+	/* The keys of the entry: security CAM entries and key IDs. */
+	uint8_t		sec_cam_map;	/* valid sec_ent[] */
+	uint8_t		sec_ent_keyid[RTWB_SEC_CAM_IN_ADDR_CAM];
+	uint8_t		sec_ent[RTWB_SEC_CAM_IN_ADDR_CAM];
 };
 
 struct rtwb_bssid_cam_entry {		/* struct rtw89_bssid_cam_entry */
@@ -492,6 +502,10 @@ struct rtwb_sta {
 	/* rtwvif_link->general_pkt_list: PS-Poll, null, QoS null */
 	uint8_t		general_pkt[3];
 	int		general_pkt_num;
+	/* rtwsta->tid_rx_stats (rtwb_rx_pn_valid); RTWB_SN_MASK: none */
+	uint8_t		rx_pn_started;	/* TIDs with an RX BA session */
+	int64_t		rx_last_pn[IEEE80211_NUM_TID];
+	uint16_t	rx_last_sn[IEEE80211_NUM_TID];
 };
 
 /*
@@ -1207,6 +1221,14 @@ struct rtwb_stats {
 	uint32_t	rx_sgi;
 	uint32_t	rx_ampdu_hist[8];
 	uint16_t	rx_ppdu_frames;	/* data frames of the current PPDU */
+	/*
+	 * Protected data frames to and from the BSS, by who en/decrypted
+	 * them: the hardware or net80211.
+	 */
+	uint32_t	rx_hwdec;
+	uint32_t	rx_swdec;
+	uint32_t	tx_hwenc;
+	uint32_t	tx_swenc;
 };
 
 /*
@@ -1241,6 +1263,31 @@ struct rtwb_sar_parm {			/* struct rtw89_sar_parm */
 	uint8_t		ntx;
 	int		force_path;
 	int		path;
+};
+
+/*
+ * Hardware keys (rtwb_cam.c). One slot per key net80211 can hold for the
+ * BSS: the pairwise key, then group keys 0-3. Each says which key
+ * net80211 wants installed (copied when it asks, generation `gen') and
+ * what the security CAM holds (`hw_gen'); the key task makes the second
+ * follow the first. A key is used by the hardware only while both agree.
+ */
+#define RTWB_SEC_CAM_NUM	128	/* chip->scam_num */
+#define RTWB_SEC_CAM_LEN	20	/* RTW89_SEC_CAM_LEN */
+#define RTWB_NKEYS		(1 + IEEE80211_WEP_NKID)
+
+struct rtwb_key {
+	/* wanted: set by rtwb_set_key/rtwb_delete_key at IPL_NET */
+	struct ieee80211_key *k;	/* NULL: none */
+	u_int		gen;
+	uint8_t		type;		/* RTW89_SEC_KEY_TYPE_* */
+	uint8_t		keyidx;		/* k_id */
+	uint8_t		key[16];
+	/* installed: set by the key task */
+	int		hw_valid;
+	u_int		hw_gen;
+	uint8_t		sec_cam_idx;	/* rtw89_sec_cam_entry.sec_cam_idx */
+	uint8_t		addr_cam_slot;	/* index in the address CAM entry */
 };
 
 struct aml_node;
@@ -1295,6 +1342,9 @@ struct rtwb_softc {
 	struct task		sc_conf_tx_task; /* EDCA and slot time changes */
 	struct task		sc_ba_task;	/* Block Ack session changes */
 	struct task		sc_chan_task;	/* the AP's width changed */
+	struct task		sc_key_task;	/* hardware key changes */
+	struct rtwb_key		sc_keys[RTWB_NKEYS];
+	uint32_t		sc_sec_cam_map[RTWB_SEC_CAM_NUM / 32];
 	uint16_t		sc_ba_start_tidmask;	/* RX */
 	uint16_t		sc_ba_stop_tidmask;
 	uint16_t		sc_txba_start_tidmask;
@@ -1648,6 +1698,16 @@ void	rtwb_rx_attach(struct rtwb_softc *);
 void	rtwb_rx_input(struct rtwb_softc *);
 void	rtwb_rx_reset(struct rtwb_softc *);
 
+/* rtwb_cam.c */
+int	rtwb_set_key(struct ieee80211com *, struct ieee80211_node *,
+	    struct ieee80211_key *);
+void	rtwb_delete_key(struct ieee80211com *, struct ieee80211_node *,
+	    struct ieee80211_key *);
+void	rtwb_key_task(void *);
+void	rtwb_cam_reset_keys(struct rtwb_softc *, int, int);
+const struct rtwb_key *rtwb_cam_hw_key(struct rtwb_softc *,
+	    const struct ieee80211_key *);
+
 /* rtwb_fw.c */
 int	rtwb_fw_load(struct rtwb_softc *);
 int	rtwb_fw_download(struct rtwb_softc *);
@@ -1667,6 +1727,7 @@ int	rtwb_fw_h2c_macid_pause(struct rtwb_softc *, uint8_t, uint8_t, int);
 int	rtwb_fw_h2c_role_maintain(struct rtwb_softc *, uint8_t);
 int	rtwb_fw_h2c_join_info(struct rtwb_softc *, int);
 int	rtwb_fw_h2c_cam(struct rtwb_softc *);
+int	rtwb_fw_h2c_sec_key(struct rtwb_softc *, const struct rtwb_key *);
 int	rtwb_fw_h2c_default_cmac_tbl(struct rtwb_softc *);
 int	rtwb_fw_h2c_rf_ntfy_mcc(struct rtwb_softc *);
 int	rtwb_fw_h2c_add_pkt_offload(struct rtwb_softc *, uint8_t *,

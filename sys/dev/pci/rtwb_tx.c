@@ -234,11 +234,11 @@ rtwb_core_tx_update_mgmt_info(struct rtwb_softc *sc,
  */
 static void
 rtwb_core_tx_update_data_info(struct rtwb_softc *sc,
-    struct rtwb_tx_desc_info *desc, struct mbuf *m, struct ieee80211_node *ni)
+    struct rtwb_tx_desc_info *desc, struct mbuf *m, struct ieee80211_node *ni,
+    int eapol)
 {
 	struct ieee80211com *ic = &sc->sc_ic;
 	struct ieee80211_frame *wh = mtod(m, struct ieee80211_frame *);
-	const struct llc *llc;
 	u_int hdrlen = ieee80211_get_hdrlen(wh);
 	uint8_t tid = 0;
 
@@ -265,11 +265,7 @@ rtwb_core_tx_update_data_info(struct rtwb_softc *sc,
 	    rtwb_rate_bitmap(ic, ni, 0));
 
 	/* rtw89_core_tx_btc_spec_pkt_notify: PACKET_EAPOL */
-	llc = (const struct llc *)(mtod(m, uint8_t *) + hdrlen);
-	if (m->m_len >= hdrlen + LLC_SNAPFRAMELEN &&
-	    llc->llc_dsap == LLC_SNAP_LSAP && llc->llc_ssap == LLC_SNAP_LSAP &&
-	    llc->llc_control == LLC_UI &&
-	    llc->llc_snap.ether_type == htons(ETHERTYPE_EAPOL))
+	if (eapol)
 		desc->bk = 1;
 
 	/* in units of 2 bytes */
@@ -277,12 +273,28 @@ rtwb_core_tx_update_data_info(struct rtwb_softc *sc,
 }
 
 /*
+ * rtw89_core_tx_update_sec_key: the frame's key is in the security CAM
+ * and the hardware encrypts with it. Without hw_sec_hdr the IV is the
+ * driver's (rtwb_tx_ccmp_encap), so the descriptor carries no PN.
+ */
+static void
+rtwb_core_tx_update_sec_key(struct rtwb_tx_desc_info *desc,
+    const struct rtwb_key *key)
+{
+	desc->sec_en = 1;
+	desc->sec_type = key->type;
+	desc->sec_cam_idx = key->sec_cam_idx;
+}
+
+/*
  * rtw89_core_tx_update_desc_info for a frame from net80211, with
- * rtw89_core_get_tx_type. Returns whether the frame is of the MGMT type.
+ * rtw89_core_get_tx_type. `key' is the hardware key that encrypts it, if
+ * any. Returns whether the frame is of the MGMT type.
  */
 static int
 rtwb_core_tx_update_desc_info(struct rtwb_softc *sc,
-    struct rtwb_tx_desc_info *desc, struct mbuf *m, struct ieee80211_node *ni)
+    struct rtwb_tx_desc_info *desc, struct mbuf *m, struct ieee80211_node *ni,
+    const struct rtwb_key *key, int eapol)
 {
 	struct ieee80211_frame *wh = mtod(m, struct ieee80211_frame *);
 	uint8_t type = wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK;
@@ -303,7 +315,9 @@ rtwb_core_tx_update_desc_info(struct rtwb_softc *sc,
 		rtwb_core_tx_update_mgmt_info(sc, desc, ni);
 		return 1;
 	}
-	rtwb_core_tx_update_data_info(sc, desc, m, ni);
+	rtwb_core_tx_update_data_info(sc, desc, m, ni, eapol);
+	if (key != NULL)
+		rtwb_core_tx_update_sec_key(desc, key);
 	return 0;
 }
 
@@ -345,30 +359,107 @@ rtwb_core_fill_txdesc(const struct rtwb_tx_desc_info *desc, void *txdesc)
 	    FIELD_PREP(RTW89_TXWD_INFO1_DATA_RTY_LOWEST_RATE,
 	    desc->data_retry_lowest_rate));
 	info[2] = htole32(
-	    FIELD_PREP(RTW89_TXWD_INFO2_AMPDU_DENSITY, desc->ampdu_density));
+	    FIELD_PREP(RTW89_TXWD_INFO2_AMPDU_DENSITY, desc->ampdu_density) |
+	    FIELD_PREP(RTW89_TXWD_INFO2_SEC_TYPE, desc->sec_type) |
+	    FIELD_PREP(RTW89_TXWD_INFO2_SEC_HW_ENC, desc->sec_en) |
+	    FIELD_PREP(RTW89_TXWD_INFO2_SEC_CAM_IDX, desc->sec_cam_idx));
 	/* info3: no TX report requested (RTW89_TXWD_INFO3_SPE_RPT) */
 	info[4] = htole32(
 	    FIELD_PREP(RTW89_TXWD_INFO4_RTS_EN, !desc->is_bmc) |
 	    FIELD_PREP(RTW89_TXWD_INFO4_HW_RTS_EN, 1));
 }
 
+/* Whether a data frame, not yet encrypted, is an EAPOL frame. */
+static int
+rtwb_tx_is_eapol(struct mbuf *m)
+{
+	const struct ieee80211_frame *wh = mtod(m, struct ieee80211_frame *);
+	const struct llc *llc;
+	u_int hdrlen;
+
+	if ((wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) != IEEE80211_FC0_TYPE_DATA)
+		return 0;
+	hdrlen = ieee80211_get_hdrlen(wh);
+	if (m->m_len < hdrlen + LLC_SNAPFRAMELEN)
+		return 0;
+	llc = (const struct llc *)(mtod(m, uint8_t *) + hdrlen);
+	return llc->llc_dsap == LLC_SNAP_LSAP &&
+	    llc->llc_ssap == LLC_SNAP_LSAP && llc->llc_control == LLC_UI &&
+	    llc->llc_snap.ether_type == htons(ETHERTYPE_EAPOL);
+}
+
 /*
- * rtw89_core_tx_write and rtw89_core_tx_kick_off: queue one frame.
- * Consumes `m' and the reference on `ni' unless it fails.
+ * The CCMP header of a frame the hardware encrypts, which mac80211
+ * builds for rtw89 (IEEE80211_KEY_FLAG_GENERATE_IV). The hardware
+ * appends the MIC.
+ */
+static struct mbuf *
+rtwb_tx_ccmp_encap(struct mbuf *m, struct ieee80211_key *k)
+{
+	struct mbuf *n;
+	uint8_t *ivp;
+	int off;
+
+	n = m_makespace(m, ieee80211_get_hdrlen(mtod(m,
+	    struct ieee80211_frame *)), IEEE80211_CCMP_HDRLEN, &off);
+	if (n == NULL) {
+		m_freem(m);
+		return NULL;
+	}
+	ivp = mtod(n, uint8_t *) + off;
+	k->k_tsc++;
+	ivp[0] = k->k_tsc;
+	ivp[1] = k->k_tsc >> 8;
+	ivp[2] = 0;
+	ivp[3] = k->k_id << 6 | IEEE80211_WEP_EXTIV;
+	ivp[4] = k->k_tsc >> 16;
+	ivp[5] = k->k_tsc >> 24;
+	ivp[6] = k->k_tsc >> 32;
+	ivp[7] = k->k_tsc >> 40;
+	return m;
+}
+
+/*
+ * rtw89_core_tx_write and rtw89_core_tx_kick_off: queue one frame,
+ * protected frames encrypted first, by the hardware if their key is in
+ * the security CAM (data frames only), else by net80211. Consumes `m'
+ * always and the reference on `ni' unless it fails.
  */
 static int
 rtwb_tx(struct rtwb_softc *sc, struct mbuf *m, struct ieee80211_node *ni)
 {
-	struct ifnet *ifp = &sc->sc_ic.ic_if;
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct ifnet *ifp = &ic->ic_if;
+	struct ieee80211_frame *wh = mtod(m, struct ieee80211_frame *);
 	struct rtwb_tx_desc_info desc;
-	int error;
+	struct ieee80211_key *k;
+	const struct rtwb_key *key = NULL;
+	int eapol, error;
+
+	eapol = rtwb_tx_is_eapol(m);
+	if (wh->i_fc[1] & IEEE80211_FC1_PROTECTED) {
+		k = ieee80211_get_txkey(ic, wh, ni);
+		if ((wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) ==
+		    IEEE80211_FC0_TYPE_DATA)
+			key = rtwb_cam_hw_key(sc, k);
+		if (key != NULL) {
+			m = rtwb_tx_ccmp_encap(m, k);
+			sc->sc_stats.tx_hwenc++;
+		} else {
+			m = ieee80211_encrypt(ic, m, k);
+			sc->sc_stats.tx_swenc++;
+		}
+		if (m == NULL)
+			return ENOBUFS;
+	}
 
 	rtwb_traffic_stats_accu(sc, m, 1);
 	/* rtw89_core_tx_wake: the 8852B wakes for MGMT frames only. */
-	if (rtwb_core_tx_update_desc_info(sc, &desc, m, ni))
+	if (rtwb_core_tx_update_desc_info(sc, &desc, m, ni, key, eapol))
 		rtwb_mac_notify_wake(sc);
 	if ((error = rtwb_pci_tx_write(sc, m, ni, &desc)) != 0) {
 		printf("%s: failed to transmit skb to HCI\n", DEVNAME(sc));
+		m_freem(m);
 		return error;
 	}
 	rtwb_pci_tx_kick_off(sc, desc.ch_dma);
@@ -465,7 +556,6 @@ sendit:
 			bpf_mtap(ic->ic_rawbpf, m, BPF_DIRECTION_OUT);
 #endif
 		if (rtwb_tx(sc, m, ni) != 0) {
-			m_freem(m);
 			ieee80211_release_node(ic, ni);
 			ifp->if_oerrors++;
 		}

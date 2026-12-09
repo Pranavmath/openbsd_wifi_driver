@@ -90,6 +90,7 @@ struct rtwb_rx_status {
 	uint8_t		bw;		/* MHz */
 	uint8_t		he_gi;		/* RTWB_RX_HE_GI_* */
 	int8_t		signal;		/* dBm, 0 if unknown */
+	uint8_t		decrypted;	/* RX_FLAG_DECRYPTED */
 };
 
 /*
@@ -260,6 +261,8 @@ rtwb_rx_update_rx_status(struct rtwb_softc *sc,
 	/* he_gi is used to match ppdu, so we always fill it. */
 	st->he_gi = rtwb_rx_to_he_gi(sc, desc->gi_ltf, 1);
 	st->mactime = desc->free_run_cnt;
+	/* ICV errors have been dropped already. */
+	st->decrypted = desc->hw_dec && !desc->sw_dec;
 }
 
 /*
@@ -895,6 +898,32 @@ rtwb_rx_to_mac80211(struct rtwb_softc *sc, const struct rtwb_rx_phy_ppdu *phy,
 	rtwb_rx_update_rx_freq_from_ie(sc, m, st);
 
 	memset(&rxi, 0, sizeof(rxi));
+	/*
+	 * Decrypted by the hardware, which leaves the CCMP header and MIC
+	 * in place: mac80211 strips the MIC (ccmp_decrypt) and checks the
+	 * packet number, and so does net80211 (ieee80211_input_hwdecrypt),
+	 * after reordering, given the MIC is gone. Frames without the
+	 * Protected bit are taken as they are, as by mac80211. Only data
+	 * frames are decrypted by the hardware.
+	 */
+	wh = mtod(m, struct ieee80211_frame *);
+	if ((wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) == IEEE80211_FC0_TYPE_DATA &&
+	    (wh->i_fc[1] & IEEE80211_FC1_PROTECTED)) {
+		if (!st->decrypted) {
+			if (ic->ic_state == IEEE80211_S_RUN &&
+			    IEEE80211_ADDR_EQ(wh->i_addr2, ic->ic_bss->ni_bssid))
+				sc->sc_stats.rx_swdec++;
+		} else if (m->m_pkthdr.len < ieee80211_get_hdrlen(wh) +
+		    IEEE80211_CCMP_HDRLEN + IEEE80211_CCMP_MICLEN) {
+			ifp->if_ierrors++;
+			m_freem(m);
+			return;
+		} else {
+			m_adj(m, -IEEE80211_CCMP_MICLEN);
+			rxi.rxi_flags |= IEEE80211_RXI_HWDEC;
+			sc->sc_stats.rx_hwdec++;
+		}
+	}
 	if (st->signal != 0) {
 		rxi.rxi_rssi = MIN(st->signal + MAX_RSSI, ic->ic_max_rssi);
 		rtwb_rx_avg_signal(sc, st, m);
@@ -1006,6 +1035,57 @@ rtwb_rx_stats(struct rtwb_softc *sc, const struct rtwb_rx_desc_info *desc)
 }
 
 /*
+ * rtw89_core_skb_pn_valid: a QoS data frame the hardware decrypted, of a
+ * TID with an RX Block Ack session, whose packet number is newer than the
+ * last one seen while its sequence number is older, is dropped before
+ * reordering. (A workaround rtw89 applies on all AX chips.) Frames whose
+ * packet number is not newer are left to net80211's replay check.
+ */
+static int
+rtwb_rx_pn_valid(struct rtwb_softc *sc, const struct rtwb_rx_desc_info *desc,
+    struct mbuf *m)
+{
+	struct rtwb_sta *sta = &sc->sc_sta;
+	const struct ieee80211_frame *wh = mtod(m, struct ieee80211_frame *);
+	const uint8_t *ivp;
+	int64_t pn;
+	uint16_t sn;
+	u_int hdrlen;
+	uint8_t tid;
+
+	if (!ieee80211_has_qos(wh))
+		return 1;
+	if (!desc->hw_dec || !desc->addr1_match)
+		return 1;
+	if (!sta->assoc || desc->mac_id != sta->mac_id)
+		return 1;
+	tid = ieee80211_get_qos(wh) & IEEE80211_QOS_TID;
+	if (!(sta->rx_pn_started & (1 << tid)))
+		return 1;
+	if (desc->sec_type != RTW89_SEC_KEY_TYPE_CCMP128)
+		return 1;
+	hdrlen = ieee80211_get_hdrlen(wh);
+	if (m->m_len < hdrlen + IEEE80211_CCMP_HDRLEN)
+		return 1;
+
+	ivp = mtod(m, const uint8_t *) + hdrlen;
+	pn = (int64_t)ivp[0] | (int64_t)ivp[1] << 8 |
+	    (int64_t)ivp[4] << 16 | (int64_t)ivp[5] << 24 |
+	    (int64_t)ivp[6] << 32 | (int64_t)ivp[7] << 40;
+	sn = letoh16(*(const uint16_t *)wh->i_seq) >> IEEE80211_SEQ_SEQ_SHIFT;
+	if (pn > sta->rx_last_pn[tid]) {
+		/* ieee80211_sn_less(mpdu_sn, last_sn) */
+		if (sta->rx_last_pn[tid] != -1 &&
+		    ((sn - sta->rx_last_sn[tid]) & RTWB_SN_MASK) >
+		    (RTWB_SN_MASK + 1) / 2)
+			return 0;
+		sta->rx_last_sn[tid] = sn;
+		sta->rx_last_pn[tid] = pn;
+	}
+	return 1;
+}
+
+/*
  * rtw89_core_rx: a received packet, by type. Consumes the mbuf, which
  * holds the packet in one contiguous buffer.
  */
@@ -1041,6 +1121,11 @@ rtwb_rx(struct rtwb_softc *sc, struct rtwb_rx_desc_info *desc,
 	rtwb_rx_update_rx_status(sc, desc, &st);
 	rtwb_rx_stats_sta_rx_status(sc, desc);
 	rtwb_rx_stats(sc, desc);
+
+	if (!rtwb_rx_pn_valid(sc, desc, m)) {
+		m_freem(m);
+		return;
+	}
 
 	if (desc->long_rxdesc &&
 	    (BIT(desc->frame_type) & PPDU_FILTER_BITMAP)) {

@@ -700,13 +700,25 @@ rtwb_fw_dump_msg(struct rtwb_softc *sc, const char *kind, const uint8_t *buf,
 #ifdef RTWB_DEBUG
 	uint8_t w[4];
 	size_t i, j;
+	uint32_t hdr0;
+	int sec_key = 0;
 
 	if (!(sc->sc_ic.ic_if.if_flags & IFF_DEBUG))
 		return;
+	/* Never print keys: SEC_UPD has them in payload words 2-5. */
+	if (strcmp(kind, "h2c") == 0 && len >= H2C_HEADER_LEN + H2C_SEC_CAM_LEN) {
+		hdr0 = lemtoh32((const uint32_t *)buf);
+		sec_key = FIELD_GET(H2C_HDR_CAT, hdr0) == H2C_CAT_MAC &&
+		    FIELD_GET(H2C_HDR_CLASS, hdr0) == H2C_CL_MAC_SEC_CAM &&
+		    FIELD_GET(H2C_HDR_FUNC, hdr0) == H2C_FUNC_MAC_SEC_UPD;
+	}
 	printf("%s: %s %zu", DEVNAME(sc), kind, len);
 	for (i = 0; i < len; i += 4) {
 		for (j = 0; j < 4; j++)
 			w[j] = i + j < len ? buf[i + j] : 0;
+		if (sec_key && i >= H2C_HEADER_LEN + 8 &&
+		    i < H2C_HEADER_LEN + 24)
+			memset(w, 0, sizeof(w));
 		printf(" %08x", w[0] | w[1] << 8 | w[2] << 16 |
 		    (uint32_t)w[3] << 24);
 	}
@@ -762,6 +774,7 @@ rtwb_fw_h2c_send(struct rtwb_softc *sc, uint8_t cat, uint8_t class,
 	if (error)
 		printf("%s: failed to send H2C %u/%u/%u (%d)\n", DEVNAME(sc),
 		    cat, class, func, error);
+	explicit_bzero(buf, buflen);	/* may hold a key (SEC_UPD) */
 	free(buf, M_DEVBUF, buflen);
 	return error;
 }
@@ -1673,8 +1686,9 @@ rtwb_cam_addr_hash(uint8_t start, const uint8_t *addr)
  * rtw89_cam_fill_addr_cam_info and rtw89_cam_fill_bssid_cam_info. The
  * transmitter address is the BSSID, which is also the address of the AP
  * once it is a station (link_sta->addr), and the MAC ID is the vif's in
- * both cases. The address mask, beacon hit rules, wake-on-LAN and security
- * entries are 0 without keys, and so is the BSS color without HE.
+ * both cases. The security entries are the keys rtwb_cam.c attached; the
+ * address mask, beacon hit rules and wake-on-LAN are 0, and so is the BSS
+ * color without HE.
  */
 int
 rtwb_fw_h2c_cam(struct rtwb_softc *sc)
@@ -1715,7 +1729,22 @@ rtwb_fw_h2c_cam(struct rtwb_softc *sc)
 	    FIELD_PREP(ADDR_CAM_W8_MACID, vif->mac_id);
 	if (vif->net_type == RTW89_NET_TYPE_INFRA)
 		h2c[9] = FIELD_PREP(ADDR_CAM_W9_AID12, vif->aid & 0xfff);
-	h2c[9] |= FIELD_PREP(ADDR_CAM_W9_SEC_ENT_MODE, addr_cam->sec_ent_mode);
+	h2c[9] |= FIELD_PREP(ADDR_CAM_W9_SEC_ENT_MODE, addr_cam->sec_ent_mode) |
+	    FIELD_PREP(ADDR_CAM_W9_SEC_ENT0_KEYID, addr_cam->sec_ent_keyid[0]) |
+	    FIELD_PREP(ADDR_CAM_W9_SEC_ENT1_KEYID, addr_cam->sec_ent_keyid[1]) |
+	    FIELD_PREP(ADDR_CAM_W9_SEC_ENT2_KEYID, addr_cam->sec_ent_keyid[2]) |
+	    FIELD_PREP(ADDR_CAM_W9_SEC_ENT3_KEYID, addr_cam->sec_ent_keyid[3]) |
+	    FIELD_PREP(ADDR_CAM_W9_SEC_ENT4_KEYID, addr_cam->sec_ent_keyid[4]) |
+	    FIELD_PREP(ADDR_CAM_W9_SEC_ENT5_KEYID, addr_cam->sec_ent_keyid[5]) |
+	    FIELD_PREP(ADDR_CAM_W9_SEC_ENT6_KEYID, addr_cam->sec_ent_keyid[6]);
+	h2c[10] = FIELD_PREP(ADDR_CAM_W10_SEC_ENT_VALID, addr_cam->sec_cam_map) |
+	    FIELD_PREP(ADDR_CAM_W10_SEC_ENT0, addr_cam->sec_ent[0]) |
+	    FIELD_PREP(ADDR_CAM_W10_SEC_ENT1, addr_cam->sec_ent[1]) |
+	    FIELD_PREP(ADDR_CAM_W10_SEC_ENT2, addr_cam->sec_ent[2]);
+	h2c[11] = FIELD_PREP(ADDR_CAM_W11_SEC_ENT3, addr_cam->sec_ent[3]) |
+	    FIELD_PREP(ADDR_CAM_W11_SEC_ENT4, addr_cam->sec_ent[4]) |
+	    FIELD_PREP(ADDR_CAM_W11_SEC_ENT5, addr_cam->sec_ent[5]) |
+	    FIELD_PREP(ADDR_CAM_W11_SEC_ENT6, addr_cam->sec_ent[6]);
 
 	/* rtw89_cam_fill_bssid_cam_info: not a nontransmitted BSSID */
 	h2c[12] = FIELD_PREP(ADDR_CAM_W12_BSSID_IDX, bssid_cam->bssid_cam_idx) |
@@ -1736,6 +1765,34 @@ rtwb_fw_h2c_cam(struct rtwb_softc *sc)
 
 	return rtwb_fw_h2c_send(sc, H2C_CAT_MAC, H2C_CL_MAC_ADDR_CAM_UPDATE,
 	    H2C_FUNC_MAC_ADDR_CAM_UPD, 0, 1, h2c, sizeof(h2c));
+}
+
+/*
+ * rtw89_cam_send_sec_key_cmd with rtw89_cam_get_sec_key_cmd: write a key
+ * to its security CAM entry. 128-bit keys only, so no extended key and
+ * one command; SPP A-MSDUs are off (spp_mode 0).
+ */
+int
+rtwb_fw_h2c_sec_key(struct rtwb_softc *sc, const struct rtwb_key *key)
+{
+	uint32_t h2c[H2C_SEC_CAM_LEN / 4] = { 0 };
+	int error, i;
+
+	h2c[0] = FIELD_PREP(GENMASK(7, 0), key->sec_cam_idx) |
+	    FIELD_PREP(GENMASK(15, 8), 0) |		/* offset */
+	    FIELD_PREP(GENMASK(23, 16), RTWB_SEC_CAM_LEN);
+	h2c[1] = FIELD_PREP(GENMASK(3, 0), key->type);	/* ext_key, spp 0 */
+	for (i = 0; i < 4; i++)
+		h2c[2 + i] = key->key[4 * i] | key->key[4 * i + 1] << 8 |
+		    key->key[4 * i + 2] << 16 |
+		    (uint32_t)key->key[4 * i + 3] << 24;
+	for (i = 0; i < nitems(h2c); i++)
+		h2c[i] = htole32(h2c[i]);
+
+	error = rtwb_fw_h2c_send(sc, H2C_CAT_MAC, H2C_CL_MAC_SEC_CAM,
+	    H2C_FUNC_MAC_SEC_UPD, 1, 0, h2c, sizeof(h2c));
+	explicit_bzero(h2c, sizeof(h2c));
+	return error;
 }
 
 /*

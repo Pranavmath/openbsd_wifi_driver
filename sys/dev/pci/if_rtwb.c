@@ -144,6 +144,7 @@ rtwb_attach(struct device *parent, struct device *self, void *aux)
 	task_set(&sc->sc_conf_tx_task, rtwb_conf_tx_task, sc);
 	task_set(&sc->sc_ba_task, rtwb_ba_task, sc);
 	task_set(&sc->sc_chan_task, rtwb_chan_task, sc);
+	task_set(&sc->sc_key_task, rtwb_key_task, sc);
 
 	/* Registers live in BAR 2 (rtw89_pci_setup_mapping). */
 	memtype = pci_mapreg_type(pa->pa_pc, pa->pa_tag, PCI_MAPREG_START + 0x08);
@@ -281,7 +282,7 @@ rtwb_ifattach(struct rtwb_softc *sc)
 	    IEEE80211_C_SHSLOT | IEEE80211_C_QOS | IEEE80211_C_TX_AMPDU |
 	    IEEE80211_C_SCANALL |	/* firmware scans all channels */
 	    IEEE80211_C_SCANALLBAND |	/* in both bands at once */
-	    IEEE80211_C_PMGT;
+	    IEEE80211_C_PMGT | IEEE80211_C_RSN;
 	/* Power save on by default, as for mac80211 and iwx. */
 	ic->ic_flags |= IEEE80211_F_PMGTON;
 	IEEE80211_ADDR_COPY(ic->ic_myaddr, sc->sc_efuse.addr);
@@ -352,6 +353,8 @@ rtwb_ifattach(struct rtwb_softc *sc)
 	ic->ic_ampdu_rx_stop = rtwb_ampdu_rx_stop;
 	ic->ic_ampdu_tx_start = rtwb_ampdu_tx_start;
 	ic->ic_ampdu_tx_stop = rtwb_ampdu_tx_stop;
+	ic->ic_set_key = rtwb_set_key;
+	ic->ic_delete_key = rtwb_delete_key;
 	ieee80211_media_init(ifp, rtwb_media_change, ieee80211_media_status);
 	sc->sc_flags |= RTWB_F_ATTACHED;
 }
@@ -717,6 +720,8 @@ rtwb_stop(struct ifnet *ifp)
 	rtwb_coex_ntfy_role_info(sc, BTC_ROLE_STOP);
 	rtwb_mac_remove_vif(sc);
 	rtwb_core_stop(sc);
+	rtwb_cam_reset_keys(sc, 0, 0);
+	rtwb_cam_reset_keys(sc, 1, 0);
 	rtwb_rx_reset(sc);
 	splx(s);
 }
@@ -1027,6 +1032,8 @@ rtwb_bss_leave(struct rtwb_softc *sc, enum ieee80211_state ostate)
 			rtwb_phy_ra_recalc_agg_limit(sc);
 		}
 		rtwb_fw_h2c_set_bcn_fltr_cfg(sc, 0);
+		/* sta_info_destroy: the station's key (DISABLE_KEY) */
+		rtwb_cam_reset_keys(sc, 0, 1);
 		sta->assoc = 0;
 	}
 	if (ostate >= IEEE80211_S_ASSOC) {
@@ -1044,6 +1051,8 @@ rtwb_bss_leave(struct rtwb_softc *sc, enum ieee80211_state ostate)
 	memset(vif->bssid, 0, sizeof(vif->bssid));
 	IEEE80211_ADDR_COPY(vif->bssid_cam.bssid, vif->bssid);
 	rtwb_fw_h2c_cam(sc);
+	/* ieee80211_set_disassoc: then the vif's group keys */
+	rtwb_cam_reset_keys(sc, 1, 1);
 
 	if (ostate == IEEE80211_S_RUN) {
 		/*
@@ -1295,11 +1304,16 @@ rtwb_ba_task(void *arg)
 	for (tid = 0; tid < IEEE80211_NUM_TID; tid++) {
 		if (sc->sc_ba_start_tidmask & (1 << tid)) {
 			sc->sc_ba_start_tidmask &= ~(1 << tid);
+			/* rtw89_core_tid_rx_stats_ctrl */
+			sta->rx_pn_started |= 1 << tid;
+			sta->rx_last_pn[tid] = -1;
+			sta->rx_last_sn[tid] = RTWB_SN_MASK;
 			rtwb_fw_h2c_ba_cam(sc, 1, tid, sc->sc_ba_ssn[tid],
 			    sc->sc_ba_winsize[tid]);
 			ieee80211_addba_req_accept(ic, ni, tid);
 		} else if (sc->sc_ba_stop_tidmask & (1 << tid)) {
 			sc->sc_ba_stop_tidmask &= ~(1 << tid);
+			sta->rx_pn_started &= ~(1 << tid);
 			rtwb_fw_h2c_ba_cam(sc, 0, tid, 0, 0);
 		}
 		if (sc->sc_txba_start_tidmask & (1 << tid)) {
@@ -1476,6 +1490,8 @@ rtwb_print_link_stats(struct rtwb_softc *sc)
 	    DEVNAME(sc), ss->tx_acked, ss->tx_retry_lmt, ss->tx_life_time,
 	    ss->tx_mac_id_drop, ra->valid ? "valid" : "none", ra->mode,
 	    ra->mcs, ra->nss, ra->gi_ltf, ra->bw);
+	printf("%s: crypto: rx %u hw %u sw, tx %u hw %u sw\n", DEVNAME(sc),
+	    ss->rx_hwdec, ss->rx_swdec, ss->tx_hwenc, ss->tx_swenc);
 	/* As `iw' prints them on Linux (signal avg), and rtw89's debugfs. */
 	printf("%s: signal avg %d dBm; rtw89 RSSI %d dBm, SNR %u\n",
 	    DEVNAME(sc), -(int)(sta->avg_signal >> 10),
