@@ -448,10 +448,34 @@ that is the first on-air check of the 40/80 MHz station path too.
   4-way state, ICMP frames only leave deep power save, ARP is only
   counted by rtw89 and skipped. Stanford: connect x2, tracecheck clean,
   light bench 100/105 Mbps.
-- PMF (IEEE80211_C_MFP, protected unicast management frames decrypted
-  by the hardware with the PTK) is built but not committed: it waits
-  for the hotspot (`./t trace-linux --pmf`, then `./t boot --connect 2
-  --wpa`).
+- PMF (IEEE80211_C_MFP), on the hotspot: negotiated, connect x2 0%
+  loss, tracecheck clean. SEC_UPD equals Linux's PMF connect
+  (vm/ref/traces/linux-wpa-pmf.*, `./t connectcmp --pmf`): PTK and GTK
+  as CCMP, the IGTK as BIP_CCMP128 in address CAM entry 5, as rtw89
+  does; BIP itself is checked by net80211 in software (mac80211 too).
+  The chip leaves protected management frames to software (sw_dec
+  set), as it does for rtw89; their TX is software (hw_mgmt_tx_encrypt
+  false).
+- Found on the hotspot and fixed (both affect open networks too):
+  - rtwb_stop sent no deauth (iwx has iwx_mfp_leave; mac80211 always
+    sends one). Under PMF the AP kept its security association and met
+    every reassociation with an SA Query, then a deauth. Now a deauth
+    goes out and rtwb waits up to 500 ms until it is sent.
+  - LPS started at RUN, during the 4-way handshake; mac80211 allows it
+    only once the station is authorized and a beacon came after
+    association (ieee80211_powersave_allowed). ADDBA responses sent
+    right after the handshake were lost in LPS and the hotspot
+    re-requested every second. Now gated like mac80211 (no port check
+    without RSN: net80211 never sets ni_port_valid there). Stanford's
+    join now matches Linux's H2C count (48/48), LPS entries 10 vs 9.
+- netstat -W "ccmp decryption errors" (0-18 per run) are a net80211
+  quirk, not our BSS: ic_bss keeps IEEE80211_NODE_RXPROT after leaving
+  (cleared only at the next auth, "XXX not here!" in
+  ieee80211_proto.c), so during the next scan other BSSs' protected
+  frames are software-decrypted and fail. Runs without such frames in
+  the second scan show 0.
+- Stanford after all of it: connect 0% loss, tracecheck clean, light
+  bench 115/107 Mbps, idle RTT 60 ms (LPS, Linux 65 ms).
 
 ## Handoff (2026-12-08, after M4; harness on -current)
 
