@@ -282,7 +282,7 @@ rtwb_ifattach(struct rtwb_softc *sc)
 	    IEEE80211_C_SHSLOT | IEEE80211_C_QOS | IEEE80211_C_TX_AMPDU |
 	    IEEE80211_C_SCANALL |	/* firmware scans all channels */
 	    IEEE80211_C_SCANALLBAND |	/* in both bands at once */
-	    IEEE80211_C_PMGT | IEEE80211_C_RSN;
+	    IEEE80211_C_PMGT | IEEE80211_C_RSN | IEEE80211_C_MFP;
 	/* Power save on by default, as for mac80211 and iwx. */
 	ic->ic_flags |= IEEE80211_F_PMGTON;
 	IEEE80211_ADDR_COPY(ic->ic_myaddr, sc->sc_efuse.addr);
@@ -689,6 +689,48 @@ rtwb_init(struct ifnet *ifp)
 	return 0;
 }
 
+static void
+rtwb_leave_deauth_done(struct ieee80211com *ic, struct ieee80211_node *ni)
+{
+	struct rtwb_softc *sc = ic->ic_if.if_softc;
+
+	sc->sc_deauth_sent = 1;
+	wakeup(&sc->sc_deauth_sent);
+}
+
+/*
+ * Tell the AP we leave before the chip goes down, as mac80211 does on
+ * disconnect (a deauth, then the queue flush): wait, up to 500 ms, until
+ * the deauth and the frames before it are done with, which is when
+ * nothing holds the BSS node any more (iwx_mfp_leave). With management
+ * frame protection the deauth is protected and the AP drops its security
+ * association; without it, the AP keeps it and answers our next
+ * association with an SA Query, then a deauth.
+ */
+static void
+rtwb_leave_deauth(struct rtwb_softc *sc)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct ieee80211_node *ni = ic->ic_bss;
+
+	ic->ic_xflags |= IEEE80211_F_TX_MGMT_ONLY;	/* cleared by INIT */
+	rtwb_leave_ps_mode(sc);
+	sc->sc_deauth_sent = 0;
+	ni->ni_unref_cb = rtwb_leave_deauth_done;
+	if (IEEE80211_SEND_MGMT(ic, ni, IEEE80211_FC0_SUBTYPE_DEAUTH,
+	    IEEE80211_REASON_AUTH_LEAVE) != 0) {
+		ni->ni_unref_cb = NULL;
+		return;
+	}
+	while (!sc->sc_deauth_sent) {
+		if (tsleep_nsec(&sc->sc_deauth_sent, 0, "rtwblv",
+		    MSEC_TO_NSEC(500)) == EWOULDBLOCK) {
+			ni->ni_unref_cb = NULL;
+			break;
+		}
+	}
+}
+
 /* Bring the interface down: stop the chip (rtw89_ops_stop). */
 void
 rtwb_stop(struct ifnet *ifp)
@@ -699,6 +741,8 @@ rtwb_stop(struct ifnet *ifp)
 
 	rw_assert_wrlock(&sc->sc_ioctl_rwl);
 
+	if (ic->ic_opmode == IEEE80211_M_STA && ic->ic_state == IEEE80211_S_RUN)
+		rtwb_leave_deauth(sc);
 	ifp->if_flags &= ~IFF_RUNNING;
 	ifq_clr_oactive(&ifp->if_snd);
 	task_del(sc->sc_taskq, &sc->sc_newstate_task);
@@ -998,6 +1042,7 @@ rtwb_bss_assoc(struct rtwb_softc *sc)
 
 	/* cfg80211's connect result: the regulatory hint, from the BSS */
 	sc->sc_bss_country_done = 0;
+	sc->sc_have_beacon = 0;
 }
 
 /*
@@ -1347,7 +1392,7 @@ rtwb_recv_mgmt(struct ieee80211com *ic, struct mbuf *m,
 	const uint8_t *frm, *efrm;
 
 	if (ic->ic_opmode != IEEE80211_M_STA ||
-	    ic->ic_state != IEEE80211_S_RUN || sc->sc_bss_country_done ||
+	    ic->ic_state != IEEE80211_S_RUN ||
 	    (subtype != IEEE80211_FC0_SUBTYPE_BEACON &&
 	    subtype != IEEE80211_FC0_SUBTYPE_PROBE_RESP))
 		goto input;
@@ -1355,6 +1400,11 @@ rtwb_recv_mgmt(struct ieee80211com *ic, struct mbuf *m,
 	wh = mtod(m, const struct ieee80211_frame *);
 	if (m->m_len < sizeof(*wh) + 12 ||
 	    !IEEE80211_ADDR_EQ(wh->i_addr3, ic->ic_bss->ni_bssid))
+		goto input;
+	/* mac80211's have_beacon, which power save waits for */
+	if (subtype == IEEE80211_FC0_SUBTYPE_BEACON)
+		sc->sc_have_beacon = 1;
+	if (sc->sc_bss_country_done)
 		goto input;
 	sc->sc_bss_country_done = 1;
 

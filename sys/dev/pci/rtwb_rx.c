@@ -903,11 +903,13 @@ rtwb_rx_to_mac80211(struct rtwb_softc *sc, const struct rtwb_rx_phy_ppdu *phy,
 	 * in place: mac80211 strips the MIC (ccmp_decrypt) and checks the
 	 * packet number, and so does net80211 (ieee80211_input_hwdecrypt),
 	 * after reordering, given the MIC is gone. Frames without the
-	 * Protected bit are taken as they are, as by mac80211. Only data
-	 * frames are decrypted by the hardware.
+	 * Protected bit are taken as they are, as by mac80211. Control
+	 * frames are never protected. Protected management frames (with
+	 * management frame protection) come with sw_dec set: as for rtw89,
+	 * software decrypts them.
 	 */
 	wh = mtod(m, struct ieee80211_frame *);
-	if ((wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) == IEEE80211_FC0_TYPE_DATA &&
+	if ((wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) != IEEE80211_FC0_TYPE_CTL &&
 	    (wh->i_fc[1] & IEEE80211_FC1_PROTECTED)) {
 		if (!st->decrypted) {
 			if (ic->ic_state == IEEE80211_S_RUN &&

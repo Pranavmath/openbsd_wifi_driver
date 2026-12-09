@@ -1279,7 +1279,8 @@ struct rtwb_sar_parm {			/* struct rtw89_sar_parm */
  */
 #define RTWB_SEC_CAM_NUM	128	/* chip->scam_num */
 #define RTWB_SEC_CAM_LEN	20	/* RTW89_SEC_CAM_LEN */
-#define RTWB_NKEYS		(1 + IEEE80211_WEP_NKID)
+/* pairwise key, group keys 0-3, IGTKs 4-5: slot 1 + k_id for the last */
+#define RTWB_NKEYS		(1 + IEEE80211_GROUP_NKID)
 
 struct rtwb_key {
 	/* wanted: set by rtwb_set_key/rtwb_delete_key at IPL_NET */
@@ -1348,6 +1349,7 @@ struct rtwb_softc {
 	struct task		sc_ba_task;	/* Block Ack session changes */
 	struct task		sc_chan_task;	/* the AP's width changed */
 	struct task		sc_key_task;	/* hardware key changes */
+	int			sc_deauth_sent;	/* rtwb_leave_deauth */
 	struct rtwb_key		sc_keys[RTWB_NKEYS];
 	uint32_t		sc_sec_cam_map[RTWB_SEC_CAM_NUM / 32];
 	uint16_t		sc_ba_start_tidmask;	/* RX */
@@ -1358,6 +1360,7 @@ struct rtwb_softc {
 	uint16_t		sc_ba_winsize[IEEE80211_NUM_TID];
 	char			sc_regd_hint[3];	/* country for regd_task */
 	int			sc_bss_country_done;	/* country IE looked at */
+	int			sc_have_beacon;	/* BSS beacon since assoc */
 	void			(*sc_recv_mgmt)(struct ieee80211com *,
 				    struct mbuf *, struct ieee80211_node *,
 				    struct ieee80211_rxinfo *, int);

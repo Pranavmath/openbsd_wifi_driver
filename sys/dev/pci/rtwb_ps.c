@@ -338,6 +338,25 @@ rtwb_recalc_lps(struct rtwb_softc *sc)
 }
 
 /*
+ * Whether mac80211 has set vif->cfg.ps (ieee80211_powersave_allowed,
+ * rechecked on the first beacon and when the station is authorized):
+ * rtw89 may use LPS once a beacon of the BSS came in after association
+ * and the station is authorized, after the 4-way handshake on RSN
+ * networks.
+ */
+static int
+rtwb_ps_allowed(struct rtwb_softc *sc)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+
+	if (!sc->sc_lps_enabled || !sc->sc_have_beacon)
+		return 0;
+	/* as ieee80211_recv_addba_req: without RSN the port is open */
+	return !(ic->ic_flags & IEEE80211_F_RSNON) ||
+	    (ic->ic_bss != NULL && ic->ic_bss->ni_port_valid);
+}
+
+/*
  * rtw89_enter_lps_track: enter LPS unless the traffic of the last 100 ms
  * (stats_ps, also when called from the 2 s track_work) is at the MID
  * level or above. On the 8852B rtw89_core_bcn_track_can_lps and
@@ -349,7 +368,7 @@ rtwb_enter_lps_track(struct rtwb_softc *sc)
 {
 	const struct rtwb_traffic_stats *stats = &sc->sc_tfc_ps;
 
-	if (!sc->sc_lps_enabled || sc->sc_btc.btc_ctrl_lps)
+	if (!rtwb_ps_allowed(sc) || sc->sc_btc.btc_ctrl_lps)
 		return;
 	if (stats->tx_tfc_lv >= RTW89_TFC_MID ||
 	    stats->rx_tfc_lv >= RTW89_TFC_MID)

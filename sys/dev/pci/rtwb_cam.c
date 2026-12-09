@@ -25,7 +25,10 @@
  * it and the hardware appends the MIC; on receive the hardware leaves
  * both in place and net80211 checks the packet number. Management frames
  * are never encrypted by the hardware (hw_mgmt_tx_encrypt is false), and
- * TKIP is software only (hw_tkip_crypto is false).
+ * TKIP is software only (hw_tkip_crypto is false). With management frame
+ * protection, unicast management frames are decrypted with the pairwise
+ * key; the IGTK (BIP) goes to the chip as in rtw89, but net80211 checks
+ * the BIP of group-addressed frames in software, as mac80211 does.
  *
  * Every key is also loaded for net80211's software crypto, as mac80211
  * keeps its own copy of the keys it hands to rtw89. The hardware takes
@@ -66,13 +69,17 @@
 static int
 rtwb_cam_key_slot(const struct ieee80211_key *k)
 {
-	if (k->k_cipher != IEEE80211_CIPHER_CCMP)
-		return -1;
-	if (k->k_flags & IEEE80211_KEY_IGTK)
-		return -1;
-	if (k->k_flags & IEEE80211_KEY_GROUP)
+	switch (k->k_cipher) {
+	case IEEE80211_CIPHER_CCMP:
+		if (!(k->k_flags & IEEE80211_KEY_GROUP))
+			return 0;
 		return k->k_id < IEEE80211_WEP_NKID ? 1 + k->k_id : -1;
-	return 0;
+	case IEEE80211_CIPHER_BIP:
+		return k->k_id >= IEEE80211_WEP_NKID &&
+		    k->k_id < IEEE80211_GROUP_NKID ? 1 + k->k_id : -1;
+	default:
+		return -1;
+	}
 }
 
 /* The hardware's copy of k, if it is in the security CAM and current. */
@@ -112,7 +119,8 @@ rtwb_set_key(struct ieee80211com *ic, struct ieee80211_node *ni,
 	key = &sc->sc_keys[slot];
 	key->k = k;
 	key->gen++;
-	key->type = RTW89_SEC_KEY_TYPE_CCMP128;
+	key->type = k->k_cipher == IEEE80211_CIPHER_BIP ?
+	    RTW89_SEC_KEY_TYPE_BIP_CCMP128 : RTW89_SEC_KEY_TYPE_CCMP128;
 	key->keyidx = k->k_id;
 	memcpy(key->key, k->k_key, sizeof(key->key));
 	task_add(sc->sc_taskq, &sc->sc_key_task);
@@ -165,13 +173,24 @@ rtwb_cam_release_sec_cam(struct rtwb_softc *sc, uint8_t idx)
 
 /*
  * rtw89_cam_get_addr_cam_key_idx in RTW89_ADDR_CAM_SEC_NORMAL mode:
- * entries 0-1 take pairwise keys, 2-4 group keys (5-6 are for BIP).
+ * entries 0-1 take pairwise keys, 2-4 group keys and 5-6 BIP keys.
  */
 static int
 rtwb_cam_get_addr_cam_key_idx(const struct rtwb_addr_cam_entry *addr_cam,
-    int pairwise, uint8_t *slot)
+    const struct rtwb_key *key, int pairwise, uint8_t *slot)
 {
-	int i, first = pairwise ? 0 : 2, last = pairwise ? 1 : 4;
+	int i, first, last;
+
+	if (key->type == RTW89_SEC_KEY_TYPE_BIP_CCMP128) {
+		first = 5;
+		last = 6;
+	} else if (pairwise) {
+		first = 0;
+		last = 1;
+	} else {
+		first = 2;
+		last = 4;
+	}
 
 	for (i = first; i <= last; i++) {
 		if (!(addr_cam->sec_cam_map & (1 << i))) {
@@ -219,7 +238,7 @@ rtwb_cam_sec_key_add(struct rtwb_softc *sc, struct rtwb_key *key,
 	if ((error = rtwb_fw_h2c_sec_key(sc, key)) != 0)
 		goto release;
 
-	if ((error = rtwb_cam_get_addr_cam_key_idx(addr_cam, pairwise,
+	if ((error = rtwb_cam_get_addr_cam_key_idx(addr_cam, key, pairwise,
 	    &slot)) != 0) {
 		printf("%s: failed to get addr cam key idx\n", DEVNAME(sc));
 		goto release;
