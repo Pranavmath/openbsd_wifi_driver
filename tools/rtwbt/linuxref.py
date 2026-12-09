@@ -242,18 +242,27 @@ sleep 1
 """ + FTRACE_DUMP
 
 
-def wpa_conf(ssid, psk, pmf=False):
-    """wpa_supplicant.conf for WPA2-PSK with CCMP only; management frame
+def wpa_conf(ssid, psk, pmf=False, sae=False):
+    """wpa_supplicant.conf with CCMP only: WPA2-PSK with management frame
     protection off, or with `pmf' used if the AP can (as net80211 does
-    with IEEE80211_C_MFP), which brings in the SHA256 PSK AKM."""
+    with IEEE80211_C_MFP), which brings in the SHA256 PSK AKM; or with
+    `sae', WPA3-SAE with hash-to-element only (sae_pwe 1, as OpenBSD's
+    `wpaprotos wpa3') and PMF required."""
     def q(s):
         if '"' in s or "\n" in s:
             raise SystemExit("unsupported character in SSID or passphrase")
         return '"' + s + '"'
-    return (f"network={{\n\tssid={q(ssid)}\n\tpsk={q(psk)}\n"
-            f"\tkey_mgmt={'WPA-PSK WPA-PSK-SHA256' if pmf else 'WPA-PSK'}\n"
+    if sae:
+        akm, mfp = "SAE", 2
+    elif pmf:
+        akm, mfp = "WPA-PSK WPA-PSK-SHA256", 1
+    else:
+        akm, mfp = "WPA-PSK", 0
+    return (("sae_pwe=1\n" if sae else "") +
+            f"network={{\n\tssid={q(ssid)}\n\tpsk={q(psk)}\n"
+            f"\tkey_mgmt={akm}\n"
             "\tproto=RSN\n\tpairwise=CCMP\n\tgroup=CCMP\n"
-            f"\tieee80211w={1 if pmf else 0}\n\tscan_ssid=0\n}}\n")
+            f"\tieee80211w={mfp}\n\tscan_ssid=0\n}}\n")
 
 
 # Throughput benchmark (see bench.py): join as SCRIPT does, start the

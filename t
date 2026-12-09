@@ -38,7 +38,8 @@ def cmd_boot(args):
             scan_test(t, args.scan)
         if args.connect:
             ok = connect_test(t, args.connect,
-                              HOTSPOT if args.wpa else STANFORD)
+                              hotspot("wpa3") if args.wpa3 else
+                              hotspot("wpa2") if args.wpa else STANFORD)
         if args.shell:
             os.system(f"ssh -i {config.SSH_KEY} -p {config.TEST_SSH_PORT} "
                       "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "
@@ -145,19 +146,24 @@ def scan_test(t, cycles):
 
 
 class Network:
-    """A network the connect test joins: its SSID, whether it is WPA2-PSK
-    (the passphrase comes from config.hotspot_psk), whether only its 5 GHz
-    BSSs count, and how many pings go over it."""
+    """A network the connect test joins: its SSID, the WPA version used
+    with it (None: open; "wpa2": WPA2-PSK; "wpa3": WPA3-SAE, hash-to-
+    element only in OpenBSD; the passphrase comes from config.hotspot_psk),
+    whether only its 5 GHz BSSs count, and how many pings go over it."""
 
     def __init__(self, ssid, wpa, only_5ghz, pings):
         self.ssid, self.wpa, self.only_5ghz, self.pings = \
             ssid, wpa, only_5ghz, pings
 
 
-# The campus network (open), and the phone hotspot for WPA2: tiny traffic
-# only there, it goes over the user's data plan.
-STANFORD = Network("Stanford", wpa=False, only_5ghz=True, pings=20)
-HOTSPOT = Network(config.HOTSPOT_SSID, wpa=True, only_5ghz=False, pings=5)
+# The campus network (open), and the phone hotspot (WPA2/WPA3 transition
+# mode) for WPA2 or WPA3: tiny traffic only there, it goes over the
+# user's data plan.
+STANFORD = Network("Stanford", wpa=None, only_5ghz=True, pings=20)
+
+
+def hotspot(wpa):
+    return Network(config.HOTSPOT_SSID, wpa=wpa, only_5ghz=False, pings=5)
 
 
 def _wait(t, cond, secs):
@@ -213,8 +219,9 @@ def _put_psk(t):
 
 def _join(t, net, bss, tag, debug=True):
     """Associate with BSS and get a DHCP lease; True on success."""
-    wpa = ('wpakey "$(cat /tmp/psk)" wpaprotos wpa2 wpaakms psk ' if net.wpa
-           else "")
+    wpa = {None: "",
+           "wpa2": 'wpakey "$(cat /tmp/psk)" wpaprotos wpa2 wpaakms psk ',
+           "wpa3": 'wpakey "$(cat /tmp/psk)" wpaprotos wpa3 '}[net.wpa]
     t.sh(f"echo RTWB-STAGE connect {tag} > /dev/console; "
          f"ifconfig rtwb0 nwid {_sh_quote(net.ssid)} {wpa}bssid {bss[0]} "
          f"{'debug ' if debug else ''}up", timeout=60)
@@ -447,16 +454,17 @@ def cmd_trace_linux(args):
         script = linuxref.MONITOR_SCRIPT
     elif args.scan:
         script = linuxref.SCAN_SCRIPT
-    elif args.wpa or args.pmf:
+    elif args.wpa or args.pmf or args.wpa3:
         script = linuxref.WPA_SCRIPT
     else:
         script = linuxref.SCRIPT
-    if args.wpa or args.pmf:
+    if args.wpa or args.pmf or args.wpa3:
         img = linuxref.build_initramfs(
             script=script, bins=["/sbin/wpa_supplicant"],
             modules=linuxref.CRYPTO_MODULES,
             files={"/etc/wpa.conf": linuxref.wpa_conf(
-                config.HOTSPOT_SSID, config.hotspot_psk(), pmf=args.pmf)})
+                config.HOTSPOT_SSID, config.hotspot_psk(), pmf=args.pmf,
+                sae=args.wpa3)})
     else:
         img = linuxref.build_initramfs(script=script)
     card.to_vfio()
@@ -479,7 +487,7 @@ def cmd_tracecheck(args):
             for f in ("linux-probe.log", "linux-connect.log",
                       "linux-connect-2.log", "linux-connect-h2c.log",
                       "linux-updown.log", "linux-wpa.log",
-                      "linux-wpa-pmf.log")]
+                      "linux-wpa-pmf.log", "linux-wpa3.log")]
     # Registers rtw89 writes only on data-dependent branches the reference
     # runs never took. Each entry must cite the rtw89 code that writes it.
     allowed = {
@@ -553,8 +561,8 @@ def cmd_connectcmp(args):
     from rtwbt import connectcmp
     ref = os.path.join(config.VM, "ref", "traces")
     run = os.path.join(config.RUN, "test")
-    name = ("linux-wpa-pmf" if args.pmf else "linux-wpa" if args.wpa
-            else "linux-connect-h2c")
+    name = ("linux-wpa3" if args.wpa3 else "linux-wpa-pmf" if args.pmf
+            else "linux-wpa" if args.wpa else "linux-connect-h2c")
     connectcmp.compare(os.path.join(ref, name + ".log"),
                        os.path.join(ref, name + ".console"),
                        os.path.join(run, "qemu.log"),
@@ -608,6 +616,8 @@ def main():
     b.add_argument("--wpa", action="store_true",
                    help="with --connect: the WPA2-PSK phone hotspot instead "
                         "(5 pings; ask the user to open its hotspot screen)")
+    b.add_argument("--wpa3", action="store_true",
+                   help="as --wpa, with WPA3-SAE (hash-to-element)")
     bn = sub.add_parser("bench", help="interleaved A/B throughput, rtwb vs "
                         "Linux rtw89, measured on the host's ethernet")
     bn.add_argument("--rounds", type=int, default=1)
@@ -631,6 +641,9 @@ def main():
     tl.add_argument("--pmf", action="store_true",
                     help="as --wpa, with management frame protection if the "
                          "AP offers it")
+    tl.add_argument("--wpa3", action="store_true",
+                    help="as --wpa, with WPA3-SAE (hash-to-element, PMF "
+                         "required)")
     tl.add_argument("--scan", action="store_true",
                     help="up, scan, scan, down, up, scan, down; records H2C/C2H "
                          "contents (probe requests are transmitted)")
@@ -663,6 +676,8 @@ def main():
                     help="against `trace-linux --wpa' (for `boot --connect N --wpa')")
     nc.add_argument("--pmf", action="store_true",
                     help="against `trace-linux --pmf' (for `boot --connect N --wpa')")
+    nc.add_argument("--wpa3", action="store_true",
+                    help="against `trace-linux --wpa3' (for `boot --connect N --wpa3')")
     nc.add_argument("--verbose", action="store_true",
                     help="list the differences")
     args = p.parse_args()
