@@ -376,7 +376,8 @@ rtwb_regd_max_bw(const struct rtwb_reg_rule *rule)
  *
  * NO-IR channels (no initiating radiation, so passive scanning only) and
  * DFS channels, which are NO-IR here as well, become passive channels;
- * NO-OFDM leaves only CCK. HT needs OFDM, and VHT is for 5 GHz.
+ * NO-OFDM leaves only CCK. HT needs OFDM, VHT is for 5 GHz, and HE goes
+ * with HT.
  *
  * The rule's maximum bandwidth allows 40 MHz (HT40) and, on 5 GHz, 80 MHz
  * channels (handle_channel's NO_HT40 and NO_80MHZ flags). Which secondary
@@ -434,5 +435,8 @@ rtwb_regd_setup_channels(struct rtwb_softc *sc)
 		c->ic_xflags = 0;
 		if ((flags & IEEE80211_CHAN_VHT) && max_bw >= 80)
 			c->ic_xflags |= IEEE80211_CHANX_80MHZ;
+		/* rtw89 has HE capabilities in both bands */
+		if (flags & IEEE80211_CHAN_HT)
+			c->ic_xflags |= IEEE80211_CHANX_HE;
 	}
 }

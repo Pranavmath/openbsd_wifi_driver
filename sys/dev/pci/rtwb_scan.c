@@ -57,20 +57,41 @@
 #include <dev/pci/if_rtwbvar.h>
 
 /*
- * Header, SSID, Supported Rates, Extended Supported Rates, HT and VHT
- * Capabilities.
+ * Header, SSID, Supported Rates, Extended Supported Rates, HT, VHT and
+ * HE Capabilities (without 160 MHz MCS maps).
  */
+#define RTWB_HE_CAPS_LEN	(1 + IEEE80211_HE_CAPS_FIXED_LEN + \
+	IEEE80211_HE_MCS_NSS_80_LEN)
 #define RTWB_PROBE_REQ_MAXLEN	(sizeof(struct ieee80211_frame) + \
 	2 + IEEE80211_NWID_LEN + 2 + IEEE80211_RATE_SIZE + \
-	2 + IEEE80211_RATE_MAXSIZE + 2 + 26 + 2 + 12)
+	2 + IEEE80211_RATE_MAXSIZE + 2 + 26 + 2 + 12 + 2 + RTWB_HE_CAPS_LEN)
+
+/* ieee80211_add_hecaps with the band's HE capabilities */
+static uint8_t *
+rtwb_scan_add_hecaps(struct ieee80211com *ic, uint8_t *frm, int band)
+{
+	*frm++ = IEEE80211_ELEMID_EXTENSION;
+	*frm++ = RTWB_HE_CAPS_LEN;
+	*frm++ = IEEE80211_ELEMID_EXT_HECAPS;
+	memcpy(frm, ic->ic_he_mac_cap, IEEE80211_HE_MAC_CAPS_LEN);
+	frm += IEEE80211_HE_MAC_CAPS_LEN;
+	memcpy(frm, ic->ic_he_phy_cap, IEEE80211_HE_PHY_CAPS_LEN);
+	frm[0] = rtwb_he_phy_cap0(band);
+	frm += IEEE80211_HE_PHY_CAPS_LEN;
+	*frm++ = ic->ic_he_rxmcs_80 & 0xff;
+	*frm++ = ic->ic_he_rxmcs_80 >> 8;
+	*frm++ = ic->ic_he_txmcs_80 & 0xff;
+	*frm++ = ic->ic_he_txmcs_80 >> 8;
+	return frm;
+}
 
 /*
  * ieee80211_probereq_get with the band's elements (mac80211's
  * ieee80211_build_preq_ies): a broadcast probe request for `ssid' from
  * our address. The rates (like mac80211, none marked basic), then the
- * HT capabilities and, on 5 GHz, the VHT capabilities, as in our
- * association requests. mac80211 adds no WMM element (net80211's own
- * probe requests do). No HE capabilities: rtwb does not enable HE.
+ * HT capabilities, on 5 GHz the VHT capabilities, and the band's HE
+ * capabilities, as in our association requests. mac80211 adds no WMM
+ * element (net80211's own probe requests do).
  */
 static size_t
 rtwb_scan_probe_req(struct rtwb_softc *sc, uint8_t *buf, int band,
@@ -109,6 +130,9 @@ rtwb_scan_probe_req(struct rtwb_softc *sc, uint8_t *buf, int band,
 		frm = ieee80211_add_htcaps(frm, ic);
 	if ((ic->ic_flags & IEEE80211_F_VHTON) && band == RTW89_BAND_5G)
 		frm = ieee80211_add_vhtcaps(frm, ic);
+	if ((ic->ic_flags & (IEEE80211_F_HTON | IEEE80211_F_HEON)) ==
+	    (IEEE80211_F_HTON | IEEE80211_F_HEON))
+		frm = rtwb_scan_add_hecaps(ic, frm, band);
 	return frm - buf;
 }
 

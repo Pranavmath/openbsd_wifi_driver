@@ -1817,8 +1817,7 @@ rtwb_mac_port_cfg_rx_sync(struct rtwb_softc *sc, int en)
 
 /*
  * rtw89_mac_port_update for a station vif, unassociated (NO_LINK) or
- * associated (INFRA). The BSS has no HE color and is not a
- * nontransmitted BSSID.
+ * associated (INFRA). The BSS is not a nontransmitted BSSID.
  */
 void
 rtwb_mac_port_update(struct rtwb_softc *sc)
@@ -1895,9 +1894,9 @@ rtwb_mac_port_update(struct rtwb_softc *sc)
 	    B_AX_TBTTERLY_MASK, TBTT_ERLY_DEF);
 	rtwb_write16_mask(sc, rtwb_port_reg(sc, R_AX_TBTT_AGG_P0),
 	    B_AX_TBTT_AGG_NUM_MASK, TBTT_AGG_DEF);
-	/* bss_color: no HE BSS color */
+	/* bss_color */
 	rtwb_write32_mask(sc, vif->port >= 4 ? R_AX_PTCL_BSS_COLOR_0 + 4 :
-	    R_AX_PTCL_BSS_COLOR_0, bss_color_masks[vif->port], 0);
+	    R_AX_PTCL_BSS_COLOR_0, bss_color_masks[vif->port], vif->bss_color);
 	/* mbssid */
 	if (vif->net_type != RTW89_NET_TYPE_AP_MODE && vif->port == 0)
 		rtwb_write32_clr(sc, R_AX_MBSSID_CTRL, B_AX_P0MB_ALL_MASK);
@@ -2048,8 +2047,8 @@ rtwb_mac_remove_vif(struct rtwb_softc *sc)
 }
 
 /*
- * rtw89_vif_type_mapping for the station vif. The BSS never supports HE,
- * so trigger-based uplink stays off.
+ * rtw89_vif_type_mapping for the station vif: an HE BSS sends trigger
+ * frames (rtwb_sta_set_caps has the AP's HE).
  */
 void
 rtwb_mac_vif_type_mapping(struct rtwb_softc *sc, int assoc)
@@ -2058,7 +2057,7 @@ rtwb_mac_vif_type_mapping(struct rtwb_softc *sc, int assoc)
 
 	vif->wifi_role = RTW89_WIFI_ROLE_STATION;
 	vif->net_type = assoc ? RTW89_NET_TYPE_INFRA : RTW89_NET_TYPE_NO_LINK;
-	vif->trigger = 0;
+	vif->trigger = assoc && sc->sc_sta.he;
 	vif->self_role = RTW89_SELF_ROLE_CLIENT;
 	vif->addr_cam.sec_ent_mode = RTW89_ADDR_CAM_SEC_NORMAL;
 }
@@ -2118,7 +2117,7 @@ rtwb_mac_init_bfee(struct rtwb_softc *sc)
 	return 0;
 }
 
-/* rtw89_mac_set_csi_para_reg_ax, for a station without HE */
+/* rtw89_mac_set_csi_para_reg_ax */
 static int
 rtwb_mac_set_csi_para_reg(struct rtwb_softc *sc)
 {
@@ -2131,6 +2130,16 @@ rtwb_mac_set_csi_para_reg(struct rtwb_softc *sc)
 	if ((error = rtwb_mac_check_cmac_en(sc)) != 0)
 		return error;
 
+	if (sta->he && ((sta->he_phy_cap[3] & RTWB_HE_PHY3_SU_BEAMFORMER) ||
+	    (sta->he_phy_cap[4] & RTWB_HE_PHY4_MU_BEAMFORMER))) {
+		ldpc_en &= !!(sta->he_phy_cap[1] &
+		    RTWB_HE_PHY1_LDPC_CODING_IN_PAYLOAD);
+		stbc_en &= !!(sta->he_phy_cap[2] &
+		    RTWB_HE_PHY2_STBC_RX_UNDER_80MHZ);
+		t = sta->he_phy_cap[5] &
+		    RTWB_HE_PHY5_BFEE_NUM_SND_DIM_UNDER_80MHZ;
+		sound_dim = MIN(sound_dim, t);
+	}
 	if (sta->vht_cap & (IEEE80211_VHTCAP_MU_BEAMFORMER |
 	    IEEE80211_VHTCAP_SU_BEAMFORMER)) {
 		ldpc_en &= !!(sta->vht_cap & IEEE80211_VHTCAP_RX_LDPC);
@@ -2158,7 +2167,7 @@ rtwb_mac_set_csi_para_reg(struct rtwb_softc *sc)
 	return 0;
 }
 
-/* rtw89_mac_csi_rrsc_ax, for a station without HE */
+/* rtw89_mac_csi_rrsc_ax */
 static int
 rtwb_mac_csi_rrsc(struct rtwb_softc *sc)
 {
@@ -2169,6 +2178,10 @@ rtwb_mac_csi_rrsc(struct rtwb_softc *sc)
 	if ((error = rtwb_mac_check_cmac_en(sc)) != 0)
 		return error;
 
+	if (sta->he)
+		rrsc |= BIT(RTW89_MAC_BF_RRSC_HE_MSC0) |
+		    BIT(RTW89_MAC_BF_RRSC_HE_MSC3) |
+		    BIT(RTW89_MAC_BF_RRSC_HE_MSC5);
 	if (sta->vht)
 		rrsc |= BIT(RTW89_MAC_BF_RRSC_VHT_MSC0) |
 		    BIT(RTW89_MAC_BF_RRSC_VHT_MSC3) |

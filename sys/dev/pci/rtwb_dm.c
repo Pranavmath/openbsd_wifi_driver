@@ -1312,6 +1312,61 @@ rtwb_dm_ul_tb_info_init(struct rtwb_softc *sc)
 	    rtwb_phy_read32_mask(sc, R_BANDEDGE, B_BANDEDGE_EN);
 }
 
+/*
+ * rtw89_phy_ul_tb_assoc: at association, the TX shape to return to, and
+ * whether the band edge filter is controlled too (5 GHz at 40 MHz or
+ * more, up to the second cut).
+ */
+void
+rtwb_dm_ul_tb_assoc(struct rtwb_softc *sc)
+{
+	struct rtwb_vif *vif = &sc->sc_vif;
+
+	vif->def_tri_idx = rtwb_phy_read32_mask(sc, R_DCFO_OPT,
+	    B_TXSHAPE_TRIANGULAR_CFG);
+	vif->dyn_tb_bedge_en = sc->sc_cv <= RTWB_CHIP_CBV &&
+	    sc->sc_chan.band_type >= RTW89_BAND_5G &&
+	    sc->sc_chan.band_width >= RTW89_CHANNEL_WIDTH_40;
+}
+
+/*
+ * rtw89_phy_ul_tb_ctrl_track (rtw89_phy_ul_tb_ctrl_check,
+ * rtw89_phy_ul_tb_waveform_ctrl; no power difference control on this
+ * chip): while the AP triggers our uplink often, transmit without the
+ * TX shape filter and band edge filter, else with their defaults.
+ */
+void
+rtwb_dm_ul_tb_ctrl_track(struct rtwb_softc *sc)
+{
+	const struct rtwb_phy_ul_tb_info *ul_tb_info = &sc->sc_ul_tb;
+	const struct rtwb_vif *vif = &sc->sc_vif;
+	uint32_t tf = sc->sc_tfc.rx_tf_periodic;
+	int high, low;
+
+	if (!sc->sc_sta.assoc)
+		return;
+
+	high = tf > UL_TB_TF_CNT_L2H_TH;
+	low = !high && tf < UL_TB_TF_CNT_H2L_TH;
+
+	if (vif->dyn_tb_bedge_en) {
+		if (high)
+			rtwb_phy_write32_mask(sc, R_BANDEDGE, B_BANDEDGE_EN, 0);
+		else if (low)
+			rtwb_phy_write32_mask(sc, R_BANDEDGE, B_BANDEDGE_EN,
+			    ul_tb_info->def_if_bandedge);
+	}
+
+	if (ul_tb_info->dyn_tb_tri_en) {
+		if (high)
+			rtwb_phy_write32_mask(sc, R_DCFO_OPT,
+			    B_TXSHAPE_TRIANGULAR_CFG, 0);
+		else if (low)
+			rtwb_phy_write32_mask(sc, R_DCFO_OPT,
+			    B_TXSHAPE_TRIANGULAR_CFG, vif->def_tri_idx);
+	}
+}
+
 /* rtw8852bx_bb_cal_txpwr_ref */
 static uint32_t
 rtwb_dm_bb_cal_txpwr_ref(int16_t ref, uint16_t pwr_ofst_decrease)

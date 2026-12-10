@@ -1647,8 +1647,8 @@ rtwb_fw_h2c_role_maintain(struct rtwb_softc *sc, uint8_t upd_mode)
 
 /*
  * rtw89_fw_h2c_join_info (AX format). A station's link has the vif's MAC
- * ID; the WMM index is 0 with one vif, and the trigger and HE fields are
- * 0 without HE.
+ * ID; the WMM index is 0 with one vif, and the HE fields other than the
+ * trigger flag are 0, as in rtw89.
  */
 int
 rtwb_fw_h2c_join_info(struct rtwb_softc *sc, int dis_conn)
@@ -1659,6 +1659,7 @@ rtwb_fw_h2c_join_info(struct rtwb_softc *sc, int dis_conn)
 	w0 = FIELD_PREP(RTW89_H2C_JOININFO_W0_MACID, vif->mac_id) |
 	    FIELD_PREP(RTW89_H2C_JOININFO_W0_OP, dis_conn ? 1 : 0) |
 	    FIELD_PREP(RTW89_H2C_JOININFO_W0_BAND, vif->mac_idx) |
+	    FIELD_PREP(RTW89_H2C_JOININFO_W0_TGR, vif->trigger) |
 	    FIELD_PREP(RTW89_H2C_JOININFO_W0_PORT_ID, vif->port) |
 	    FIELD_PREP(RTW89_H2C_JOININFO_W0_NET_TYPE, vif->net_type) |
 	    FIELD_PREP(RTW89_H2C_JOININFO_W0_WIFI_ROLE, vif->wifi_role) |
@@ -1687,8 +1688,7 @@ rtwb_cam_addr_hash(uint8_t start, const uint8_t *addr)
  * transmitter address is the BSSID, which is also the address of the AP
  * once it is a station (link_sta->addr), and the MAC ID is the vif's in
  * both cases. The security entries are the keys rtwb_cam.c attached; the
- * address mask, beacon hit rules and wake-on-LAN are 0, and so is the BSS
- * color without HE.
+ * address mask, beacon hit rules and wake-on-LAN are 0.
  */
 int
 rtwb_fw_h2c_cam(struct rtwb_softc *sc)
@@ -1753,6 +1753,7 @@ rtwb_fw_h2c_cam(struct rtwb_softc *sc)
 	h2c[13] = FIELD_PREP(ADDR_CAM_W13_BSSID_VALID, bssid_cam->valid ? 1 : 0) |
 	    FIELD_PREP(ADDR_CAM_W13_BSSID_MASK, RTW89_BSSID_MATCH_ALL) |
 	    FIELD_PREP(ADDR_CAM_W13_BSSID_BB_SEL, bssid_cam->phy_idx) |
+	    FIELD_PREP(ADDR_CAM_W13_BSSID_BSS_COLOR, vif->bss_color) |
 	    FIELD_PREP(ADDR_CAM_W13_BSSID_BSSID0, bssid_cam->bssid[0]) |
 	    FIELD_PREP(ADDR_CAM_W13_BSSID_BSSID1, bssid_cam->bssid[1]);
 	h2c[14] = FIELD_PREP(ADDR_CAM_W14_BSSID_BSSID2, bssid_cam->bssid[2]) |
@@ -1862,18 +1863,83 @@ rtwb_fw_h2c_rf_ntfy_mcc(struct rtwb_softc *sc)
 	    H2C_FUNC_OUTSRC_RF_GET_MCCCH, 0, 0, h2c, sizeof(h2c));
 }
 
+/* enum rtw89_pe_duration */
+#define RTWB_PE_DURATION_0	0
+#define RTWB_PE_DURATION_8	1
+#define RTWB_PE_DURATION_16	2
+
+/*
+ * __get_sta_he_pkt_padding: the packet extension the AP needs after our
+ * HE PPDUs, per bandwidth (RTW89_CHANNEL_WIDTH_20 to _160): its nominal
+ * packet padding, or what its PPE thresholds ask for at the spatial
+ * streams we transmit.
+ */
+static void
+rtwb_fw_get_sta_he_pkt_padding(struct rtwb_softc *sc, uint8_t pads[4])
+{
+	const struct rtwb_sta *sta = &sc->sc_sta;
+	const uint8_t *ppe_thres = sta->he_ppe_thres;
+	uint8_t nss = MIN(sta->rx_nss, sc->sc_tx_nss) - 1;
+	uint8_t ru_bitmap, ppe16, ppe8, pad, idx, sh;
+	uint16_t ppe;
+	u_int n;
+	int i;
+
+	if (!(sta->he_phy_cap[6] & RTWB_HE_PHY6_PPE_THRESHOLD_PRESENT)) {
+		pad = (sta->he_phy_cap[9] &
+		    RTWB_HE_PHY9_NOMINAL_PKT_PADDING_MASK) >>
+		    RTWB_HE_PHY9_NOMINAL_PKT_PADDING_SHIFT;
+		for (i = 0; i < 4; i++)
+			pads[i] = pad;
+		return;
+	}
+
+	ru_bitmap = (ppe_thres[0] & RTWB_HE_PPE_THRES_RU_INDEX_MASK) >>
+	    RTWB_HE_PPE_THRES_RU_INDEX_SHIFT;
+	n = 7 + rtwb_hweight8(ru_bitmap) * RTWB_HE_PPE_THRES_INFO_PPET_SIZE *
+	    2 * nss;
+
+	for (i = 0; i < 4; i++) {
+		if (!(ru_bitmap & (1 << i))) {
+			pads[i] = 1;
+			continue;
+		}
+
+		idx = n >> 3;
+		sh = n & 7;
+		n += RTWB_HE_PPE_THRES_INFO_PPET_SIZE * 2;
+
+		/* Past the field the bytes are 0, as in mac80211's copy. */
+		ppe = ppe_thres[idx] | (idx + 1 < RTWB_HE_PPE_THRES_MAX_LEN ?
+		    ppe_thres[idx + 1] << 8 : 0);
+		ppe16 = (ppe >> sh) & RTWB_HE_PPE_THRES_NSS_MASK;
+		sh += RTWB_HE_PPE_THRES_INFO_PPET_SIZE;
+		ppe8 = (ppe >> sh) & RTWB_HE_PPE_THRES_NSS_MASK;
+
+		if (ppe16 != 7 && ppe8 == 7)
+			pads[i] = RTWB_PE_DURATION_16;
+		else if (ppe8 != 7)
+			pads[i] = RTWB_PE_DURATION_8;
+		else
+			pads[i] = RTWB_PE_DURATION_0;
+	}
+}
+
 /*
  * rtw89_fw_h2c_assoc_cmac_tbl (H2C_FUNC_MAC_CCTLINFO_UD) for the AP of a
- * station, at association and at disconnection. Without HE the nominal
- * packet paddings and the BSR queue size format are 0; without P2P the
- * lowest RTS retry rate is the band's lowest rate.
+ * station, at association and at disconnection. Without P2P the lowest
+ * RTS retry rate is the band's lowest rate.
  */
 int
 rtwb_fw_h2c_assoc_cmac_tbl(struct rtwb_softc *sc)
 {
 	uint32_t tbl[H2C_CMC_TBL_LEN / 4] = { 0 };
+	uint8_t pads[4] = { 0 };
 	uint16_t lowest_rate;
 	int i;
+
+	if (sc->sc_sta.he)
+		rtwb_fw_get_sta_he_pkt_padding(sc, pads);
 
 	if (sc->sc_chan.band_type == RTW89_BAND_2G)
 		lowest_rate = RTW89_HW_RATE_CCK1;
@@ -1888,11 +1954,15 @@ rtwb_fw_h2c_assoc_cmac_tbl(struct rtwb_softc *sc)
 	CMC_TBL_SET(tbl, 3, BIT(6), 0);			/* DATA_TXCNT_LMT_SEL */
 	CMC_TBL_SET(tbl, 7, BIT(17), 1);		/* ULDL: station */
 	CMC_TBL_SET(tbl, 5, GENMASK(2, 0), sc->sc_vif.port); /* MULTI_PORT_ID */
-	CMC_TBL_SET(tbl, 7, GENMASK(21, 20), 0);	/* NOMINAL_PKT_PADDING */
-	CMC_TBL_SET(tbl, 7, GENMASK(23, 22), 0);	/* NOMINAL_PKT_PADDING40 */
-	CMC_TBL_SET(tbl, 7, GENMASK(31, 30), 0);	/* NOMINAL_PKT_PADDING80 */
-	CMC_TBL_SET(tbl, 8, GENMASK(29, 28), 0);	/* NOMINAL_PKT_PADDING160 */
-	CMC_TBL_SET(tbl, 6, BIT(13), 0);		/* BSR_QUEUE_SIZE_FORMAT */
+	CMC_TBL_SET(tbl, 7, GENMASK(21, 20),		/* NOMINAL_PKT_PADDING */
+	    pads[RTW89_CHANNEL_WIDTH_20]);
+	CMC_TBL_SET(tbl, 7, GENMASK(23, 22),		/* NOMINAL_PKT_PADDING40 */
+	    pads[RTW89_CHANNEL_WIDTH_40]);
+	CMC_TBL_SET(tbl, 7, GENMASK(31, 30),		/* NOMINAL_PKT_PADDING80 */
+	    pads[RTW89_CHANNEL_WIDTH_80]);
+	CMC_TBL_SET(tbl, 8, GENMASK(29, 28),		/* NOMINAL_PKT_PADDING160 */
+	    pads[RTW89_CHANNEL_WIDTH_160]);
+	CMC_TBL_SET(tbl, 6, BIT(13), sc->sc_sta.he);	/* BSR_QUEUE_SIZE_FORMAT */
 
 	for (i = 0; i < nitems(tbl); i++)
 		tbl[i] = htole32(tbl[i]);

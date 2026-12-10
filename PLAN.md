@@ -22,9 +22,8 @@ Scope: personal laptop use only; no upstreaming. Networks that must work:
 | "Stanford" (campus) | Open, MAC registration | First target |
 | Home / phone hotspot | WPA2-PSK (CCMP) | Required, after speed work |
 
-Out of scope for now: 802.11ax (decision pending: OpenBSD 8.0's net80211
-has HE station support after all, see section 7), WPA3,
-802.1X/eduroam, Bluetooth (separate USB function), suspend/resume, AP mode.
+802.11ax (HE) and WPA3 were added later at the user's request (see
+"HE progress"). Out of scope for now: 802.1X/eduroam, Bluetooth (separate USB function), suspend/resume, AP mode.
 Any of these can be revisited later.
 
 ## 2. Hardware safety rules
@@ -491,6 +490,61 @@ WPA2 (hardware CCMP), PMF and WPA3-SAE work on the hotspot; open
 networks unchanged. Not tested on air: GTK/PTK rekeying, throughput
 under WPA2/WPA3 (the hotspot is metered).
 
+### HE progress (2026-12-09): phase 1 (association parity)
+
+The user asked for 802.11ax. net80211 (8.0 and -current) has HE station
+support: capabilities and operation parsing, IEEE80211_MODE_11AX,
+ieee80211_he_negotiate. It does not keep the AP's PPE thresholds or MU
+EDCA parameters, and has one set of HE capabilities for both bands. What
+rtwb does:
+- Capabilities: rtw89_init_he_cap's bytes for this chip (MAC `01 08 0a 10
+  60 80`, PHY `04/02 70 1e 1f 0d c0 27 0e 91 bd 00`, MCS 0-11 for 2 SS,
+  no PPE thresholds), the same as Linux's on the air. PHY byte 0 (the
+  widths) is set for the BSS's band at join; probe requests carry the
+  band's own. HE channels: every HT channel (CHANX_HE).
+- HE only with an HE AP, as mac80211: net80211 would put HE capabilities
+  in every association request on an HE channel, and Stanford's (non-HE)
+  APs refuse that with status 10. rtwb clears IEEE80211_F_HEON for the
+  join of a BSS without HE and restores it afterwards (if the media mode
+  still allows HE).
+- Station: the AP's HE PHY capabilities (160/80+80 bits cleared), the
+  MCS map intersection, the HE NSS, and the PPE thresholds parsed from
+  the association response (rtwb_recv_mgmt).
+- rtw89's HE paths: RA (HE mode, MCS 0-11 masks, 2xHE08 fixed GI/LTF, DCM,
+  ER from the second RA update on, as in rtw89), CMAC table (nominal
+  packet padding / PPE-derived padding, BSR queue size format), trigger
+  flag (join info TGR, address CAM TF_TRS), BSS color (address CAM, port
+  register, BB BSS color map with the AID), UL TB power offset at
+  association, HE beamformee (CSI parameters, RRSC), coex WL mode HE.
+- UL TB control (rtw89_phy_ul_tb_assoc / _ctrl_track) is now ported for
+  all connections, with trigger frame counting on RX (Basic and MU-BAR
+  with our AID); with few trigger frames it rewrites the default TX shape
+  (and on 5 GHz >= 40 MHz the band edge default), as Linux does.
+
+Results: hotspot (WPA2/PMF and WPA3-SAE) associates in HE; the firmware's
+RA reports HE MCS 9, 2 SS, 2xHE08, 80 MHz; 0% ping loss. Against Linux's
+HE join (connectcmp --pmf): CMAC table, join info and address CAM are
+identical in content; the RA H2C differs only by the RSSI floor mask
+(one HE 1SS MCS3 bit); the remaining differences (coex policies,
+SET_REPORT_EN, FW_OFLD 0xf/0x1f values, leave-time key map) are the
+pre-HE ones. tracecheck clean. Stanford (VHT): connects, join H2Cs as
+before; light bench 119.6/110.7 Mbps, idle RTT 68 ms. Monitor mode
+unchanged.
+
+Not ported (phase 2 or later):
+- HE HT Control in TX QoS data (rtw89_core_tx_update_he_qos_htc: HE
+  variant A-control with BSR, hardware-filled; skipped for EAPOL/ARP/DHCP
+  and when the RA report might fall back to legacy). Means editing the
+  MAC header ahead of the hardware CCMP header.
+- 2.4 GHz 40 MHz UL OFDMA disable (OM control in that HT Control field).
+- MU EDCA parameters (net80211 does not parse them; MU EDCA stays off).
+  The hotspot sends none.
+- OBSS narrow-bandwidth RU tolerance on radar channels.
+- mac80211 narrows its HE capabilities to the connection's width
+  (ieee80211_get_adjusted_he_cap); rtwb always sends 40/80.
+- The HE GI/LTF and ER of RX rates in radiotap; ifconfig's media line
+  shows MCS 0 (rtwb never updated ni_txmcs, also before HE).
+
 ## Handoff (2026-12-08, after M4; harness on -current)
 
 Start of a new session: read this file, `AGENTS.md`, and the memory
@@ -639,13 +693,11 @@ the hotspot for the register allowlist; (2) PMF (IEEE80211_C_MFP);
 (3) WPA3/SAE on the snapshot (H2E only in OpenBSD).
 
 **Next:**
-1. Decision pending with the user: 802.11ax (HE). net80211 in OpenBSD
-   8.0 has HE station support (see section 7). It would not help on
-   Stanford (Linux uses VHT there too) and needs an 11ax AP to verify,
-   e.g. the user's home router.
+1. HE phase 2 (see "HE progress"): HE HT Control/BSR in TX, then the
+   smaller items. Throughput under HE can only be measured on an
+   unmetered HE network (the user's home router).
 2. M6: install and run on the laptop's real OpenBSD.
-3. Done: M5 on the hotspot (WPA2, PMF, WPA3). The hotspot is HE, so
-   it could also verify HE if approved.
+3. Done: M5 on the hotspot (WPA2, PMF, WPA3) and HE phase 1.
 4. Low value, not planned: LED (laptops usually have none wired to the
    chip; it would mean GPIO writes for nothing visible) and cfg80211
    beacon hints (lift passive-scan flags where APs are seen; matters
@@ -663,8 +715,8 @@ in seconds, and macros only referenced through other macros are dropped).
 Add new definitions by hand until it is fixed.
 
 **Not ported yet** (Linux does these, we don't): IPS (rtw89 enters it
-only with no interface up; rtwb powers the chip off instead), LED, HE
-(decision pending, see Next), cfg80211 beacon hints. Not needed: BAR
+only with no interface up; rtwb powers the chip off instead), LED, the
+HE items listed under "HE progress", cfg80211 beacon hints. Not needed: BAR
 on TX failure (mac80211 sends one only when the driver reports
 IEEE80211_TX_STAT_AMPDU_NO_BACK, which rtw89 never does). Coex runs;
 its BT-enabled state depends on how many BT scoreboard C2Hs arrive
@@ -688,8 +740,10 @@ always claims the interrupt (fine with MSI).
   was wrong for OpenBSD 8.0: net80211 has HE station support (HE
   capabilities/operation parsing, IEEE80211_MODE_11AX, ieee80211_add_hecaps
   in probe and association requests), though no in-tree driver enables
-  it yet (qwx/qwz don't). HE in rtwb would mean the rtw89 HE paths
-  (RA, CMAC table, HE PHY settings) on top of it; not started.
+  it yet (qwx/qwz don't). rtwb now uses it (see "HE progress"); its
+  gaps (one capability set for both bands, HE capabilities sent to
+  non-HE APs, no PPE thresholds or MU EDCA kept) are handled or listed
+  there.
 - **Firmware/version coupling**: firmware H2C formats change across
   versions. Pin one firmware version and port the matching rtw89 revision.
 - **Campus MAC registration**: driver must use the efuse MAC (no

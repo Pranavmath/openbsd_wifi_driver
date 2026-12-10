@@ -258,11 +258,89 @@ out:
 }
 
 /*
- * Network interface: open networks (no crypto yet); monitor mode
- * receives only.
+ * HE PHY capabilities byte 0, the channel widths, for a band: rtw89 has
+ * a set of HE capabilities per band, net80211 only one (rtwb_bss_join
+ * sets it for the BSS's band).
+ */
+uint8_t
+rtwb_he_phy_cap0(int band)
+{
+	return band == RTW89_BAND_2G ?
+	    IEEE80211_HE_PHYCAP0_CHAN_WIDTH_40_IN_2G :
+	    IEEE80211_HE_PHYCAP0_CHAN_WIDTH_40_80_IN_5G;
+}
+
+/*
+ * rtw89_init_he_cap for a station: no 160 MHz, no PPE thresholds. As
+ * net80211 has no names for most of the bits, they are listed here.
+ */
+static void
+rtwb_init_he_cap(struct rtwb_softc *sc)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	uint8_t *mac = ic->ic_he_mac_cap, *phy = ic->ic_he_phy_cap;
+	uint16_t mcs_map = 0;
+	int i;
+
+	/* HTC_HE */
+	mac[0] = 0x01;
+	/* TF_MAC_PAD_DUR_16US */
+	mac[1] = 0x08;
+	/* ALL_ACK, BSR */
+	mac[2] = 0x02 | 0x08;
+	/* MAX_AMPDU_LEN_EXP_EXT_2 */
+	mac[3] = 0x10;
+	/* OPS, AMSDU_IN_AMPDU */
+	mac[4] = 0x20 | 0x40;
+	/* HT_VHT_TRIG_FRAME_RX */
+	mac[5] = 0x80;
+
+	phy[0] = rtwb_he_phy_cap0(RTW89_BAND_5G);
+	/* DEVICE_CLASS_A, LDPC_CODING_IN_PAYLOAD, HE_LTF_AND_GI_..._0_8US */
+	phy[1] = 0x10 | RTWB_HE_PHY1_LDPC_CODING_IN_PAYLOAD | 0x40;
+	/* NDP_4x_LTF_AND_3_2US, STBC_TX/RX_UNDER_80MHZ, DOPPLER_TX */
+	phy[2] = 0x02 | 0x04 | RTWB_HE_PHY2_STBC_RX_UNDER_80MHZ | 0x10;
+	/* DCM_MAX_CONST_RX_16_QAM, DCM_MAX_CONST_TX_16_QAM, DCM_MAX_TX_NSS_2 */
+	phy[3] = RTWB_HE_PHY3_DCM_MAX_CONST_RX_16_QAM | 0x03 | 0x04;
+	/* SU_BEAMFORMEE, BEAMFORMEE_MAX_STS_UNDER_80MHZ_4 */
+	phy[4] = 0x01 | 0x0c;
+	/* NG16_SU_FEEDBACK, NG16_MU_FEEDBACK; not on the first cut */
+	phy[5] = sc->sc_cv == RTWB_CHIP_CAV ? 0 : 0x40 | 0x80;
+	/*
+	 * CODEBOOK_SIZE_42_SU, CODEBOOK_SIZE_75_MU, TRIG_SU_BEAMFORMING_FB,
+	 * PARTIAL_BW_EXT_RANGE
+	 */
+	phy[6] = 0x01 | 0x02 | 0x04 | RTWB_HE_PHY6_PARTIAL_BW_EXT_RANGE;
+	/* POWER_BOOST_FACTOR_SUPP, HE_SU_MU_PPDU_4XLTF_AND_08_US_GI, MAX_NC_1 */
+	phy[7] = 0x02 | 0x04 | 0x08;
+	/*
+	 * HE_ER_SU_PPDU_4XLTF_AND_08_US_GI, HE_ER_SU_1XLTF_AND_08_US_GI,
+	 * DCM_MAX_RU_996
+	 */
+	phy[8] = 0x01 | 0x10 | 0x80;
+	/*
+	 * LONGER_THAN_16_SIGB_OFDM_SYM, TX/RX_1024_QAM_LESS_THAN_242_TONE_RU,
+	 * RX_FULL_BW_SU_USING_MU_WITH_COMP_SIGB, _NON_COMP_SIGB, nominal
+	 * packet padding 16 us
+	 */
+	phy[9] = 0x01 | 0x04 | 0x08 | 0x10 | 0x20 |
+	    (2 << RTWB_HE_PHY9_NOMINAL_PKT_PADDING_SHIFT);
+	phy[10] = 0;
+
+	for (i = 1; i <= IEEE80211_HE_NUM_SS; i++)
+		mcs_map |= (i <= sc->sc_rx_nss ? IEEE80211_HE_MCS_0_11 :
+		    IEEE80211_HE_MCS_SS_NOT_SUPP) <<
+		    IEEE80211_HE_MCS_FOR_SS_SHIFT(i);
+	ic->ic_he_rxmcs_80 = ic->ic_he_txmcs_80 = mcs_map;
+	ic->ic_he_rxmcs_160 = ic->ic_he_txmcs_160 = 0;
+	ic->ic_he_rxmcs_80p80 = ic->ic_he_txmcs_80p80 = 0;
+}
+
+/*
+ * Network interface; monitor mode receives only.
  *
- * The HT and VHT capabilities are rtw89's (rtw89_init_ht_cap,
- * rtw89_init_vht_cap) as far as net80211 has them, without HE, and
+ * The HT, VHT and HE capabilities are rtw89's (rtw89_init_ht_cap,
+ * rtw89_init_vht_cap, rtw89_init_he_cap) as far as net80211 has them,
  * without MCS 32 (40 MHz duplicate), which net80211 would offer as a
  * fixed media rate.
  */
@@ -325,6 +403,8 @@ rtwb_ifattach(struct rtwb_softc *sc)
 	}
 	ic->ic_vht_rx_max_lgi_mbit_s = vht_highest_bw80[sc->sc_rx_nss - 1];
 	ic->ic_vht_tx_max_lgi_mbit_s = vht_highest_bw80[sc->sc_tx_nss - 1];
+
+	rtwb_init_he_cap(sc);
 
 	ic->ic_sup_rates[IEEE80211_MODE_11A] = ieee80211_std_rateset_11a;
 	ic->ic_sup_rates[IEEE80211_MODE_11B] = ieee80211_std_rateset_11b;
@@ -880,6 +960,39 @@ rtwb_scan(struct rtwb_softc *sc)
 }
 
 /*
+ * mac80211 connects with HE only to an AP that advertises it
+ * (ieee80211_determine_chan_mode) and only then sends HE capabilities in
+ * the association request; net80211 sends them on any HE channel, and an
+ * AP without HE may refuse such a request (status 10). So for such an AP
+ * HE is off (IEEE80211_F_HEON) until the connection ends, then back on
+ * if the media mode still allows it (as ieee80211_media_change sets it).
+ */
+static void
+rtwb_bss_he_select(struct rtwb_softc *sc, struct ieee80211_node *ni)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+
+	if ((ic->ic_flags & IEEE80211_F_HEON) &&
+	    !ieee80211_node_supports_he(ni)) {
+		ic->ic_flags &= ~IEEE80211_F_HEON;
+		sc->sc_he_off = 1;
+	}
+}
+
+static void
+rtwb_bss_he_restore(struct rtwb_softc *sc)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	uint64_t mode = IFM_MODE(ic->ic_media.ifm_cur->ifm_media);
+
+	if (!sc->sc_he_off)
+		return;
+	sc->sc_he_off = 0;
+	if (mode == IFM_AUTO || mode == IFM_IEEE80211_11AX)
+		ic->ic_flags |= IEEE80211_F_HEON;
+}
+
+/*
  * Joining the chosen BSS (net80211 AUTH), what mac80211 has rtw89 do
  * before the authentication frame goes out: the channel context gets
  * the BSS channel (rtw89_set_channel; rtwb_bss_chan), the BSSID
@@ -899,6 +1012,9 @@ rtwb_bss_join(struct rtwb_softc *sc)
 
 	rtwb_bss_chan(sc, ni, 0, &chan);
 	rtwb_set_channel(sc, &chan);
+	/* the band's HE capabilities, for the association request */
+	ic->ic_he_phy_cap[0] = rtwb_he_phy_cap0(chan.band_type);
+	rtwb_bss_he_select(sc, ni);
 
 	IEEE80211_ADDR_COPY(vif->bssid, ni->ni_bssid);
 	IEEE80211_ADDR_COPY(vif->bssid_cam.bssid, vif->bssid);
@@ -914,20 +1030,51 @@ rtwb_bss_join(struct rtwb_softc *sc)
 }
 
 /*
+ * A peer's RX MCS map (VHT or HE: 2 bits per spatial stream, 3 for none)
+ * limited to what we transmit, as mac80211 intersects them
+ * (ieee80211_vht_cap_ie_to_sta_vht_cap, ieee80211_he_mcs_intersection);
+ * *nss is the number of spatial streams left.
+ */
+static uint16_t
+rtwb_mcs_map_intersect(uint16_t own_tx, uint16_t peer_rx, int *nss)
+{
+	uint16_t map = 0, own, peer;
+	int i;
+
+	*nss = 0;
+	for (i = 0; i < 8; i++) {
+		own = (own_tx >> (2 * i)) & 0x3;
+		peer = (peer_rx >> (2 * i)) & 0x3;
+		if (peer != 0x3) {
+			if (own == 0x3)
+				peer = 0x3;
+			else if (own < peer)
+				peer = own;
+		}
+		if (peer != 0x3)
+			*nss = i + 1;
+		map |= peer << (2 * i);
+	}
+	return map;
+}
+
+/*
  * The AP's capabilities as mac80211 keeps them for the station, in
  * common with ours (ieee80211_ht_cap_ie_to_sta_ht_cap,
- * ieee80211_vht_cap_ie_to_sta_vht_cap, ieee80211_sta_nss_capability),
- * for the HT and VHT net80211 negotiated. Of the VHT capabilities only
- * those rtwb reads are kept.
+ * ieee80211_vht_cap_ie_to_sta_vht_cap, ieee80211_he_cap_ie_to_sta_he_cap,
+ * ieee80211_sta_nss_capability), for the HT, VHT and HE net80211
+ * negotiated. Of the VHT capabilities only those rtwb reads are kept;
+ * the HE capabilities are the AP's own, as in mac80211, but for the
+ * 160 and 80+80 MHz widths that we lack. The AP's PPE thresholds come
+ * from the association response (rtwb_recv_mgmt).
  */
 void
 rtwb_sta_set_caps(struct rtwb_softc *sc, struct ieee80211_node *ni)
 {
 	struct ieee80211com *ic = &sc->sc_ic;
 	struct rtwb_sta *sta = &sc->sc_sta;
-	uint16_t own_tx, peer_rx;
 	uint32_t own;
-	int i, ht_nss = 0, vht_nss = 0;
+	int i, ht_nss = 0, vht_nss = 0, he_nss = 0;
 
 	sta->supp_rates = rtwb_rate_bitmap(ic, ni, 0);
 
@@ -965,23 +1112,8 @@ rtwb_sta_set_caps(struct rtwb_softc *sc, struct ieee80211_node *ni)
 			sta->vht_cap |= ni->ni_vhtcaps &
 			    IEEE80211_VHTCAP_RX_STBC_SS_MASK;
 
-		sta->vht_rx_mcs_map = 0;
-		for (i = 1; i <= IEEE80211_VHT_NUM_SS; i++) {
-			own_tx = (ic->ic_vht_txmcs >>
-			    IEEE80211_VHT_MCS_FOR_SS_SHIFT(i)) & 0x3;
-			peer_rx = (ni->ni_vht_rxmcs >>
-			    IEEE80211_VHT_MCS_FOR_SS_SHIFT(i)) & 0x3;
-			if (peer_rx != IEEE80211_VHT_MCS_SS_NOT_SUPP) {
-				if (own_tx == IEEE80211_VHT_MCS_SS_NOT_SUPP)
-					peer_rx = IEEE80211_VHT_MCS_SS_NOT_SUPP;
-				else if (own_tx < peer_rx)
-					peer_rx = own_tx;
-			}
-			if (peer_rx != IEEE80211_VHT_MCS_SS_NOT_SUPP)
-				vht_nss = i;
-			sta->vht_rx_mcs_map |=
-			    peer_rx << IEEE80211_VHT_MCS_FOR_SS_SHIFT(i);
-		}
+		sta->vht_rx_mcs_map = rtwb_mcs_map_intersect(ic->ic_vht_txmcs,
+		    ni->ni_vht_rxmcs, &vht_nss);
 		/* An all-unsupported map (AR9462) disables VHT. */
 		if (sta->vht_rx_mcs_map == 0xffff) {
 			sta->vht = 0;
@@ -989,13 +1121,30 @@ rtwb_sta_set_caps(struct rtwb_softc *sc, struct ieee80211_node *ni)
 		}
 	}
 
-	sta->rx_nss = MAX(1, MAX(ht_nss, vht_nss));
+	sta->he = (ni->ni_flags & IEEE80211_NODE_HE) != 0;
+	if (sta->he) {
+		memcpy(sta->he_phy_cap, ni->ni_he_phy_cap,
+		    sizeof(sta->he_phy_cap));
+		sta->he_phy_cap[0] &= ~(IEEE80211_HE_PHYCAP0_CHAN_WIDTH_160_IN_5G |
+		    IEEE80211_HE_PHYCAP0_CHAN_WIDTH_8080_IN_5G);
+		sta->he_rx_mcs_80 = rtwb_mcs_map_intersect(ic->ic_he_txmcs_80,
+		    ni->ni_he_rxmcs_80, &he_nss);
+	}
+
+	sta->rx_nss = MAX(1, MAX(MAX(ht_nss, vht_nss), he_nss));
 }
 
-/* rtw89_core_sta_link_assoc for the AP, without HE */
+/*
+ * rtw89_core_sta_link_assoc for the AP. As in rtw89, the first rate
+ * adaptation parameters go out before er_cap is known, so they have the
+ * extended range only from the next update. rtw89_core_get_no_ul_ofdma_htc
+ * only prepares HT Control fields rtwb does not send.
+ */
 int
 rtwb_core_sta_link_assoc(struct rtwb_softc *sc, struct ieee80211_node *ni)
 {
+	struct rtwb_sta *sta = &sc->sc_sta;
+	uint32_t he_oper;
 	int error;
 
 	if ((error = rtwb_fw_h2c_assoc_cmac_tbl(sc)) != 0 ||
@@ -1006,7 +1155,13 @@ rtwb_core_sta_link_assoc(struct rtwb_softc *sc, struct ieee80211_node *ni)
 	rtwb_phy_ra_assoc(sc);
 	rtwb_mac_bf_assoc(sc);
 	rtwb_mac_bf_monitor_calc(sc, 0);
+	/* rtw89_sta_link_can_er */
+	he_oper = ni->ni_he_oper_params[0] | ni->ni_he_oper_params[1] << 8 |
+	    ni->ni_he_oper_params[2] << 16 |
+	    (uint32_t)ni->ni_he_oper_params[3] << 24;
+	sta->er_cap = sta->he && !(he_oper & RTWB_HE_OPER_ER_SU_DISABLE);
 	rtwb_coex_ntfy_role_info(sc, BTC_ROLE_MSTS_STA_CONN_END);
+	rtwb_dm_ul_tb_assoc(sc);
 	if ((error = rtwb_fw_h2c_general_pkt(sc, ni)) != 0)
 		return error;
 	rtwb_fw_h2c_set_bcn_fltr_cfg(sc, 1);
@@ -1018,8 +1173,10 @@ rtwb_core_sta_link_assoc(struct rtwb_softc *sc, struct ieee80211_node *ni)
 /*
  * Associated (net80211 RUN): mac80211's BSS_CHANGED_ASSOC, for which
  * rtw89 sets up the station (rtw89_station_mode_sta_assoc) and the port
- * (__rtw89_ops_bss_link_assoc, where only rtw89_mac_port_update applies
- * without HE).
+ * (__rtw89_ops_bss_link_assoc). Not ported from the latter:
+ * rtw89_mac_set_he_obss_narrow_bw_ru, which on radar channels keeps us
+ * from 26-tone RUs when an overlapping BSS does not tolerate them, and
+ * rtw89_mac_set_he_tb, which is for later chips.
  */
 void
 rtwb_bss_assoc(struct rtwb_softc *sc)
@@ -1033,11 +1190,16 @@ rtwb_bss_assoc(struct rtwb_softc *sc)
 	rtwb_bss_rechan(sc);	/* as negotiated; rtwb_bss_join expected */
 	vif->aid = ni->ni_associd & 0x7ff;	/* as mac80211 keeps it */
 	vif->dtim_period = ni->ni_dtimperiod;
+	/* bss_conf->he_bss_color, from the HE Operation element */
+	vif->bss_color = sc->sc_sta.he ? ni->ni_he_oper_params[3] &
+	    (RTWB_HE_OPER_BSS_COLOR_MASK >> RTWB_HE_OPER_BSS_COLOR_SHIFT) : 0;
 
 	rtwb_mac_vif_type_mapping(sc, 1);
 	if ((error = rtwb_core_sta_link_assoc(sc, ni)) != 0)
 		printf("%s: could not set up station (%d)\n", DEVNAME(sc),
 		    error);
+	rtwb_phy_set_bss_color(sc);
+	rtwb_phy_cfg_txpwr_ul_tb_offset(sc);
 	rtwb_mac_port_update(sc);
 
 	/* cfg80211's connect result: the regulatory hint, from the BSS */
@@ -1110,6 +1272,7 @@ rtwb_bss_leave(struct rtwb_softc *sc, enum ieee80211_state ostate)
 		/* cfg80211: disconnected */
 		rtwb_regd_hint_disconnect(sc);
 	}
+	rtwb_bss_he_restore(sc);
 }
 
 /*
@@ -1137,8 +1300,10 @@ rtwb_updateslot(struct ieee80211com *ic)
 /*
  * __rtw89_conf_tx for one access category (net80211's EDCA_AC_*, which
  * is the firmware's numbering, ac_to_fw_idx): its EDCA parameters, with
- * ECW and TXOP limit in mac80211's units, and rtw89_aifsn_to_aifs. A
- * station has no MU EDCA parameters without HE.
+ * ECW and TXOP limit in mac80211's units, and rtw89_aifsn_to_aifs. The
+ * MU EDCA parameters an HE AP may give (____rtw89_conf_tx_mu_edca) are
+ * not taken: net80211 does not parse them, so the hardware keeps MU EDCA
+ * off and contends with these after trigger-based uplink too.
  */
 void
 rtwb_conf_tx_ac(struct rtwb_softc *sc, uint8_t ac, uint8_t aifsn,
@@ -1378,10 +1543,39 @@ out:
 }
 
 /*
+ * The PPE Thresholds field of the AP's HE Capabilities element (`he':
+ * after the Element ID Extension), which mac80211 keeps with the
+ * station's HE capabilities and net80211 does not
+ * (_ieee80211_he_cap_ie_to_sta_he_cap, ieee80211_he_ppe_size). Without
+ * a valid field the thresholds stay 0.
+ */
+static void
+rtwb_sta_set_he_ppe(struct rtwb_softc *sc, const uint8_t *he, u_int len)
+{
+	struct rtwb_sta *sta = &sc->sc_sta;
+	const uint8_t *phy = he + IEEE80211_HE_MAC_CAPS_LEN;
+	u_int off, n;
+
+	if (len < IEEE80211_HE_CAPS_FIXED_LEN ||
+	    !(phy[6] & RTWB_HE_PHY6_PPE_THRESHOLD_PRESENT))
+		return;
+	off = IEEE80211_HE_CAPS_FIXED_LEN + IEEE80211_HE_MCS_NSS_SIZE(phy[0]);
+	if (len <= off)
+		return;
+	n = rtwb_hweight8(he[off] & RTWB_HE_PPE_THRES_RU_INDEX_MASK) *
+	    (1 + (he[off] & RTWB_HE_PPE_THRES_NSS_MASK));
+	n = howmany(n * RTWB_HE_PPE_THRES_INFO_PPET_SIZE * 2 + 7, 8);
+	if (len < off + n || n > sizeof(sta->he_ppe_thres))
+		return;
+	memcpy(sta->he_ppe_thres, he + off, n);
+}
+
+/*
  * net80211's management frame input. When a station has connected,
  * cfg80211 passes the Country element of the BSS to the regulatory code
  * (__cfg80211_connect_result); here that is the first beacon or probe
- * response from the BSS after association.
+ * response from the BSS after association. The association response
+ * has the AP's PPE thresholds (rtwb_sta_set_he_ppe).
  */
 void
 rtwb_recv_mgmt(struct ieee80211com *ic, struct mbuf *m,
@@ -1391,15 +1585,37 @@ rtwb_recv_mgmt(struct ieee80211com *ic, struct mbuf *m,
 	const struct ieee80211_frame *wh;
 	const uint8_t *frm, *efrm;
 
-	if (ic->ic_opmode != IEEE80211_M_STA ||
-	    ic->ic_state != IEEE80211_S_RUN ||
-	    (subtype != IEEE80211_FC0_SUBTYPE_BEACON &&
-	    subtype != IEEE80211_FC0_SUBTYPE_PROBE_RESP))
+	if (ic->ic_opmode != IEEE80211_M_STA)
+		goto input;
+	wh = mtod(m, const struct ieee80211_frame *);
+	if (m->m_len < sizeof(*wh) ||
+	    !IEEE80211_ADDR_EQ(wh->i_addr3, ic->ic_bss->ni_bssid))
 		goto input;
 
-	wh = mtod(m, const struct ieee80211_frame *);
-	if (m->m_len < sizeof(*wh) + 12 ||
-	    !IEEE80211_ADDR_EQ(wh->i_addr3, ic->ic_bss->ni_bssid))
+	if (ic->ic_state == IEEE80211_S_ASSOC &&
+	    (subtype == IEEE80211_FC0_SUBTYPE_ASSOC_RESP ||
+	    subtype == IEEE80211_FC0_SUBTYPE_REASSOC_RESP)) {
+		/* Elements follow capabilities, status and AID. */
+		frm = (const uint8_t *)&wh[1] + 6;
+		efrm = mtod(m, const uint8_t *) + m->m_len;
+		memset(sc->sc_sta.he_ppe_thres, 0,
+		    sizeof(sc->sc_sta.he_ppe_thres));
+		while (frm + 2 <= efrm && frm + 2 + frm[1] <= efrm) {
+			if (frm[0] == IEEE80211_ELEMID_EXTENSION &&
+			    frm[1] >= 1 &&
+			    frm[2] == IEEE80211_ELEMID_EXT_HECAPS) {
+				rtwb_sta_set_he_ppe(sc, frm + 3, frm[1] - 1);
+				break;
+			}
+			frm += 2 + frm[1];
+		}
+		goto input;
+	}
+
+	if (ic->ic_state != IEEE80211_S_RUN ||
+	    (subtype != IEEE80211_FC0_SUBTYPE_BEACON &&
+	    subtype != IEEE80211_FC0_SUBTYPE_PROBE_RESP) ||
+	    m->m_len < sizeof(*wh) + 12)
 		goto input;
 	/* mac80211's have_beacon, which power save waits for */
 	if (subtype == IEEE80211_FC0_SUBTYPE_BEACON)
@@ -1645,6 +1861,8 @@ rtwb_traffic_stats_calc(struct rtwb_softc *sc, struct rtwb_traffic_stats *stats,
 	    stats->rx_cnt, interval);
 	stats->tx_unicast = stats->rx_unicast = 0;
 	stats->tx_cnt = stats->rx_cnt = 0;
+	stats->rx_tf_periodic = stats->rx_tf_acc;
+	stats->rx_tf_acc = 0;
 	splx(s);
 
 	return tx_lv != stats->tx_tfc_lv || rx_lv != stats->rx_tfc_lv;
@@ -1663,13 +1881,12 @@ rtwb_track_timeout(void *arg)
  * Ported so far: traffic statistics and their offload, interrupt
  * mitigation, coex WL status, BF monitor, PHY statistics, environment
  * monitor, DIG, RF calibration (DPK) tracking, rate adaptation update,
- * CFO, EDCCA, SAR. Not ported: TX path diversity (needs a one-stream
- * TX PHY capability) and antenna diversity (one-path chips); UL TB
- * control, which without HE trigger frames (no 11ax in net80211) only
- * rewrites its default band edge and TX shape; the hardware rfkill
- * switch poll; channel context and MLO tracking (no counterpart); beacon
- * tracking (a firmware feature of later versions). LPS is left before
- * the work and entered again after it if traffic allows (rtwb_ps.c).
+ * CFO, UL TB control, EDCCA, SAR. Not ported: TX path diversity (needs
+ * a one-stream TX PHY capability) and antenna diversity (one-path
+ * chips); the hardware rfkill switch poll; channel context and MLO
+ * tracking (no counterpart); beacon tracking (a firmware feature of
+ * later versions). LPS is left before the work and entered again after
+ * it if traffic allows (rtwb_ps.c).
  */
 void
 rtwb_track_task(void *arg)
@@ -1706,6 +1923,7 @@ rtwb_track_task(void *arg)
 	rtwb_rfk_dpk_track(sc);	/* rtw89_core_rfk_track */
 	rtwb_phy_ra_update(sc);
 	rtwb_dm_cfo_track(sc);
+	rtwb_dm_ul_tb_ctrl_track(sc);
 	rtwb_dm_edcca_track(sc);
 	if (rtwb_sar_track(sc))
 		rtwb_core_set_chip_txpwr(sc);

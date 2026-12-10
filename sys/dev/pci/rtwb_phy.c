@@ -615,6 +615,35 @@ rtwb_phy_set_txpwr_ul_tb_offset(struct rtwb_softc *sc, int8_t pw_ofst)
 	    pw_ofst);
 }
 
+/*
+ * rtw89_chip_cfg_txpwr_ul_tb_offset, at association: the default offset
+ * again for trigger-based uplink, which an HE AP may ask for.
+ */
+void
+rtwb_phy_cfg_txpwr_ul_tb_offset(struct rtwb_softc *sc)
+{
+	if (sc->sc_sta.he)
+		rtwb_phy_set_txpwr_ul_tb_offset(sc, 0);
+}
+
+/*
+ * rtw89_phy_set_bss_color (__rtw89_phy_set_bss_color, PHY_0), at
+ * association with an HE AP: its BSS color and our AID.
+ */
+void
+rtwb_phy_set_bss_color(struct rtwb_softc *sc)
+{
+	const struct rtwb_vif *vif = &sc->sc_vif;
+
+	if (!sc->sc_sta.he)
+		return;
+	rtwb_phy_write32_mask(sc, R_BSS_CLR_MAP_V1, B_BSS_CLR_MAP_VLD0, 1);
+	rtwb_phy_write32_mask(sc, R_BSS_CLR_MAP_V1, B_BSS_CLR_MAP_TGT,
+	    vif->bss_color);
+	rtwb_phy_write32_mask(sc, R_BSS_CLR_MAP_V1, B_BSS_CLR_MAP_STAID,
+	    vif->aid);
+}
+
 /* rtw8852bx_init_txpwr_unit (__rtw8852bx_init_txpwr_unit, PHY_0) */
 static int
 rtwb_phy_init_txpwr_unit(struct rtwb_softc *sc)
@@ -838,7 +867,7 @@ rtwb_phy_init_rf_reg(struct rtwb_softc *sc)
  * station's data frames from the rate mask and capabilities given here.
  */
 
-/* get_mcs_ra_mask: VHT MCS map to rate mask bits */
+/* get_mcs_ra_mask: VHT or HE MCS map to rate mask bits */
 static uint64_t
 rtwb_phy_get_mcs_ra_mask(uint16_t mcs_map, uint8_t highest_mcs, uint8_t gap)
 {
@@ -915,17 +944,22 @@ rtwb_phy_ra_mask_recover(uint64_t ra_mask, uint64_t ra_mask_bak)
 	return ra_mask;
 }
 
-/* rtw89_sta_has_beamformer_cap, without HE */
+/* rtw89_sta_has_beamformer_cap */
 int
 rtwb_sta_has_beamformer_cap(const struct rtwb_sta *sta)
 {
-	return (sta->vht_cap & (IEEE80211_VHTCAP_MU_BEAMFORMER |
-	    IEEE80211_VHTCAP_SU_BEAMFORMER)) != 0;
+	if (sta->vht_cap & (IEEE80211_VHTCAP_MU_BEAMFORMER |
+	    IEEE80211_VHTCAP_SU_BEAMFORMER))
+		return 1;
+	return sta->he &&
+	    ((sta->he_phy_cap[3] & RTWB_HE_PHY3_SU_BEAMFORMER) ||
+	    (sta->he_phy_cap[4] & RTWB_HE_PHY4_MU_BEAMFORMER));
 }
 
 /*
- * rtw89_phy_ra_sta_update for a station without HE or EHT. No bitrate
- * mask is ever configured (use_cfg_mask, rate_pattern), there is no P2P,
+ * rtw89_phy_ra_sta_update for a station without EHT. No bitrate mask is
+ * ever configured (use_cfg_mask, rate_pattern), so the HE GI and LTF are
+ * fixed at 2xLTF with 0.8 us GI (rtw89_phy_ra_gi_ltf); there is no P2P,
  * and the station's bandwidth is the channel's: rtwb_bss_chan chooses
  * it from what both sides support, which mac80211 keeps per station.
  */
@@ -940,6 +974,10 @@ rtwb_phy_ra_sta_update(struct rtwb_softc *sc, int csi)
 		RA_MASK_VHT_1SS_RATES, RA_MASK_VHT_2SS_RATES,
 		RA_MASK_VHT_3SS_RATES, RA_MASK_VHT_4SS_RATES
 	};
+	static const uint64_t rtwb_ra_mask_he_rates[4] = {
+		RA_MASK_HE_1SS_RATES, RA_MASK_HE_2SS_RATES,
+		RA_MASK_HE_3SS_RATES, RA_MASK_HE_4SS_RATES
+	};
 	struct rtwb_sta *sta = &sc->sc_sta;
 	struct rtwb_ra_info *ra = &sta->ra;
 	const uint64_t *high_rate_masks = rtwb_ra_mask_ht_rates;
@@ -947,12 +985,24 @@ rtwb_phy_ra_sta_update(struct rtwb_softc *sc, int csi)
 	uint8_t bw = sc->sc_chan.band_width;
 	uint64_t ra_mask = 0, ra_mask_bak, mask;
 	uint8_t mode = 0, csi_mode = RTW89_RA_RPT_MODE_LEGACY;
-	uint8_t stbc_en = 0, ldpc_en = 0;
-	int i, sgi;
+	uint8_t stbc_en = 0, ldpc_en = 0, fix_giltf = 0;
+	int i, sgi, fix_giltf_en = 0;
 
 	memset(ra, 0, sizeof(*ra));
 	/* Set the ra mask from sta's capability */
-	if (sta->vht) {
+	if (sta->he) {
+		mode |= RTW89_RA_MODE_HE;
+		csi_mode = RTW89_RA_RPT_MODE_HE;
+		/* get_he_ra_mask: MCS11, MCS9, MCS7 (no 160 MHz) */
+		ra_mask |= rtwb_phy_get_mcs_ra_mask(sta->he_rx_mcs_80, 11, 2);
+		high_rate_masks = rtwb_ra_mask_he_rates;
+		if (sta->he_phy_cap[2] & RTWB_HE_PHY2_STBC_RX_UNDER_80MHZ)
+			stbc_en = 1;
+		if (sta->he_phy_cap[1] & RTWB_HE_PHY1_LDPC_CODING_IN_PAYLOAD)
+			ldpc_en = 1;
+		fix_giltf_en = 1;
+		fix_giltf = RTW89_GILTF_2XHE08;
+	} else if (sta->vht) {
 		mode |= RTW89_RA_MODE_VHT;
 		csi_mode = RTW89_RA_RPT_MODE_VHT;
 		/* MCS9 (non-20MHz), MCS8, MCS7 */
@@ -1025,7 +1075,11 @@ rtwb_phy_ra_sta_update(struct rtwb_softc *sc, int csi)
 		break;
 	}
 
+	if (sta->he_phy_cap[3] & RTWB_HE_PHY3_DCM_MAX_CONST_RX_16_QAM)
+		ra->dcm_cap = 1;
+
 	ra->bw_cap = bw;
+	ra->er_cap = sta->er_cap;
 	ra->mode_ctrl = mode;
 	ra->macid = sta->mac_id;
 	ra->stbc_cap = stbc_en;
@@ -1033,6 +1087,10 @@ rtwb_phy_ra_sta_update(struct rtwb_softc *sc, int csi)
 	ra->ss_num = MIN(sta->rx_nss, sc->sc_tx_nss) - 1;
 	ra->en_sgi = sgi;
 	ra->ra_mask = ra_mask;
+	ra->fix_giltf_en = fix_giltf_en;
+	ra->fix_giltf = fix_giltf;
+	ra->partial_bw_er = sta->he &&
+	    (sta->he_phy_cap[6] & RTWB_HE_PHY6_PARTIAL_BW_EXT_RANGE);
 	ra->band = sc->sc_chan.band_type;
 
 	if (!csi)

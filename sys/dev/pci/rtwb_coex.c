@@ -4065,7 +4065,8 @@ rtwb_coex_ntfy_role_info(struct rtwb_softc *sc, uint8_t state)
 	if (state == BTC_ROLE_MSTS_STA_CONN_START ||
 	    state == BTC_ROLE_MSTS_STA_CONN_END ||
 	    state == BTC_ROLE_MSTS_STA_DIS_CONN) {
-		/* net80211 has no HE: BTC_WL_MODE_HE is never set. */
+		if (sta->he)
+			r->mode |= BIT(BTC_WL_MODE_HE);
 		if (sta->vht)
 			r->mode |= BIT(BTC_WL_MODE_VHT);
 		if (sta->ht)

@@ -840,13 +840,69 @@ rtwb_rx_avg_signal(struct rtwb_softc *sc, const struct rtwb_rx_status *st,
 		    val) >> 3;
 }
 
+/* HE trigger frames (struct ieee80211_trigger) */
+#define RTWB_FC0_SUBTYPE_TRIGGER	0x20
+#define RTWB_TRIGGER_COMMON_INFO_LEN	8
+#define RTWB_TRIGGER_TYPE_MASK		0xf
+#define RTWB_TRIGGER_TYPE_BASIC		0x0
+#define RTWB_TRIGGER_TYPE_MU_BAR	0x2
+#define RTWB_TF_BASIC_USER_INFO_SZ	6
+#define RTWB_TF_PAD			0xfff
+
+/*
+ * rtw89_stats_trigger_frame: count the Basic and MU-BAR trigger frames
+ * of our AP that schedule our uplink (a User Info field with our AID),
+ * for UL TB control (rtwb_dm_ul_tb_ctrl_track). The power difference
+ * part is for chips other than this one. The frame still has its FCS,
+ * which is shorter than a User Info field.
+ */
+static void
+rtwb_rx_stats_trigger_frame(struct rtwb_softc *sc, struct mbuf *m)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	const struct rtwb_vif *vif = &sc->sc_vif;
+	const struct ieee80211_frame_min *wh;
+	const uint8_t *pos, *end;
+	uint16_t aid;
+
+	if (m->m_len < sizeof(*wh) + RTWB_TRIGGER_COMMON_INFO_LEN ||
+	    vif->net_type == RTW89_NET_TYPE_NO_LINK)
+		return;
+	wh = mtod(m, const struct ieee80211_frame_min *);
+	if (!IEEE80211_ADDR_EQ(wh->i_addr2, ic->ic_bss->ni_bssid))
+		return;
+
+	pos = (const uint8_t *)&wh[1];
+	switch (pos[0] & RTWB_TRIGGER_TYPE_MASK) {
+	case RTWB_TRIGGER_TYPE_BASIC:
+	case RTWB_TRIGGER_TYPE_MU_BAR:
+		break;
+	default:
+		return;
+	}
+
+	end = mtod(m, const uint8_t *) + m->m_len;
+	for (pos += RTWB_TRIGGER_COMMON_INFO_LEN;
+	    end - pos >= RTWB_TF_BASIC_USER_INFO_SZ;
+	    pos += RTWB_TF_BASIC_USER_INFO_SZ) {
+		aid = (pos[0] | pos[1] << 8) & 0xfff;	/* AID12 */
+		if (aid == RTWB_TF_PAD)
+			break;
+		if (aid == vif->aid) {
+			sc->sc_tfc.rx_tf_acc++;
+			break;
+		}
+	}
+}
+
 /*
  * rtw89_core_rx_stats, the parts that act: count unicast data
- * (rtw89_traffic_stats_accu) and, in station mode, report the signal of
- * each beacon from our BSS to the firmware (rtw89_vif_rx_stats_iter).
- * The frame still has its FCS, as in rtw89. rtw89 reports even when no
- * PPDU status came with the beacon; the command then fails without being
- * sent (rtw89_fw_h2c_rssi_offload).
+ * (rtw89_traffic_stats_accu) and, in station mode, trigger frames
+ * (rtwb_rx_stats_trigger_frame), and report the signal of each beacon
+ * from our BSS to the firmware (rtw89_vif_rx_stats_iter). The frame
+ * still has its FCS, as in rtw89. rtw89 reports even when no PPDU status
+ * came with the beacon; the command then fails without being sent
+ * (rtw89_fw_h2c_rssi_offload).
  */
 static void
 rtwb_rx_stats_frame(struct rtwb_softc *sc, const struct rtwb_rx_phy_ppdu *phy,
@@ -857,10 +913,18 @@ rtwb_rx_stats_frame(struct rtwb_softc *sc, const struct rtwb_rx_phy_ppdu *phy,
 
 	rtwb_traffic_stats_accu(sc, m, 0);
 
-	if (phy == NULL || ic->ic_opmode != IEEE80211_M_STA ||
+	if (ic->ic_opmode != IEEE80211_M_STA ||
 	    ic->ic_state < IEEE80211_S_AUTH || m->m_len < sizeof(*wh))
 		return;
 	wh = mtod(m, const struct ieee80211_frame *);
+	if ((wh->i_fc[0] & (IEEE80211_FC0_TYPE_MASK |
+	    IEEE80211_FC0_SUBTYPE_MASK)) ==
+	    (IEEE80211_FC0_TYPE_CTL | RTWB_FC0_SUBTYPE_TRIGGER)) {
+		rtwb_rx_stats_trigger_frame(sc, m);
+		return;
+	}
+	if (phy == NULL)
+		return;
 	if ((wh->i_fc[0] & (IEEE80211_FC0_TYPE_MASK |
 	    IEEE80211_FC0_SUBTYPE_MASK)) !=
 	    (IEEE80211_FC0_TYPE_MGT | IEEE80211_FC0_SUBTYPE_BEACON) ||

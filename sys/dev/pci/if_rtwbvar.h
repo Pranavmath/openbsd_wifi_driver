@@ -405,7 +405,10 @@ struct rtwb_vif {
 	uint8_t		self_role;	/* enum rtw89_self_role */
 	uint8_t		mac_addr[ETHER_ADDR_LEN];
 	uint8_t		bssid[ETHER_ADDR_LEN];
-	uint8_t		trigger;	/* HE trigger frames; always 0 */
+	uint8_t		trigger;	/* HE trigger frames: bss_conf->he_support */
+	uint8_t		bss_color;	/* bss_conf->he_bss_color.color */
+	uint8_t		def_tri_idx;	/* UL TB TX shape at association */
+	uint8_t		dyn_tb_bedge_en; /* UL TB band edge control */
 	uint16_t	aid;		/* vif->cfg.aid */
 	uint16_t	beacon_int;	/* bss_conf->beacon_int, TU; 0: none */
 	uint8_t		dtim_period;	/* bss_conf->dtim_period */
@@ -472,6 +475,37 @@ struct rtwb_ba_cam_entry {
  * used). As in rtw89, a station's link shares the vif's MAC ID. The AP's
  * capabilities are read from net80211's ic_bss node when needed.
  */
+/*
+ * HE capability and operation bits (include/linux/ieee80211-he.h) that
+ * net80211 does not define.
+ */
+#define RTWB_HE_PHY1_LDPC_CODING_IN_PAYLOAD	0x20	/* phy_cap[1] */
+#define RTWB_HE_PHY2_STBC_RX_UNDER_80MHZ	0x08	/* phy_cap[2] */
+#define RTWB_HE_PHY3_DCM_MAX_CONST_RX_16_QAM	0x18	/* phy_cap[3] */
+#define RTWB_HE_PHY3_SU_BEAMFORMER		0x80	/* phy_cap[3] */
+#define RTWB_HE_PHY4_MU_BEAMFORMER		0x02	/* phy_cap[4] */
+#define RTWB_HE_PHY5_BFEE_NUM_SND_DIM_UNDER_80MHZ 0x07	/* phy_cap[5] */
+#define RTWB_HE_PHY6_PARTIAL_BW_EXT_RANGE	0x20	/* phy_cap[6] */
+#define RTWB_HE_PHY6_PPE_THRESHOLD_PRESENT	0x80	/* phy_cap[6] */
+#define RTWB_HE_PHY9_NOMINAL_PKT_PADDING_MASK	0xc0	/* phy_cap[9] */
+#define RTWB_HE_PHY9_NOMINAL_PKT_PADDING_SHIFT	6
+/* HE Operation parameters, as a little-endian 32-bit word */
+#define RTWB_HE_OPER_ER_SU_DISABLE		0x00010000
+#define RTWB_HE_OPER_BSS_COLOR_MASK		0x3f000000
+#define RTWB_HE_OPER_BSS_COLOR_SHIFT		24
+/* PPE Thresholds field (IEEE80211_PPE_THRES_*) */
+#define RTWB_HE_PPE_THRES_NSS_MASK		0x07
+#define RTWB_HE_PPE_THRES_RU_INDEX_MASK		0x78
+#define RTWB_HE_PPE_THRES_RU_INDEX_SHIFT	3
+#define RTWB_HE_PPE_THRES_INFO_PPET_SIZE	3
+#define RTWB_HE_PPE_THRES_MAX_LEN		25
+
+static inline u_int
+rtwb_hweight8(uint8_t v)
+{
+	return __builtin_popcount(v);
+}
+
 struct rtwb_sta {
 	int		added;		/* sta_add done (net80211 AUTH) */
 	int		assoc;		/* rtw89_assoc_link_set */
@@ -486,6 +520,11 @@ struct rtwb_sta {
 	uint8_t		ht_rx_mask[4];	/* ht_cap.mcs.rx_mask */
 	uint32_t	vht_cap;	/* vht_cap.cap, IEEE80211_VHTCAP_* */
 	uint16_t	vht_rx_mcs_map;	/* vht_cap.vht_mcs.rx_mcs_map */
+	uint8_t		he;		/* he_cap.has_he */
+	uint8_t		he_phy_cap[IEEE80211_HE_PHY_CAPS_LEN];
+	uint16_t	he_rx_mcs_80;	/* he_mcs_nss_supp.rx_mcs_80 */
+	uint8_t		he_ppe_thres[RTWB_HE_PPE_THRES_MAX_LEN];
+	uint8_t		er_cap;		/* rtw89_sta_link_can_er */
 	uint8_t		rx_nss;
 	uint16_t	supp_rates;	/* supp_rates[band] (rtwb_rate_bitmap) */
 	uint32_t	avg_rssi;	/* ewma_rssi internal value, see rtwb_rx.c */
@@ -1194,6 +1233,8 @@ struct rtwb_traffic_stats {
 	uint32_t	rx_throughput;
 	uint8_t		tx_tfc_lv;	/* RTW89_TFC_* */
 	uint8_t		rx_tfc_lv;
+	uint32_t	rx_tf_acc;	/* trigger frames for us, this period */
+	uint32_t	rx_tf_periodic;	/* and in the last one */
 };
 
 struct rtwb_stats {
@@ -1361,6 +1402,7 @@ struct rtwb_softc {
 	char			sc_regd_hint[3];	/* country for regd_task */
 	int			sc_bss_country_done;	/* country IE looked at */
 	int			sc_have_beacon;	/* BSS beacon since assoc */
+	int			sc_he_off;	/* HEON cleared for a non-HE BSS */
 	void			(*sc_recv_mgmt)(struct ieee80211com *,
 				    struct mbuf *, struct ieee80211_node *,
 				    struct ieee80211_rxinfo *, int);
@@ -1698,6 +1740,7 @@ void	rtwb_start(struct ifnet *);
 void	rtwb_tx_resume(struct rtwb_softc *);
 
 /* if_rtwb.c */
+uint8_t	rtwb_he_phy_cap0(int);
 void	rtwb_query_rxdesc(struct rtwb_rx_desc_info *, const uint8_t *,
 	    uint32_t);
 void	rtwb_rx(struct rtwb_softc *, struct rtwb_rx_desc_info *,
@@ -1776,6 +1819,8 @@ int	rtwb_phy_write_rf_v1(struct rtwb_softc *, int, uint32_t, uint32_t,
 int	rtwb_phy_init_bb_reg(struct rtwb_softc *);
 int	rtwb_phy_init_rf_reg(struct rtwb_softc *);
 int	rtwb_phy_init_rf_nctl(struct rtwb_softc *);
+void	rtwb_phy_cfg_txpwr_ul_tb_offset(struct rtwb_softc *);
+void	rtwb_phy_set_bss_color(struct rtwb_softc *);
 int	rtwb_sta_has_beamformer_cap(const struct rtwb_sta *);
 void	rtwb_phy_ra_assoc(struct rtwb_softc *);
 void	rtwb_phy_ra_update(struct rtwb_softc *);
@@ -1810,6 +1855,8 @@ void	rtwb_rfk_dpk_track(struct rtwb_softc *);
 void	rtwb_dm_cfo_parse(struct rtwb_softc *, int16_t, uint8_t);
 void	rtwb_dm_cfo_track(struct rtwb_softc *);
 void	rtwb_dm_edcca_track(struct rtwb_softc *);
+void	rtwb_dm_ul_tb_assoc(struct rtwb_softc *);
+void	rtwb_dm_ul_tb_ctrl_track(struct rtwb_softc *);
 void	rtwb_dm_cfo_timeout(void *);
 void	rtwb_dm_cfo_track_task(void *);
 void	rtwb_dm_config_edcca(struct rtwb_softc *, int);
