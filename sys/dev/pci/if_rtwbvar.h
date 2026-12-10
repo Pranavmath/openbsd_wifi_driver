@@ -1367,6 +1367,8 @@ struct rtwb_softc {
 #define RTWB_F_FW_RDY		0x0004	/* firmware running */
 #define RTWB_F_RUNNING		0x0008	/* core started (RTW89_FLAG_RUNNING) */
 #define RTWB_F_ATTACHED		0x0010	/* network interface attached */
+#define RTWB_F_SUSPENDED	0x0020	/* between DVACT_QUIESCE and _WAKEUP */
+#define RTWB_F_PCI_SUSPENDED	0x0040	/* rtwb_pci_suspend ran, no resume yet */
 
 	/* Interrupt masks and state (struct rtw89_pci). */
 	uint32_t		sc_halt_c2h_intrs;

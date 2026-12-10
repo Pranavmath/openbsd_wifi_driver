@@ -286,6 +286,8 @@ rtwb_activate(struct device *self, int act)
 		s = splnet();
 		if (ifp->if_flags & IFF_RUNNING)
 			rtwb_stop(ifp);
+		/* Until WAKEUP, `ifconfig up' only sets IFF_UP. */
+		sc->sc_flags |= RTWB_F_SUSPENDED;
 		splx(s);
 		rw_exit_write(&sc->sc_ioctl_rwl);
 		/* Tasks that run from now on find the interface down. */
@@ -293,13 +295,24 @@ rtwb_activate(struct device *self, int act)
 		break;
 	case DVACT_SUSPEND:
 		rtwb_pci_suspend(sc);
+		sc->sc_flags |= RTWB_F_PCI_SUSPENDED;
 		break;
 	case DVACT_RESUME:
 		rtwb_pci_resume(sc);
+		sc->sc_flags &= ~RTWB_F_PCI_SUSPENDED;
 		break;
 	case DVACT_WAKEUP:
 		rw_enter_write(&sc->sc_ioctl_rwl);
 		s = splnet();
+		/*
+		 * If a device after us failed to suspend, the kernel skips
+		 * RESUME but still sends WAKEUP.
+		 */
+		if (sc->sc_flags & RTWB_F_PCI_SUSPENDED) {
+			rtwb_pci_resume(sc);
+			sc->sc_flags &= ~RTWB_F_PCI_SUSPENDED;
+		}
+		sc->sc_flags &= ~RTWB_F_SUSPENDED;
 		if ((ifp->if_flags & (IFF_UP | IFF_RUNNING)) == IFF_UP &&
 		    (error = rtwb_init(ifp)) != 0)
 			printf("%s: could not start after resume (%d)\n",
@@ -782,6 +795,10 @@ rtwb_init(struct ifnet *ifp)
 	int error;
 
 	rw_assert_wrlock(&sc->sc_ioctl_rwl);
+
+	/* Suspending: rtwb_activate starts the interface at WAKEUP. */
+	if (sc->sc_flags & RTWB_F_SUSPENDED)
+		return 0;
 
 	if ((error = rtwb_core_start(sc)) != 0) {
 		printf("%s: could not start (%d)\n", DEVNAME(sc), error);

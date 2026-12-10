@@ -345,12 +345,20 @@ fail:
 
 /*
  * PCIe configuration space, byte access (rtw89_pci_{read,write}_config_byte).
+ * rtw89's registers here are in the extended space, which the host
+ * bridge reaches only through ECAM; refuse offsets beyond what this
+ * device's config space access covers, as the legacy access mechanism
+ * would alias them onto another function. pci_conf_write writes whole
+ * dwords, so a byte write is a read-modify-write of its dword; it is
+ * skipped when the device does not answer the read.
  */
 static int
 rtwb_pci_cfg_read8(struct rtwb_softc *sc, int off, uint8_t *val)
 {
 	pcireg_t v;
 
+	if (off >= pci_conf_size(sc->sc_pc, sc->sc_tag))
+		return EINVAL;
 	v = pci_conf_read(sc->sc_pc, sc->sc_tag, off & ~3);
 	if (v == 0xffffffff)
 		return EIO;
@@ -358,15 +366,20 @@ rtwb_pci_cfg_read8(struct rtwb_softc *sc, int off, uint8_t *val)
 	return 0;
 }
 
-static void
+static int
 rtwb_pci_cfg_write8(struct rtwb_softc *sc, int off, uint8_t val)
 {
 	pcireg_t v;
 	int shift = (off & 3) * 8;
 
+	if (off >= pci_conf_size(sc->sc_pc, sc->sc_tag))
+		return EINVAL;
 	v = pci_conf_read(sc->sc_pc, sc->sc_tag, off & ~3);
+	if (v == 0xffffffff)
+		return EIO;
 	v = (v & ~(0xffU << shift)) | ((pcireg_t)val << shift);
 	pci_conf_write(sc->sc_pc, sc->sc_tag, off & ~3, v);
+	return 0;
 }
 
 /*
@@ -859,10 +872,12 @@ rtwb_pci_resume(struct rtwb_softc *sc)
 	 * rtw89_pci_l2_hci_ldo: "Hardware need write the reg twice to
 	 * ensure the setting work".
 	 */
-	rtwb_pci_cfg_write8(sc, RTW89_PCIE_RST_MSTATE,
-	    RTW89_PCIE_BIT_CFG_RST_MSTATE);
-	rtwb_pci_cfg_write8(sc, RTW89_PCIE_RST_MSTATE,
-	    RTW89_PCIE_BIT_CFG_RST_MSTATE);
+	if (rtwb_pci_cfg_write8(sc, RTW89_PCIE_RST_MSTATE,
+	    RTW89_PCIE_BIT_CFG_RST_MSTATE) != 0 ||
+	    rtwb_pci_cfg_write8(sc, RTW89_PCIE_RST_MSTATE,
+	    RTW89_PCIE_BIT_CFG_RST_MSTATE) != 0)
+		printf("%s: could not reset the PCIe master state\n",
+		    DEVNAME(sc));
 }
 
 /*
