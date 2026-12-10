@@ -301,3 +301,100 @@ def run(ip):
         results.append(ph)
         time.sleep(2)
     return Result(idle, results)
+
+
+# The phone hotspot: the host can't reach a guest behind it, so the guest
+# makes the connections, to a public speed test server over HTTPS (with
+# `openssl s_client', in both guests' base systems or initramfs). The
+# traffic crosses the air and then the phone's cellular link, which is
+# likely the slower one: this checks for gross problems and gives HE
+# traffic, it is not a fine WiFi A/B. The amounts are small, since the
+# traffic is on the user's data plan; an empty download first measures
+# connection setup, which is subtracted.
+HOTSPOT_SERVER = "speed.cloudflare.com"
+HOTSPOT_DOWN = 20_000_000
+HOTSPOT_UP = 10_000_000
+HOTSPOT_TIMEOUT = 100     # seconds per transfer
+
+
+def hotspot_script(ip):
+    """POSIX sh (OpenBSD ksh, busybox ash) that writes the three requests
+    to /tmp, then for each prints `RTWB-XFER <name>', the `time' output,
+    the bytes received and the server's count of bytes uploaded (all on
+    stdout). IP is the server's address, resolved on the host."""
+    h = HOTSPOT_SERVER
+    hdr = f"Host: {h}\\r\\nConnection: close\\r\\n"
+    lines = [
+        f"printf 'GET /__down?bytes=0 HTTP/1.1\\r\\n{hdr}\\r\\n' > /tmp/req.setup",
+        f"printf 'GET /__down?bytes={HOTSPOT_DOWN} HTTP/1.1\\r\\n{hdr}\\r\\n' "
+        "> /tmp/req.down",
+        f"printf 'POST /__up HTTP/1.1\\r\\n{hdr}Content-Type: "
+        f"application/octet-stream\\r\\nContent-Length: {HOTSPOT_UP}"
+        "\\r\\n\\r\\n' > /tmp/req.up",
+        f"dd if=/dev/zero bs=10000 count={HOTSPOT_UP // 10000} 2>/dev/null "
+        ">> /tmp/req.up",
+        "for n in setup down up; do",
+        "\techo RTWB-XFER $n",
+        f"\ttime sh -c \"timeout {HOTSPOT_TIMEOUT} openssl s_client -quiet "
+        f"-connect {ip}:443 -servername {h} < /tmp/req.$n > /tmp/resp "
+        "2>/dev/null\"",
+        "\twc -c < /tmp/resp",
+        "\tgrep -ai '^cf-meta-upload-bytes:' /tmp/resp",
+        "done 2>&1",
+        "rm -f /tmp/req.setup /tmp/req.down /tmp/req.up /tmp/resp",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def hotspot_parse(out):
+    """{name: (bytes received, bytes the server says it received,
+    seconds)} from hotspot_script's output."""
+    res = {}
+    name = None
+    for line in out.splitlines():
+        m = re.search(r"RTWB-XFER (\w+)", line)
+        if m:
+            name = m[1]
+            res[name] = [0, 0, None]
+            continue
+        if name is None:
+            continue
+        if re.fullmatch(r"\s*\d+\s*", line):
+            res[name][0] = int(line)
+            continue
+        m = re.match(r"cf-meta-upload-bytes:\s*(\d+)", line, re.I)
+        if m:
+            res[name][1] = int(m[1])
+            continue
+        # ksh: "    0m01.23s real ..."; busybox: "real\t0m 1.23s"
+        m = (re.search(r"(?:(\d+)m\s*)?([\d.]+)s real", line) or
+             re.search(r"real\s+(?:(\d+)m\s*)?([\d.]+)s", line))
+        if m:
+            res[name][2] = float(m[1] or 0) * 60 + float(m[2])
+    return {k: tuple(v) for k, v in res.items() if v[2] is not None}
+
+
+def hotspot_summary(res):
+    """Lines of Mbps for the download and upload, setup subtracted."""
+    setup = res.get("setup", (0, 0, 0.0))[2]
+    lines = [f"connection setup {setup:.2f} s"]
+    for name, size in (("down", HOTSPOT_DOWN), ("up", HOTSPOT_UP)):
+        if name not in res:
+            lines.append(f"{name}: no result")
+            continue
+        got, sent, secs = res[name]
+        n = got if name == "down" else sent
+        ok = "" if n >= size else f" (INCOMPLETE: {n} of {size} bytes)"
+        lines.append(f"{name}: {size / 1e6:.0f} MB in {secs:.2f} s, "
+                     f"{min(n, size) * 8 / max(secs - setup, 0.01) / 1e6:.1f} Mbps{ok}")
+    return lines
+
+
+def hotspot_mbps(res, name):
+    """The Mbps hotspot_summary shows, or None."""
+    if name not in res or "setup" not in res:
+        return None
+    got, sent, secs = res[name]
+    size = HOTSPOT_DOWN if name == "down" else HOTSPOT_UP
+    n = got if name == "down" else sent
+    return min(n, size) * 8 / max(secs - res["setup"][2], 0.01) / 1e6

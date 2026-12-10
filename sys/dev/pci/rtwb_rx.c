@@ -872,6 +872,7 @@ rtwb_rx_stats_trigger_frame(struct rtwb_softc *sc, struct mbuf *m)
 	if (!IEEE80211_ADDR_EQ(wh->i_addr2, ic->ic_bss->ni_bssid))
 		return;
 
+	sc->sc_stats.rx_tf_bss++;
 	pos = (const uint8_t *)&wh[1];
 	switch (pos[0] & RTWB_TRIGGER_TYPE_MASK) {
 	case RTWB_TRIGGER_TYPE_BASIC:
@@ -890,6 +891,7 @@ rtwb_rx_stats_trigger_frame(struct rtwb_softc *sc, struct mbuf *m)
 			break;
 		if (aid == vif->aid) {
 			sc->sc_tfc.rx_tf_acc++;
+			sc->sc_stats.rx_tf_us++;
 			break;
 		}
 	}
@@ -1096,7 +1098,11 @@ rtwb_rx_stats(struct rtwb_softc *sc, const struct rtwb_rx_desc_info *desc)
 	}
 	nss = FIELD_GET(DATA_RATE_VHT_HE_NSS_MASK, desc->data_rate);
 	mcs = FIELD_GET(DATA_RATE_VHT_HE_IDX_MASK, desc->data_rate);
-	if (nss < 2 && mcs < 12)
+	if (nss >= 2)
+		return;
+	if (mode == DATA_RATE_MODE_HE && mcs < nitems(ss->rx_he[0]))
+		ss->rx_he[nss][mcs]++;
+	else if (mode == DATA_RATE_MODE_VHT && mcs < nitems(ss->rx_vht[0]))
 		ss->rx_vht[nss][mcs]++;
 }
 

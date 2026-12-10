@@ -1742,9 +1742,17 @@ rtwb_print_link_stats(struct rtwb_softc *sc)
 	    ss->rx_legacy, ss->rx_ht, ss->rx_sgi);
 	for (nss = 0; nss < 2; nss++) {
 		printf(" %dSS:", nss + 1);
-		for (i = 0; i < 10; i++)
+		for (i = 0; i < nitems(ss->rx_vht[0]); i++)
 			printf(" %u", ss->rx_vht[nss][i]);
 	}
+	printf("; HE");
+	for (nss = 0; nss < 2; nss++) {
+		printf(" %dSS:", nss + 1);
+		for (i = 0; i < nitems(ss->rx_he[0]); i++)
+			printf(" %u", ss->rx_he[nss][i]);
+	}
+	printf("\n%s: rx trigger frames: %u from the BSS, %u for us",
+	    DEVNAME(sc), ss->rx_tf_bss, ss->rx_tf_us);
 	printf("\n%s: rx MPDUs/PPDU 1,2,4,..,64+:", DEVNAME(sc));
 	for (i = 0; i < nitems(ss->rx_ampdu_hist); i++)
 		printf(" %u", ss->rx_ampdu_hist[i]);

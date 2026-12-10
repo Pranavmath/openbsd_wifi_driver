@@ -391,9 +391,91 @@ def bench_linux(verbose=False):
     return res
 
 
+def _hotspot_ip():
+    """The speed test server's IPv4 address, resolved on the host."""
+    import socket
+    return socket.getaddrinfo(bench.HOTSPOT_SERVER, 443, socket.AF_INET)[0][4][0]
+
+
+def hotspot_bench_obsd(verbose=False, debug=False):
+    """bench.hotspot_script on OpenBSD/rtwb over the WPA2 hotspot; the
+    parsed transfers, or None."""
+    net = hotspot("wpa2")
+    script = bench.hotspot_script(_hotspot_ip())
+    with testvm.TestVM(echo=verbose) as t:
+        if t.panicked:
+            print(f"KERNEL PANIC; see {t.vm.path('serial.log')}")
+            return None
+        _put_psk(t)
+        bss = _pick_bss(t, net)
+        if bss is None or not _join(t, net, bss, "bench", debug=debug):
+            return None
+        t.sh("rm -f /tmp/psk; cat > /tmp/hs.sh", input=script.encode())
+        t.sh("gw=$(route -T 1 -n show -inet | awk '$1 == \"default\" {print $2}'); "
+             "ping -V 1 -c 3 -w 2 $gw | tail -2", check=False, timeout=30)
+        r = t.sh("route -T 1 exec sh /tmp/hs.sh", capture=True, check=False,
+                 timeout=300)
+        out = r.stdout.decode(errors="replace")
+        t.sh("ifconfig rtwb0 | grep media; netstat -W rtwb0 | "
+             "grep -iE 'ccmp|replay' || true", timeout=30)
+        t.sh("ifconfig rtwb0 down -nwid -wpakey", timeout=30)
+        time.sleep(1)
+    log = open(t.vm.path("serial.log"), errors="replace").read()
+    i = log.rfind("rtwb0: rx data:")
+    for l in log[max(i, 0):].splitlines():
+        if re.match(r"rtwb0: (rx data|rx trigger|rx MPDUs|tx: |crypto: |"
+                    r"signal avg)", l):
+            print("   " + l.strip())
+    return bench.hotspot_parse(out)
+
+
+def hotspot_bench_linux(verbose=False):
+    """bench.hotspot_script on Linux/rtw89 over the WPA2 hotspot."""
+    script = linuxref.hotspot_bench_script(bench.hotspot_script(_hotspot_ip()))
+    img = linuxref.build_initramfs(
+        script=script, bins=["/sbin/wpa_supplicant", "/usr/bin/openssl"],
+        modules=linuxref.CRYPTO_MODULES,
+        files={"/etc/wpa.conf": linuxref.wpa_conf(
+            config.HOTSPOT_SSID, config.hotspot_psk())})
+    card.to_vfio()
+    with Qemu("linuxref", kernel="/boot/vmlinuz-lts", initrd=img,
+              append="console=ttyS0 loglevel=7", mem=1024, smp=2,
+              vfio=config.WIFI_PCI, echo=verbose) as vm:
+        con = vm.start()
+        con.expect(["RTWB-LINUX-DONE", "Kernel panic"], timeout=400)
+        vm.wait(30)
+    log = open(vm.path("serial.log"), errors="replace").read()
+    for l in log.splitlines():
+        if re.search(r"tx bitrate|rx bitrate|signal avg|tx retries|tx failed|"
+                     r"RTWB-BENCH failed", l):
+            print("   " + l.strip())
+    i, j = log.find("RTWB-HOTSPOT-BEGIN"), log.find("RTWB-HOTSPOT-END")
+    return bench.hotspot_parse(log[i:j]) if 0 <= i < j else None
+
+
+def cmd_bench_hotspot(args):
+    """Small guest-initiated HTTPS transfers over the phone hotspot (see
+    bench.hotspot_script); about 30 MB per run of each driver."""
+    sides = {"obsd": hotspot_bench_obsd, "linux": hotspot_bench_linux}
+    order = [s for s in ("obsd", "linux") if args.only in (None, s)]
+    for rnd in range(1, args.rounds + 1):
+        for side in order:
+            print(f"== round {rnd}: {side} (hotspot)")
+            res = (sides[side](args.verbose, args.debug) if side == "obsd"
+                   else sides[side](args.verbose))
+            if not res:
+                print("   run FAILED")
+                continue
+            for l in bench.hotspot_summary(res):
+                print(f"   {l}")
+    return 0
+
+
 def cmd_bench(args):
     """Interleaved A/B throughput: OpenBSD/rtwb and Linux/rtw89, same card,
     same access point, same host-side measurement."""
+    if args.hotspot:
+        return cmd_bench_hotspot(args)
     sides = {"obsd": bench_obsd, "linux": bench_linux}
     bench.PHASES = bench.FULL if args.full else bench.LIGHT
     total = 0
@@ -626,6 +708,12 @@ def main():
     bn.add_argument("--full", action="store_true",
                     help="also 4 parallel streams each way (twice the traffic)")
     bn.add_argument("--only", choices=["obsd", "linux"])
+    bn.add_argument("--debug", action="store_true",
+                    help="with --hotspot: rtwb's debug output on the console")
+    bn.add_argument("--hotspot", action="store_true",
+                    help="the WPA2 phone hotspot instead: small guest-initiated "
+                         "transfers to a public speed test server (~30 MB "
+                         "per driver; it is the user's data plan)")
     tl = sub.add_parser("trace-linux", help="record Linux rtw89 reference trace")
     tl.add_argument("--no-trace", action="store_true")
     tl.add_argument("--probe-only", action="store_true",

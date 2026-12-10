@@ -1257,11 +1257,15 @@ struct rtwb_stats {
 	uint32_t	c2h_drop;	/* received while not running */
 	/*
 	 * Link statistics (rtw89 keeps similar ones for debugfs): data
-	 * frames addressed to us by rate (VHT/HE MCS of 1 or 2 streams,
-	 * HT, legacy), short GI, and MPDUs per received PPDU (log2 bins:
-	 * 1, 2-3, 4-7, ..., 64 and more).
+	 * frames addressed to us by rate (VHT and HE MCS of 1 or 2
+	 * streams, HT, legacy), short GI, and MPDUs per received PPDU (log2
+	 * bins: 1, 2-3, 4-7, ..., 64 and more); HE trigger frames from the
+	 * BSS, and those of them (Basic, MU-BAR) that address us.
 	 */
-	uint32_t	rx_vht[2][12];
+	uint32_t	rx_vht[2][10];
+	uint32_t	rx_he[2][12];
+	uint32_t	rx_tf_bss;
+	uint32_t	rx_tf_us;
 	uint32_t	rx_ht;
 	uint32_t	rx_legacy;
 	uint32_t	rx_sgi;

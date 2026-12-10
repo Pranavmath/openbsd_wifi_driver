@@ -399,3 +399,33 @@ def build_initramfs(script=SCRIPT, bins=(), files=None, modules=()):
     if files:
         shutil.rmtree(root, ignore_errors=True)
     return img
+
+
+# Hotspot throughput (bench.hotspot_script): join as WPA_SCRIPT does, run
+# the guest-initiated transfers, report the link. No ftrace, untraced.
+HOTSPOT_BENCH = r"""
+ip link set wlan0 up
+sleep 1
+wpa_supplicant -D nl80211 -i wlan0 -c /etc/wpa.conf > /tmp/wpa.log 2>&1 &
+i=0
+until grep -q CTRL-EVENT-CONNECTED /tmp/wpa.log || [ $i -ge 40 ]; do
+	sleep 1; i=$((i+1))
+done
+iw dev wlan0 link
+udhcpc -i wlan0 -n -q -t 10 -s /usr/share/udhcpc/default.script
+if ip -4 addr show wlan0 | grep -q 'inet '; then
+	echo RTWB-HOTSPOT-BEGIN
+@XFER@
+	echo RTWB-HOTSPOT-END
+else
+	echo "RTWB-BENCH failed"
+fi
+iw dev wlan0 station dump
+killall wpa_supplicant
+sleep 2
+ip link set wlan0 down
+"""
+
+
+def hotspot_bench_script(xfer):
+    return HOTSPOT_BENCH.replace("@XFER@", xfer)

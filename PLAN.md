@@ -531,6 +531,17 @@ pre-HE ones. tracecheck clean. Stanford (VHT): connects, join H2Cs as
 before; light bench 119.6/110.7 Mbps, idle RTT 68 ms. Monitor mode
 unchanged.
 
+Hotspot throughput (2026-12-10, `./t bench --hotspot`: the guest
+downloads 20 MB from and uploads 10 MB to a public speed test server
+over HTTPS, since the host can't reach a guest behind the phone): the
+phone's cellular link is the bottleneck, about 0.6 Mbps at the time,
+for both drivers (rtwb 6.9 MB, Linux 7.2 MB in the 100 s limit; neither
+upload finished). So the hotspot can't measure WiFi throughput; the
+WiFi side ran HE-MCS 7-9 2SS 80 MHz in both directions on both. rtwb
+saw no trigger frames from the phone (its RX filter is Linux's), so
+the phone does not schedule uplink OFDMA, and the BSR item below would
+change nothing on it.
+
 Not ported (phase 2 or later):
 - HE HT Control in TX QoS data (rtw89_core_tx_update_he_qos_htc: HE
   variant A-control with BSR, hardware-filled; skipped for EAPOL/ARP/DHCP
