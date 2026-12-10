@@ -706,7 +706,14 @@ the hotspot for the register allowlist; (2) PMF (IEEE80211_C_MFP);
 1. HE phase 2 (see "HE progress"): HE HT Control/BSR in TX, then the
    smaller items. Throughput under HE can only be measured on an
    unmetered HE network (the user's home router).
-2. M6: install and run on the laptop's real OpenBSD.
+2. M6: install and run on the laptop's real OpenBSD. INSTALL.md (no
+   scripts, at the user's request): stock snapshot installed next to
+   Alpine (shrink ext4 root, GPT A6 partition, GRUB chainloads
+   \EFI\OpenBSD\BOOTX64.EFI after restoring GRUB's fallback copy), then
+   GENERIC.MP + rtwb built on OpenBSD from upstream src at the
+   snapshot's date. GENERIC.MP + rtwb (with the GPU drivers, without
+   RTWB_DEBUG) was build-checked in the build VM on 2026-12-10, no
+   warnings. Waiting for the user's results on real hardware.
 3. Done: M5 on the hotspot (WPA2, PMF, WPA3) and HE phase 1.
 4. Low value, not planned: LED (laptops usually have none wired to the
    chip; it would mean GPIO writes for nothing visible) and cfg80211
