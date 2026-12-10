@@ -44,9 +44,10 @@ def _ddb_dump(con):
 
 def _install_firmware():
     """Make sure the test VM template has the stock firmware in
-    /etc/firmware. The file is decompressed from the host's linux-firmware
-    package and never modified; a stamp holding its sha256 avoids redoing
-    this on every run."""
+    /etc/firmware, and an /etc/hostname.em0 for the e1000e NIC of VMs that
+    suspend (see Qemu's s3). The firmware is decompressed from the host's
+    linux-firmware package and never modified; a stamp holding its sha256
+    (and the template revision) avoids redoing this on every run."""
     os.makedirs(config.FW_DIR, exist_ok=True)
     fw = os.path.join(config.FW_DIR, config.FW_NAME)
     data = subprocess.run(["zstd", "-dc", config.FW_HOST], check=True,
@@ -54,8 +55,9 @@ def _install_firmware():
     with open(fw, "wb") as f:
         f.write(data)
     digest = hashlib.sha256(data).hexdigest()
+    want = digest + " em0"
     stamp = config.TEST_IMG + ".fw"
-    if os.path.exists(stamp) and open(stamp).read().strip() == digest:
+    if os.path.exists(stamp) and open(stamp).read().strip() == want:
         return
     print(f"installing {config.FW_NAME} ({digest[:12]}) into test template")
     vm = Qemu("test-setup", disk=config.TEST_IMG, mem=1024, smp=2,
@@ -71,6 +73,8 @@ def _install_firmware():
                     capture=True)
         if r.stdout.decode().strip() != digest:
             raise RuntimeError("firmware checksum mismatch in guest")
+        ssh.run(config.TEST_SSH_PORT,
+                "echo 'inet autoconf' > /etc/hostname.em0")
         ssh.run(config.TEST_SSH_PORT, "sync; shutdown -p now", check=False, timeout=20)
         vm.wait(60)
     finally:
@@ -78,14 +82,16 @@ def _install_firmware():
         if vm.console:
             vm.console.close()
     with open(stamp, "w") as f:
-        f.write(digest + "\n")
+        f.write(want + "\n")
 
 
 class TestVM:
     """Context manager: boots, waits for ssh, kills the VM on exit."""
 
-    def __init__(self, stock=False, with_card=True, echo=False, trace=False):
+    def __init__(self, stock=False, with_card=True, echo=False, trace=False,
+                 s3=False):
         self.stock = stock
+        self.s3 = s3
         self.with_card = with_card
         self.echo = echo
         self.trace = trace
@@ -106,7 +112,7 @@ class TestVM:
         self.vm = Qemu("test", disk=config.TEST_IMG, snapshot=True, mem=2048,
                        smp=4, ssh_port=config.TEST_SSH_PORT, echo=self.echo,
                        vfio=config.WIFI_PCI if self.with_card else None,
-                       vfio_trace=self.trace, **kw)
+                       vfio_trace=self.trace, s3=self.s3, **kw)
         con = self.vm.start()
         t0 = time.monotonic()
         try:

@@ -818,6 +818,54 @@ rtwb_pci_mac_post_init(struct rtwb_softc *sc)
 }
 
 /*
+ * rtw89_pci_suspend (the 8852B branch), with the chip already powered
+ * off: let the PCIe registers survive the PERST and link training of
+ * the resume.
+ */
+void
+rtwb_pci_suspend(struct rtwb_softc *sc)
+{
+	rtwb_write32_set(sc, R_AX_RSV_CTRL, B_AX_WLOCK_1C_BIT6);
+	rtwb_write32_set(sc, R_AX_RSV_CTRL, B_AX_R_DIS_PRST);
+	rtwb_write32_clr(sc, R_AX_RSV_CTRL, B_AX_WLOCK_1C_BIT6);
+	rtwb_write32_clr(sc, R_AX_SYS_SDIO_CTRL, B_AX_PCIE_DIS_L2_CTRL_LDO_HCI);
+	rtwb_write32_set(sc, R_AX_PCIE_INIT_CFG1,
+	    B_AX_PCIE_PERST_KEEP_REG | B_AX_PCIE_TRAIN_KEEP_REG);
+}
+
+/*
+ * rtw89_pci_resume (the 8852B branch): undo rtwb_pci_suspend and
+ * restore the HCI LDO settings. rtw89 then runs rtw89_pci_basic_cfg,
+ * as at probe; rtwb leaves the PCIe link settings (ASPM, L1 substates,
+ * TLP filter, completion timeout) at their defaults at attach, so it
+ * does at resume too. The PCI layer restores the configuration header
+ * and MSI before this (pci_resume).
+ */
+void
+rtwb_pci_resume(struct rtwb_softc *sc)
+{
+	rtwb_write32_set(sc, R_AX_RSV_CTRL, B_AX_WLOCK_1C_BIT6);
+	rtwb_write32_clr(sc, R_AX_RSV_CTRL, B_AX_R_DIS_PRST);
+	rtwb_write32_clr(sc, R_AX_RSV_CTRL, B_AX_WLOCK_1C_BIT6);
+	rtwb_write32_set(sc, R_AX_SYS_SDIO_CTRL, B_AX_PCIE_DIS_L2_CTRL_LDO_HCI);
+	rtwb_write32_clr(sc, R_AX_PCIE_INIT_CFG1,
+	    B_AX_PCIE_PERST_KEEP_REG | B_AX_PCIE_TRAIN_KEEP_REG);
+
+	/* rtw89_pci_hci_ldo */
+	rtwb_write32_set(sc, R_AX_SYS_SDIO_CTRL, B_AX_PCIE_DIS_L2_CTRL_LDO_HCI);
+	rtwb_write32_clr(sc, R_AX_SYS_SDIO_CTRL, B_AX_PCIE_DIS_WLSUS_AFT_PDN);
+
+	/*
+	 * rtw89_pci_l2_hci_ldo: "Hardware need write the reg twice to
+	 * ensure the setting work".
+	 */
+	rtwb_pci_cfg_write8(sc, RTW89_PCIE_RST_MSTATE,
+	    RTW89_PCIE_BIT_CFG_RST_MSTATE);
+	rtwb_pci_cfg_write8(sc, RTW89_PCIE_RST_MSTATE,
+	    RTW89_PCIE_BIT_CFG_RST_MSTATE);
+}
+
+/*
  * Firmware command queue (rtw89_pci_fwcmd_submit). Each CH12 BD owns a
  * fixed buffer slot holding the WD body and the payload. Slots are reused
  * only RTWB_MULTITAG BDs after the hardware reports them done, since

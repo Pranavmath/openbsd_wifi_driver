@@ -52,6 +52,7 @@
 int	rtwb_match(struct device *, void *, void *);
 void	rtwb_attach(struct device *, struct device *, void *);
 void	rtwb_attachhook(struct device *);
+int	rtwb_activate(struct device *, int);
 void	rtwb_ifattach(struct rtwb_softc *);
 int	rtwb_ioctl(struct ifnet *, u_long, caddr_t);
 void	rtwb_watchdog(struct ifnet *);
@@ -100,7 +101,8 @@ int	rtwb_core_start(struct rtwb_softc *);
 void	rtwb_core_stop(struct rtwb_softc *);
 
 const struct cfattach rtwb_ca = {
-	sizeof(struct rtwb_softc), rtwb_match, rtwb_attach
+	sizeof(struct rtwb_softc), rtwb_match, rtwb_attach, NULL,
+	rtwb_activate
 };
 
 struct cfdriver rtwb_cd = {
@@ -255,6 +257,58 @@ out:
 	    sc->sc_fw.ver[3], ether_sprintf(sc->sc_efuse.addr));
 
 	rtwb_ifattach(sc);
+}
+
+/*
+ * Suspend and resume. Without WoWLAN, mac80211 suspends rtw89 by
+ * disconnecting and stopping the chip, as on interface down, and resumes
+ * by starting it again and reconnecting; rtw89's PCI suspend and resume
+ * handlers keep the PCIe registers across the sleep. So: QUIESCE is
+ * `ifconfig down' (a deauth to the AP, then the chip powers off),
+ * SUSPEND and RESUME are rtw89_pci_suspend/_resume, and WAKEUP brings
+ * an interface that was up back up, which scans and reconnects. The
+ * chip is always powered off across the sleep, whether or not the
+ * platform cuts its power.
+ */
+int
+rtwb_activate(struct device *self, int act)
+{
+	struct rtwb_softc *sc = (struct rtwb_softc *)self;
+	struct ifnet *ifp = &sc->sc_ic.ic_if;
+	int s, error;
+
+	if (!(sc->sc_flags & RTWB_F_PROBE_DONE))
+		return 0;
+
+	switch (act) {
+	case DVACT_QUIESCE:
+		rw_enter_write(&sc->sc_ioctl_rwl);
+		s = splnet();
+		if (ifp->if_flags & IFF_RUNNING)
+			rtwb_stop(ifp);
+		splx(s);
+		rw_exit_write(&sc->sc_ioctl_rwl);
+		/* Tasks that run from now on find the interface down. */
+		taskq_barrier(sc->sc_taskq);
+		break;
+	case DVACT_SUSPEND:
+		rtwb_pci_suspend(sc);
+		break;
+	case DVACT_RESUME:
+		rtwb_pci_resume(sc);
+		break;
+	case DVACT_WAKEUP:
+		rw_enter_write(&sc->sc_ioctl_rwl);
+		s = splnet();
+		if ((ifp->if_flags & (IFF_UP | IFF_RUNNING)) == IFF_UP &&
+		    (error = rtwb_init(ifp)) != 0)
+			printf("%s: could not start after resume (%d)\n",
+			    DEVNAME(sc), error);
+		splx(s);
+		rw_exit_write(&sc->sc_ioctl_rwl);
+		break;
+	}
+	return 0;
 }
 
 /*

@@ -4,6 +4,7 @@
 import argparse
 import os
 import re
+import subprocess
 import sys
 import time
 
@@ -17,7 +18,8 @@ def cmd_boot(args):
     """Boot the test VM, run `pcidump`/dmesg checks, then shut it down."""
     ok = True
     with testvm.TestVM(stock=args.stock, with_card=not args.no_card,
-                       echo=args.verbose, trace=args.trace) as t:
+                       echo=args.verbose, trace=args.trace,
+                       s3=bool(args.suspend)) as t:
         if t.panicked:
             print(f"KERNEL PANIC; see {t.vm.path('serial.log')}")
             return 1
@@ -36,6 +38,9 @@ def cmd_boot(args):
             monitor_test(t, args.wide)
         if args.scan:
             scan_test(t, args.scan)
+        if args.suspend:
+            ok = suspend_test(t, args.suspend,
+                              hotspot("wpa2") if args.wpa else STANFORD)
         if args.connect:
             ok = connect_test(t, args.connect,
                               hotspot("wpa3") if args.wpa3 else
@@ -280,6 +285,119 @@ def connect_test(t, cycles, net=STANFORD):
     t.sh("dmesg | diff /tmp/dmesg.boot - | sed -n 's/^> //p' | "
          "grep -vE '^rtwb0: (h2c|c2h) ' | grep -vE 'hw scan: band' | tail -80")
     print("connect: " + ("OK" if ok else "FAILED"))
+    return ok
+
+
+def _suspend_resume(t, tag):
+    """Suspend the guest to ACPI S3 (zzz, through apmd), wake it with QMP
+    and wait for ssh; True on success. The kernel prints "wakeup event"
+    on every resume. After a first S3, QEMU tends to wake the guest at
+    once: the kernel then reports "acpi_sleep_pm failed" and resumes
+    without the platform having slept, so the drivers' suspend and resume
+    ran but no device was reset (unlike a real S3 here, and on a laptop,
+    which cuts the card's power)."""
+    log = t.vm.path("serial.log")
+    text = open(log, errors="replace").read()
+    wakes, aborts = text.count("wakeup event"), text.count("acpi_sleep_pm failed")
+    t.sh(f"echo RTWB-STAGE suspend {tag} > /dev/console; "
+         "pgrep -x apmd >/dev/null || apmd; sleep 1; "
+         "(sleep 1; zzz) >/dev/null 2>&1 &", timeout=30)
+    deadline = time.monotonic() + 60
+    while True:
+        if t.vm.qmp("query-status")["return"]["status"] == "suspended":
+            print("   suspended; waking after 5 s")
+            time.sleep(5)
+            t.vm.qmp("system_wakeup")
+            break
+        text = open(log, errors="replace").read()
+        if text.count("wakeup event") > wakes:
+            if text.count("acpi_sleep_pm failed") > aborts:
+                print("   suspend aborted by the VM (no S3, no device "
+                      "reset); drivers suspended and resumed")
+            else:
+                print("   suspended; the VM woke by itself")
+            break
+        if time.monotonic() > deadline:
+            print("   FAIL: guest did not suspend within 60s")
+            return False
+        time.sleep(0.2)
+    for _ in range(60):
+        try:
+            if t.sh("true", check=False, timeout=10).returncode == 0:
+                t.sh(f"echo RTWB-STAGE resumed {tag} > /dev/console",
+                     timeout=10)
+                return True
+        except subprocess.TimeoutExpired:
+            pass
+        time.sleep(1)
+    print("   FAIL: no ssh within 60s of waking")
+    return False
+
+
+def _ping_net(t, net, tag):
+    r = t.sh(f"echo RTWB-STAGE ping {tag} > /dev/console; "
+             f"ping -V 1 -c {net.pings} -w 2 1.1.1.1", check=False,
+             capture=True, timeout=90)
+    out = r.stdout.decode(errors="replace")
+    print("   " + "\n   ".join(l for l in out.splitlines() if "packets" in l))
+    return r.returncode == 0
+
+
+def suspend_test(t, cycles, net=STANFORD):
+    """Suspend/resume (ACPI S3) with rtwb0 connected, N times: after each
+    wakeup it must reconnect by itself (rtwb_activate brings it back up,
+    dhcpleased renews) and pass traffic. Then once with rtwb0 down: it
+    must stay down, and come up afterwards."""
+    t.sh("dmesg > /tmp/dmesg.boot")
+    if net.wpa:
+        _put_psk(t)
+    best = _pick_bss(t, net)
+    if best is None or not _join(t, net, best, "suspend") or \
+            not _ping_net(t, net, "before"):
+        print("suspend: FAILED")
+        return False
+    ok = True
+    for i in range(1, cycles + 1):
+        print(f"== suspend {i} (connected)")
+        if not _suspend_resume(t, i):
+            ok = False
+            break
+        t0 = time.monotonic()
+        if not _wait(t, "ifconfig rtwb0 | grep -q 'status: active'", 60) or \
+                not _wait(t, "ifconfig rtwb0 | grep -q 'inet '", 40):
+            print("   FAIL: not reconnected within 60s of resume")
+            t.sh("ifconfig rtwb0", check=False, timeout=30)
+            ok = False
+            continue
+        print(f"   reconnected in {time.monotonic() - t0:.0f}s")
+        t.sh("ifconfig rtwb0 | sed -n 's/^[[:space:]]*media: /   media: /p'",
+             timeout=30)
+        if not _ping_net(t, net, f"after {i}"):
+            print("   FAIL: ping")
+            ok = False
+    if ok:
+        print("== suspend (rtwb0 down)")
+        t.sh("ifconfig rtwb0 down", timeout=60)
+        if not _suspend_resume(t, "down"):
+            ok = False
+        elif t.sh("ifconfig rtwb0 | grep -q RUNNING", check=False,
+                  timeout=30).returncode == 0:
+            print("   FAIL: rtwb0 came up by itself")
+            ok = False
+        else:
+            t.sh("ifconfig rtwb0 up", timeout=60)
+            if not _wait(t, "ifconfig rtwb0 | grep -q 'status: active'", 60):
+                print("   FAIL: not reconnected after up")
+                ok = False
+            else:
+                print("   up after resume: reconnected")
+    t.sh("ifconfig rtwb0 down -nwid -bssid -wpakey rdomain 0; rm -f /tmp/psk",
+         check=False, timeout=60)
+    t.sh("dmesg | diff /tmp/dmesg.boot - | sed -n 's/^> //p' | "
+         "grep -vE '^rtwb0: (h2c|c2h) |C2H .* ack|hw scan: |\\[(DPK|IQK|TSSI|RFK|DACK|RCK|LCK)' | "
+         "grep -iE 'could not|fail|error|timeout|acpi|wakeup' | tail -40",
+         check=False, timeout=30)
+    print("suspend: " + ("OK" if ok else "FAILED"))
     return ok
 
 
@@ -538,6 +656,8 @@ def cmd_trace_linux(args):
         script = linuxref.MONITOR_SCRIPT
     elif args.scan:
         script = linuxref.SCAN_SCRIPT
+    elif args.suspend:
+        script = linuxref.SUSPEND_SCRIPT
     elif args.wpa or args.pmf or args.wpa3:
         script = linuxref.WPA_SCRIPT
     else:
@@ -555,10 +675,26 @@ def cmd_trace_linux(args):
     with Qemu("linuxref", kernel="/boot/vmlinuz-lts", initrd=img,
               append="console=ttyS0 loglevel=7", mem=1024, smp=2,
               vfio=config.WIFI_PCI, vfio_trace=not args.no_trace,
-              echo=args.verbose) as vm:
+              echo=args.verbose, s3=args.suspend) as vm:
         con = vm.start()
+        if args.suspend:
+            con.expect(["RTWB-STAGE suspend"], timeout=args.timeout)
+            deadline = time.monotonic() + 60
+            while vm.qmp("query-status")["return"]["status"] != "suspended":
+                if time.monotonic() > deadline:
+                    raise SystemExit("Linux did not suspend within 60s")
+                time.sleep(0.2)
+            print("suspended; waking after 5 s")
+            time.sleep(5)
+            vm.qmp("system_wakeup")
         i, _ = con.expect(["RTWB-LINUX-DONE", "Kernel panic"], timeout=args.timeout)
-        vm.wait(30)
+        if args.suspend:
+            # With S3 offered, QEMU ignores the guest's power-off; the
+            # trace is complete at RTWB-LINUX-DONE.
+            time.sleep(3)
+            vm.stop()
+        else:
+            vm.wait(30)
     print(f"console: {vm.path('serial.log')}\nmmio trace: {vm.path('qemu.log')}")
     return 0
 
@@ -571,7 +707,8 @@ def cmd_tracecheck(args):
             for f in ("linux-probe.log", "linux-connect.log",
                       "linux-connect-2.log", "linux-connect-h2c.log",
                       "linux-updown.log", "linux-wpa.log",
-                      "linux-wpa-pmf.log", "linux-wpa3.log")]
+                      "linux-wpa-pmf.log", "linux-wpa3.log",
+                      "linux-suspend.log")]
     # Registers rtw89 writes only on data-dependent branches the reference
     # runs never took. Each entry must cite the rtw89 code that writes it.
     allowed = {
@@ -697,6 +834,9 @@ def main():
     b.add_argument("--connect", type=int, metavar="N", default=0,
                    help="station mode: N times connect to Stanford, DHCP, "
                         "ping 1.1.1.1 over the air, down")
+    b.add_argument("--suspend", type=int, metavar="N", default=0,
+                   help="connect, then suspend/resume (ACPI S3) N times, "
+                        "checking it reconnects; then once with rtwb0 down")
     b.add_argument("--wpa", action="store_true",
                    help="with --connect: the WPA2-PSK phone hotspot instead "
                         "(5 pings; ask the user to open its hotspot screen)")
@@ -720,6 +860,9 @@ def main():
                     help="only load the driver (attach path), no interface bring-up")
     tl.add_argument("--updown", action="store_true",
                     help="interface up/down cycles only (no scan, no connect)")
+    tl.add_argument("--suspend", action="store_true",
+                    help="connect, suspend to RAM (S3) and resume, reconnect "
+                         "(as ./t boot --suspend)")
     tl.add_argument("--monitor", action="store_true",
                     help="monitor mode on channels 36, 6, 36, 1 (nothing transmitted)")
     tl.add_argument("--wide", action="store_true",

@@ -1721,6 +1721,8 @@ int	rtwb_pci_alloc(struct rtwb_softc *);
 int	rtwb_pci_mac_pre_init(struct rtwb_softc *);
 void	rtwb_pci_mac_pre_deinit(struct rtwb_softc *);
 int	rtwb_pci_mac_post_init(struct rtwb_softc *);
+void	rtwb_pci_suspend(struct rtwb_softc *);
+void	rtwb_pci_resume(struct rtwb_softc *);
 int	rtwb_pci_h2c_tx(struct rtwb_softc *, const void *, size_t, int);
 void	rtwb_pci_config_intr_mask(struct rtwb_softc *);
 int	rtwb_pci_intr(void *);

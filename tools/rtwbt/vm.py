@@ -28,7 +28,7 @@ class Qemu:
                  tftp=None, bootfile=None, netboot=False, httpd_port=None,
                  ssh_port=None, vfio=None, vfio_trace=False, kernel=None,
                  initrd=None, append=None, no_reboot=False, traces=(),
-                 echo=False, daemon=False):
+                 echo=False, daemon=False, s3=False):
         self.name = name
         self.rundir = os.path.join(config.RUN, name)
         self.disk = disk
@@ -49,6 +49,7 @@ class Qemu:
         self.traces = traces
         self.echo = echo
         self.daemon = daemon
+        self.s3 = s3
         self.proc = None
         self.console = None
 
@@ -64,8 +65,15 @@ class Qemu:
              "-m", str(self.mem),
              "-nodefaults", "-display", "none",
              "-serial", "chardev:ser0",
-             "-qmp", f"unix:{self.path('qmp.sock')},server=on,wait=off",
-             "-device", "virtio-rng-pci"]
+             "-qmp", f"unix:{self.path('qmp.sock')},server=on,wait=off"]
+        if not self.s3:
+            a += ["-device", "virtio-rng-pci"]
+        if self.s3:
+            # Offer ACPI S3 to the guest (QEMU's q35 hides it by default).
+            # Waking resets the devices, the passed-through card included
+            # (the reset VFIO does at every VM start), as a laptop's
+            # suspend cuts the card's power.
+            a += ["-global", "ICH9-LPC.disable_s3=0"]
         if self.daemon:
             # Long-lived VM: console goes straight to a file.
             a += ["-chardev", f"file,id=ser0,path={self.path('serial.log')}",
@@ -73,9 +81,11 @@ class Qemu:
         else:
             a += ["-chardev", f"socket,id=ser0,path={self.path('serial.sock')},"
                               "server=on,wait=on"]
+        # OpenBSD's virtio drivers can't resume; ahci(4) and em(4) can.
         if self.disk:
             drive = f"file={self.disk},if=none,id=d0,format=qcow2,discard=unmap"
-            a += ["-drive", drive, "-device", "virtio-blk-pci,drive=d0"]
+            disk = "ide-hd,bus=ide.0" if self.s3 else "virtio-blk-pci"
+            a += ["-drive", drive, "-device", f"{disk},drive=d0"]
             if self.snapshot:
                 a += ["-snapshot"]
         net = "user,id=n0"
@@ -88,7 +98,8 @@ class Qemu:
                     f"cmd:python3 -I {RELAY} {self.httpd_port}")
         if self.ssh_port:
             net += f",hostfwd=tcp:127.0.0.1:{self.ssh_port}-:22"
-        a += ["-netdev", net, "-device", "virtio-net-pci,netdev=n0"]
+        nic = "e1000e" if self.s3 else "virtio-net-pci"
+        a += ["-netdev", net, "-device", f"{nic},netdev=n0"]
         if self.netboot:
             a += ["-boot", "once=n"]
         if self.kernel:
@@ -112,7 +123,7 @@ class Qemu:
             ssdt = self.path("sar-ssdt.aml")
             with open(ssdt, "wb") as f:
                 f.write(sarssdt.build(
-                    sarssdt.qemu_q35_path(RP_DEV << 3 | RP_FN)))
+                    sarssdt.qemu_q35_path(RP_DEV << 3 | RP_FN), wake=self.s3))
             a += ["-device", f"pcie-root-port,id=rp0,chassis=1,slot=1,"
                   f"addr={RP_DEV:#x}.{RP_FN}",
                   "-device", dev + ",bus=rp0",

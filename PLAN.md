@@ -23,7 +23,7 @@ Scope: personal laptop use only; no upstreaming. Networks that must work:
 | Home / phone hotspot | WPA2-PSK (CCMP) | Required, after speed work |
 
 802.11ax (HE) and WPA3 were added later at the user's request (see
-"HE progress"). Out of scope for now: 802.1X/eduroam, Bluetooth (separate USB function), suspend/resume, AP mode.
+"HE progress"). Out of scope for now: 802.1X/eduroam, Bluetooth (separate USB function), AP mode. Suspend/resume: done 2026-12-10 (see "Suspend/resume").
 Any of these can be revisited later.
 
 ## 2. Hardware safety rules
@@ -702,6 +702,58 @@ net80211 set_key/delete_key; record a Linux WPA2 reference connect to
 the hotspot for the register allowlist; (2) PMF (IEEE80211_C_MFP);
 (3) WPA3/SAE on the snapshot (H2E only in OpenBSD).
 
+### Suspend/resume (2026-12-10)
+
+As mac80211 without WoWLAN plus rtw89's PCI PM ops (`rtwb_activate`):
+- QUIESCE is `ifconfig down`: deauth to the AP, the chip powers off;
+  then a taskq barrier.
+- SUSPEND/RESUME are rtw89_pci_suspend/_resume (8852B branch): the
+  RSV_CTRL R_DIS_PRST and PCIE_INIT_CFG1 PERST/TRAIN keep bits, HCI LDO,
+  and rtw89_pci_l2_hci_ldo's config space write. rtw89_pci_basic_cfg
+  (ASPM/L1SS, TLP filter, completion timeout) is skipped, as at attach.
+- WAKEUP brings an interface that was up back up, so it scans and
+  reconnects.
+- The chip is always off across the sleep, whatever the platform does
+  with its power. OpenBSD's PCI layer restores the config header and MSI.
+
+Testing: `./t boot --suspend N [--wpa]`.
+- It connects, then runs N suspend/resume cycles. Each must reconnect
+  and ping.
+- Then one cycle with rtwb0 down: it must stay down and come up after.
+
+The VM needed changes for S3, all only in suspend runs (Qemu `s3`):
+- ICH9-LPC.disable_s3=0.
+- A test-only `_PRW` on the card's injected ACPI node. OpenBSD suspends
+  only with an ACPI wakeup device.
+- AHCI and e1000e instead of virtio: OpenBSD's virtio drivers can't
+  resume.
+- No virtio-rng: viornd hung the resume.
+
+The first suspend of a boot is a real S3, and QEMU resets the card on
+waking. Later ones are usually aborted by QEMU ("acpi_sleep_pm failed"):
+the drivers suspend and resume, but nothing is reset. The harness says
+which happened.
+
+Linux reference: `./t trace-linux --suspend` (real S3, "deep"), saved
+as vm/ref/traces/linux-suspend.log and added to tracecheck's
+allowlist. It adds one register, RSV_CTRL.
+
+Results:
+- Stanford: suspend x2-3 per boot, all reconnected (0-4 s after ssh
+  was back) with 0% ping loss; the down cycle stayed down, and came up.
+  Plain connect x2 unchanged. tracecheck clean.
+- rtwb's suspend writes (RSV_CTRL, SDIO_CTRL, INIT_CFG1) equal Linux's.
+  On resume they match too, except RSV_CTRL's read-back status bits.
+- WPA2 suspend not run yet: the hotspot was off.
+
+Notes:
+- Hibernation (ZZZ) is untested.
+- After the real S3, net80211 answered the AP's leftover block-ack
+  frames with ~37 DELBAs (reason "setup required") during the
+  reconnect scan, while ic_bss still held the AP's address. That is
+  net80211's normal reaction to frames under an agreement it no longer
+  has; a plain down/up shows none.
+
 **Next:**
 1. HE phase 2 (see "HE progress"): HE HT Control/BSR in TX, then the
    smaller items. Throughput under HE can only be measured on an
@@ -713,7 +765,8 @@ the hotspot for the register allowlist; (2) PMF (IEEE80211_C_MFP);
    GENERIC.MP + rtwb built on OpenBSD from upstream src at the
    snapshot's date. GENERIC.MP + rtwb (with the GPU drivers, without
    RTWB_DEBUG) was build-checked in the build VM on 2026-12-10, no
-   warnings. Waiting for the user's results on real hardware.
+   warnings. Suspend/resume added before the install (2026-12-10).
+   Waiting for the user's results on real hardware.
 3. Done: M5 on the hotspot (WPA2, PMF, WPA3) and HE phase 1.
 4. Low value, not planned: LED (laptops usually have none wired to the
    chip; it would mean GPIO writes for nothing visible) and cfg80211

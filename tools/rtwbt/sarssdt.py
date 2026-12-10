@@ -52,10 +52,18 @@ def _namestring(path):
     return b"\\" + body
 
 
-def build(path):
+# Name (_PRW, Package () { 0x0D, 0x03 }): the node can wake the system
+# from S3, through GPE 0x0D, which QEMU never raises. Test VMs that
+# suspend need it: OpenBSD only suspends with an ACPI wakeup device
+# (sleep_state(), wakeup_devices), which a laptop has (lid, power
+# button) and QEMU's q35 tables lack. The guest is woken with QMP.
+WAKE_AML = bytes.fromhex("085f505257" "1206" "02" "0a0d" "0a03")
+
+
+def build(path, wake=False):
     """SSDT with Scope (path) { RWRD RWSI RWGS }, path being the card's
-    ACPI node in the guest."""
-    inner = _namestring(path) + SAR_METHODS_AML
+    ACPI node in the guest; with `wake', also the _PRW above."""
+    inner = _namestring(path) + SAR_METHODS_AML + (WAKE_AML if wake else b"")
     body = b"\x10" + _pkglen(len(inner)) + inner          # ScopeOp
     hdr = struct.pack("<4sIBB6s8sI4sI", b"SSDT", 36 + len(body), 2, 0,
                       b"RTWB  ", b"RTWBSAR ", 1, b"RTWB", 1)

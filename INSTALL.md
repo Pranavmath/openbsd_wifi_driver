@@ -282,15 +282,11 @@ To connect at boot, put the configuration in `/etc/hostname.rtwb0`:
 
 Then run `sh /etc/netstart rtwb0`, or reboot.
 
-**Suspend is not supported by rtwb yet.** OpenBSD suspends on lid
-close by default (`machdep.lidaction=1`). After a resume, the driver
-would assume the chip still runs its firmware, but the chip was powered
-off. Until that is handled, turn lid suspend off:
-
-    sysctl machdep.lidaction=0
-    echo machdep.lidaction=0 >> /etc/sysctl.conf
-
-Don't use `zzz`/`ZZZ` either, or do `ifconfig rtwb0 down` first.
+**Suspend** (lid close, `zzz`) works: rtwb disconnects and powers the
+chip off before the sleep, and after the resume brings the interface
+back up, which scans and reconnects by itself (a few seconds). This was
+tested in the VM, including a real ACPI S3 sleep; hibernation (`ZZZ`)
+was not tested.
 
 Once the network works, run `fw_update`. It fetches firmware for other
 devices, e.g. the Intel graphics. It does not touch rtwb's firmware.

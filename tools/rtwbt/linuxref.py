@@ -207,6 +207,51 @@ ip link set wlan0 down
 sleep 1
 """ + FTRACE_DUMP
 
+# Suspend/resume (ACPI S3) with a connection, as `./t boot --suspend':
+# connect to the campus network, ping, suspend to RAM ("deep", which
+# the VM offers with Qemu's s3; the host wakes it over QMP), then
+# reconnect (cfg80211 disconnects on a suspend without WoWLAN), ping,
+# disconnect, down. Stages are marked in the MMIO trace.
+SUSPEND_SCRIPT = r"""
+mark() {
+	echo "RTWB-STAGE $1"
+	dd if=/sys/bus/pci/devices/0000:01:00.0/config of=/dev/null bs=1 skip=3 \
+	    count=1 2>/dev/null
+}
+connect() {
+	iw dev wlan0 scan > /tmp/scan
+	set -- $(awk '/^BSS/ {b=substr($2,1,17)} /freq:/ {f=int($2)}
+	    /signal:/ {s=$2} /SSID: Stanford$/ && f > 5000 {print s, f, b}' /tmp/scan |
+	    sort -rn | head -1)
+	echo "RTWB: best $*"
+	iw dev wlan0 connect -w Stanford $2 $3
+	udhcpc -i wlan0 -n -q -t 10 -s /usr/share/udhcpc/default.script
+}
+mark up
+ip link set wlan0 up
+sleep 1
+mark connect
+connect
+mark ping
+ping -c 10 -W 2 1.1.1.1
+echo "RTWB: mem_sleep $(cat /sys/power/mem_sleep)"
+echo deep > /sys/power/mem_sleep
+mark suspend
+echo mem > /sys/power/state
+mark resumed
+iw dev wlan0 link
+mark reconnect
+connect
+mark "ping after"
+ping -c 10 -W 2 1.1.1.1
+mark disconnect
+iw dev wlan0 disconnect
+sleep 1
+mark down
+ip link set wlan0 down
+sleep 1
+"""
+
 # WPA2-PSK (CCMP, no management frame protection) to the phone hotspot,
 # with the same stages as `./t boot --connect N --wpa`: wpa_supplicant
 # joins, DHCP, 5 pings (the hotspot uses the user's data plan), then
