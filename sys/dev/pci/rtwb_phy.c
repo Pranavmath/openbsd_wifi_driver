@@ -1199,6 +1199,44 @@ rtwb_phy_ra_assoc(struct rtwb_softc *sc)
 }
 
 /*
+ * Mirror the firmware's TX rate into the BSS node for ifconfig's media
+ * line (ieee80211_media_status reads ni_txmcs, or ni_txrate for a
+ * non-HT node); net80211 rate adaptation is not used.
+ */
+static void
+rtwb_phy_ra_rpt_to_node(struct rtwb_softc *sc,
+    const struct rtwb_ra_report *rpt)
+{
+	/* RTW89_HW_RATE_CCK1..OFDM54 in 500 kb/s units */
+	static const uint8_t legacy_rate[] = {
+		2, 4, 11, 22, 12, 18, 24, 36, 48, 72, 96, 108
+	};
+	struct ieee80211_node *ni = sc->sc_ic.ic_bss;
+	struct ieee80211_rateset *rs = &ni->ni_rates;
+	int i;
+
+	switch (rpt->mode) {
+	case RTW89_RA_RPT_MODE_LEGACY:
+		for (i = 0; i < rs->rs_nrates; i++) {
+			if ((rs->rs_rates[i] & IEEE80211_RATE_VAL) ==
+			    legacy_rate[rpt->mcs]) {
+				ni->ni_txrate = i;
+				break;
+			}
+		}
+		break;
+	case RTW89_RA_RPT_MODE_HT:
+		ni->ni_txmcs = rpt->mcs;
+		break;
+	default:	/* VHT, HE */
+		ni->ni_txmcs = rpt->mcs;
+		ni->ni_vht_ss = rpt->nss;
+		ni->ni_he_ss = rpt->nss;
+		break;
+	}
+}
+
+/*
  * __rtw89_phy_c2h_ra_rpt_iter (AX format) for the station: what rate
  * the firmware transmits at. rtw89 uses the bit rate for the A-MSDU
  * length limit of mac80211's TX path, which has no counterpart here.
@@ -1250,4 +1288,5 @@ rtwb_phy_c2h_ra_rpt(struct rtwb_softc *sc, const uint8_t *buf, uint32_t len)
 		    rpt.bw, rpt.gi_ltf,
 		    RTWB_RSSI_RAW_TO_DBM(sta->avg_rssi >> 10));
 	sta->ra_report = rpt;
+	rtwb_phy_ra_rpt_to_node(sc, &rpt);
 }

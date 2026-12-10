@@ -268,7 +268,9 @@ def connect_test(t, cycles, net=STANFORD):
                  "before/after:'; for f in /tmp/pkts.0; do "
                  "awk '{print \"    \", $5, $6, $7, $8}' $f; done; "
                  "netstat -I rtwb0 -n | sed -n 2p | "
-                 "awk '{print \"    \", $5, $6, $7, $8}'", timeout=30)
+                 "awk '{print \"    \", $5, $6, $7, $8}'; "
+                 "ifconfig rtwb0 | sed -n 's/^[[:space:]]*media: /    media: /p'",
+                 timeout=30)
         t.sh(f"echo RTWB-STAGE down {i} > /dev/console; "
              "ifconfig rtwb0 down -inet && ifconfig rtwb0 -debug && "
              "sleep 1", timeout=60)

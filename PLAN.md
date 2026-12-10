@@ -542,8 +542,7 @@ Not ported (phase 2 or later):
 - OBSS narrow-bandwidth RU tolerance on radar channels.
 - mac80211 narrows its HE capabilities to the connection's width
   (ieee80211_get_adjusted_he_cap); rtwb always sends 40/80.
-- The HE GI/LTF and ER of RX rates in radiotap; ifconfig's media line
-  shows MCS 0 (rtwb never updated ni_txmcs, also before HE).
+- The HE GI/LTF and ER of RX rates in radiotap.
 
 ## Handoff (2026-12-08, after M4; harness on -current)
 
