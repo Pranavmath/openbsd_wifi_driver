@@ -744,7 +744,29 @@ Results:
   Plain connect x2 unchanged. tracecheck clean.
 - rtwb's suspend writes (RSV_CTRL, SDIO_CTRL, INIT_CFG1) equal Linux's.
   On resume they match too, except RSV_CTRL's read-back status bits.
-- WPA2 suspend not run yet: the hotspot was off.
+- WPA2 hotspot, suspend x2: OK. The real S3 reconnected at once. After
+  the aborted one, the iPhone ignored the first auth after our deauth;
+  the retry joined (26 s). tracecheck clean, PSK in no log.
+
+Review (own, plus an independent read-only reviewer agent), fixed in
+d39b23e:
+- `ifconfig up` could run between QUIESCE and SUSPEND (userland still
+  runs while the kernel syncs). It would start the chip just before
+  power-down, and WAKEUP would then skip init on a chip that lost
+  power. Now RTWB_F_SUSPENDED makes rtwb_init a no-op until WAKEUP,
+  which starts the interface if IFF_UP is set.
+- If a later device fails SUSPEND, the kernel skips RESUME but still
+  sends WAKEUP. WAKEUP now runs rtwb_pci_resume if RESUME didn't, so the
+  PERST/TRAIN keep bits never stay set.
+- Config space byte access: refuse offsets beyond pci_conf_size(). On
+  amd64 without MCFG the legacy mechanism would alias 0xB48 or 0x719
+  onto another function's offset 0x48 or 0x19. Skip the RMW when the
+  read gives 0xffffffff.
+- Still open: rtw89 writes 0xB48 (RST_MSTATE) as one config byte; rtwb
+  does a dword RMW (OpenBSD has no byte-wide pci_conf_write). Bytes
+  0xB49-B4B get back what was read. In the VM neither Linux's nor
+  rtwb's 0xB48 access reaches vfio (traced: no config access there
+  at all), so the write is unexercised in the VM; it is volatile.
 
 Notes:
 - Hibernation (ZZZ) is untested.
@@ -766,7 +788,24 @@ Notes:
    snapshot's date. GENERIC.MP + rtwb (with the GPU drivers, without
    RTWB_DEBUG) was build-checked in the build VM on 2026-12-10, no
    warnings. Suspend/resume added before the install (2026-12-10).
-   Waiting for the user's results on real hardware.
+   Install rehearsed end to end on 2026-12-10 in a UEFI VM (OVMF; NVMe
+   disk with the laptop's GPT layout, GRUB on the ESP; that day's
+   snapshot and upstream src 71bff18b plus rtwb). It found and fixed in
+   INSTALL.md:
+   - busybox sha256sum can't check OpenBSD's SHA256 format.
+   - The disk prompt is "(W)hole disk MBR, whole disk (G)PT or (E)dit?
+     [gpt]": the default erases the disk too.
+   - Snapshot images have no SHA256.sig.
+   - installboot now writes \EFI\OpenBSD\BOOTX64.EFI itself and prepends
+     an "OpenBSD" boot entry to BootOrder. OpenBSD at securelevel 1
+     can't write EFI variables, so the order is fixed from Linux with
+     efibootmgr.
+   - `make install` now updates /usr/share/relink/kernel and
+     kernel.SHA256, so KARL relinks the custom kernel (the old "don't
+     run sha256 -h" warning was wrong).
+   Linux partitions unchanged byte for byte. GRUB → OpenBSD chainload
+   works, and with the card passed through rtwb0 joined Stanford and
+   pinged. Waiting for the user's results on real hardware.
 3. Done: M5 on the hotspot (WPA2, PMF, WPA3) and HE phase 1.
 4. Low value, not planned: LED (laptops usually have none wired to the
    chip; it would mean GPIO writes for nothing visible) and cfg80211

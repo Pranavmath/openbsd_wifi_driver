@@ -5,9 +5,10 @@ The plan:
 2. Prepare the kernel sources with rtwb, the firmware and a GRUB entry
    on Linux.
 3. Install a stock OpenBSD snapshot into the free space.
-4. On OpenBSD, build and install a kernel with rtwb, the regular OpenBSD
-   way.
-5. Fix the boot so GRUB offers both systems.
+4. On OpenBSD, put GRUB back, then build and install a kernel with
+   rtwb, the regular OpenBSD way.
+5. On Linux, make GRUB the first boot entry again, so it offers both
+   systems.
 
 Paths used below (adjust them to yours):
 
@@ -27,6 +28,19 @@ There is no free space yet.
 
 You need two USB sticks: one for the OpenBSD installer, one (FAT32) to
 carry files from Linux to OpenBSD.
+
+These steps were rehearsed on 2026-12-10, in a UEFI VM (QEMU with
+OVMF), with that day's snapshot and sources:
+- The VM's NVMe disk had this disk's partition layout, with GRUB on the
+  ESP and free space after the Linux partition.
+- The steps from 3a to 6 were followed as written. Two exceptions: in
+  the VM, the boot order was changed through the same firmware
+  interface instead of with efibootmgr, and there was no real Linux
+  behind GRUB's Alpine entry.
+- Afterwards the Linux partitions and their partition table entries
+  were byte-for-byte unchanged.
+- GRUB started OpenBSD, KARL relinked the kernel with rtwb, and with
+  the laptop's card passed through, rtwb0 joined Stanford and pinged.
 
 ## Why there is no custom .iso/.img
 
@@ -76,8 +90,12 @@ Download the installer and its checksums (any mirror works):
     for f in install80.img SHA256 BUILDINFO; do
         wget https://cdn.openbsd.org/pub/OpenBSD/snapshots/amd64/$f
     done
-    sha256sum -c --ignore-missing SHA256     # must say install80.img: OK
-    cat BUILDINFO                            # "Build date: ... <date>"
+    grep install80.img SHA256     # SHA256 (install80.img) = <hash>
+    sha256sum install80.img       # must print the same <hash>
+    cat BUILDINFO                 # Build date: <number> - <date>
+
+(Alpine's busybox `sha256sum -c` can't read OpenBSD's checksum format,
+so compare the two hashes by eye.)
 
 The set number in the file name (80) is what the snapshot uses right
 now. If the mirror lists a different `install*.img`, use that one.
@@ -88,6 +106,9 @@ Put your source clone on the last commit before that build date:
     git fetch origin
     git log -1 --format='%h %cd' --before='<BUILDINFO date>' origin/master
     git switch -c rtwb <that hash>
+
+For example, with `Build date: 1796927294 - Thu Dec 10 18:28:14 UTC
+2026`, use `--before='Thu Dec 10 18:28:14 UTC 2026'`.
 
 ### 3b. Add the driver to the sources
 
@@ -140,8 +161,8 @@ copy two things:
 
 ### 3d. Add OpenBSD to GRUB now
 
-GRUB will chainload OpenBSD's own boot loader, which is put at
-`\EFI\OpenBSD\BOOTX64.EFI` on the ESP in step 5. Append this to
+GRUB will chainload OpenBSD's own boot loader, which the OpenBSD
+installer puts at `\EFI\OpenBSD\BOOTX64.EFI` on the ESP. Append this to
 `/etc/grub.d/40_custom` (as root; keep the lines already in it):
 
     menuentry "OpenBSD" {
@@ -157,7 +178,7 @@ too short to pick an entry. Then regenerate the menu:
 
     grub-mkconfig -o /boot/grub/grub.cfg
 
-The entry won't work until step 5; Linux stays the default.
+The entry won't work until OpenBSD is installed; Linux stays the default.
 
 ### 3e. Write the installer stick
 
@@ -175,33 +196,56 @@ have good defaults; these matter:
 - **Network:** the installer's kernel has no rtwb. Configure `em0` if
   an ethernet cable is plugged in, otherwise answer `done`. The install
   does not need a network.
-- **Root disk:** `sd0` is the NVMe disk; check the size it shows
-  (256 GB). The FAT32 stick may also show up as an sd device: don't
-  pick it.
-- **"Use (W)hole disk GPT or (E)dit the GPT?": answer `E`.**
-  **`W` would erase Linux.** Then, in the fdisk editor:
-  - `p` shows the partitions: the ESP, Linux swap and Linux root are
+- **Root disk:** `sd0` is the NVMe disk; `?` shows each disk's size
+  (sd0 is the 238 GB KIOXIA). The installer stick also shows up as an
+  sd device: don't pick it.
+- **Encrypt the root disk?** `no` (the default).
+- The installer then prints the disk's partitions (ESP, Linux swap,
+  Linux files, and the free space) and asks
+  **"Use (W)hole disk MBR, whole disk (G)PT or (E)dit? [gpt]": type
+  `E`.** Both `W` and `G` would erase the whole disk, Linux included,
+  and so would just pressing Enter, since `gpt` is the default.
+  It then says "You will now create two GPT partitions", one with id
+  'EF' and one with id 'A6'. The ESP you already have is the 'EF' one
+  (it is big enough); only the 'A6' partition is to be created. In the
+  fdisk editor:
+  - `p` shows the partitions: the ESP, Linux swap and Linux files are
     numbered 0-2, followed by the free space you made.
   - `e 3` edits the first unused entry (if 3 is in use, pick the first
-    free number). For the type, enter `A6` (OpenBSD). Accept the
-    default offset and size if they are the start and size of the free
-    space (compare with `p`). Name it `OpenBSD`.
-  - `p` again: the three Linux-era partitions must be unchanged.
+    free number). For the partition id, enter `A6` (OpenBSD). Accept
+    the default offset and size: they are the start and size of the
+    free space (the size may be one sector less; that's fine). Name it
+    `OpenBSD`.
+  - `p` again: entries 0-2 must be unchanged, with `3: OpenBSD` after
+    them.
   - `w` writes the table, `q` leaves.
-- **Disklabel:** `A` (auto layout) is fine. It only uses the OpenBSD
-  partition; the "OpenBSD area" it prints should match it. With 30 GB
-  or more it includes /usr/src and /usr/obj, which the kernel build
-  uses.
+- **Disklabel:** the installer prints its auto-allocated layout; `a`
+  (auto layout, the default) is fine. Its filesystems all lie inside the
+  OpenBSD partition. The ESP and the Linux root appear in the list as
+  `i` (MSDOS) and `j` (ext2fs), but they are only listed, not
+  formatted. With 30 GB or more the layout includes /usr/src and
+  /usr/obj, which the kernel build uses.
 - **Sets:** location `disk`, "already mounted?" `no`. The install
   media is the installer stick: pick its sd device and partition `a`,
   and accept the default path. Keep the default set selection. The
   `comp` set (the compiler) is needed to build the kernel.
+- **"Directory does not contain SHA256.sig. Continue without
+  verification?": `yes`.** Snapshot install images carry only the
+  SHA256 list; you checked the image itself in 3a.
+- At the end, `fw_update` fails without a network. That's expected;
+  it is run again in step 7.
 
-When the installer installs the boot loader, it writes OpenBSD's
-loader to `\EFI\BOOT\BOOTX64.EFI` on the ESP. That file was GRUB's
-copy, and it is what the firmware boots. So after the install the
-laptop boots straight into OpenBSD; step 5 puts GRUB back. Linux
-itself is untouched.
+The installer puts OpenBSD's boot loader on the ESP, which changes how
+the laptop boots:
+- it copies the loader to `\EFI\OpenBSD\BOOTX64.EFI` (which the GRUB
+  entry from 3d chainloads);
+- it overwrites `\EFI\BOOT\BOOTX64.EFI`, GRUB's copy, which the
+  firmware's "EFI Hard Drive" entry boots;
+- it adds a firmware boot entry, "OpenBSD", at the front of the boot
+  order.
+
+So from now on the laptop boots straight into OpenBSD, without GRUB.
+Steps 5a and 6 undo this. Linux itself is untouched.
 
 Reboot, removing the installer stick.
 
@@ -209,21 +253,20 @@ Reboot, removing the installer stick.
 
 Log in as root.
 
-### 5a. Boot loaders
+### 5a. Put GRUB back at the firmware's default path
 
 The ESP is the GPT partition disklabel shows as `MSDOS`, normally
 `sd0i`:
 
     disklabel sd0 | grep -i msdos        # e.g. "i: ... MSDOS"
     mount_msdos /dev/sd0i /mnt
-    ls /mnt/efi/*                        # alpine/grubx64.efi, boot/bootx64.efi
-    mkdir /mnt/efi/openbsd
-    cp /mnt/efi/boot/bootx64.efi /mnt/efi/openbsd/bootx64.efi   # OpenBSD's loader
-    cp /mnt/efi/alpine/grubx64.efi /mnt/efi/boot/bootx64.efi    # GRUB back
+    ls /mnt/efi/*                        # alpine/, boot/ and openbsd/
+    cp /mnt/efi/alpine/grubx64.efi /mnt/efi/boot/bootx64.efi
     umount /mnt
 
-FAT is case-insensitive, so `efi/openbsd/bootx64.efi` is what GRUB
-finds as `/EFI/OpenBSD/BOOTX64.EFI`.
+`efi/openbsd/BOOTX64.EFI`, which the installer wrote, stays: that is
+what GRUB's "OpenBSD" entry starts. (`efi/boot/BOOTIA32.EFI`, also new,
+is for 32-bit firmware and is never used here.)
 
 ### 5b. Firmware and sources
 
@@ -249,19 +292,46 @@ This is the standard procedure from release(8). `/sys` is a link to
     make install        # new /bsd; the previous kernel is kept as /obsd
     reboot
 
-The boot now goes through GRUB: pick "OpenBSD". Alpine is still the
-default entry.
+The build takes several minutes. `make install` also hands the new
+kernel's object files to KARL (OpenBSD's kernel relinking), so from now
+on each boot relinks *your* kernel, with rtwb, in a new random order.
+"Kernel has been relinked and is active on next reboot" in the boot
+messages is normal.
 
-On every boot OpenBSD prints "Failed to verify /bsd's checksum,
-therefore a randomly linked kernel (KARL) is not being built". This is
-expected with a self-built kernel. **Don't run the `sha256 -h` command
-it suggests**: the next boot would then relink the stock kernel, without
-rtwb, over yours.
+This boot still goes straight to OpenBSD (the boot order is fixed in
+step 6). `dmesg | grep rtwb` should show `rtwb0 at pci...`.
 
-If the new kernel misbehaves, the old one is still there: at the
+If the new kernel misbehaves, the stock one is still there: at the
 `boot>` prompt, type `boot /obsd`.
 
-## 6. Use it
+## 6. On Linux: make GRUB the default again
+
+OpenBSD can't change the firmware's boot order itself: a running
+OpenBSD system isn't allowed to write firmware variables. Linux can.
+
+1. Reboot and press F12 for the boot menu. Pick "EFI Hard Drive
+   (... KIOXIA)": that now starts GRUB again (step 5a). Boot Alpine.
+2. As root, look at the boot entries:
+
+       efibootmgr
+
+   Before the install, `BootOrder` was `0000,2002,2001,2003`. Now a
+   new entry `Boot000X* OpenBSD` (X is some number, e.g. 3) is in front:
+   `BootOrder: 000X,0000,2002,2001,2003`.
+3. Put "EFI Hard Drive" back first and OpenBSD's entry last, using
+   the number you saw:
+
+       efibootmgr -o 0000,2002,2001,2003,000X
+
+   (This only reorders the list; nothing is deleted.) Run `efibootmgr`
+   again and check the BootOrder line.
+4. Reboot. GRUB's menu appears with Alpine (the default) and OpenBSD.
+
+If you'd rather not touch the boot order, you can skip this: the
+laptop then boots OpenBSD by default, and F12 > "EFI Hard Drive" gets
+you to GRUB and Alpine.
+
+## 7. Use it
 
     dmesg | grep rtwb          # rtwb0 at pci... address xx:xx:...
 
@@ -295,7 +365,9 @@ devices, e.g. the Intel graphics. It does not touch rtwb's firmware.
 
 - **A newer OpenBSD (sysupgrade -s):** it installs a stock kernel. Bring
   `~/openbsd-src` to the new snapshot's date, keep the rtwb commit on
-  top (`git rebase`), and redo 3c, 5b and 5c.
+  top (`git rebase`), and redo 3c, 5b and 5c. The upgrade also
+  reinstalls the boot loader, overwriting GRUB's copy again, so redo
+  5a too (the boot order from step 6 stays).
 - **A newer rtwb:** copy the files of step 3b again, commit, and redo
   3c, 5b (the tar part) and 5c.
 
