@@ -168,6 +168,7 @@ def fetch_linux():
     run("init", "-q")
     run("remote", "add", "origin", LINUX_GIT)
     run("sparse-checkout", "set", "--no-cone", *LINUX_PATHS)
-    run("fetch", "-q", "--depth", "1", "--filter=blob:none", "origin",
+    # kernel.org has no partial clone; depth 1 of the two paths is ~300 MB.
+    run("fetch", "-q", "--depth", "1", "origin",
         f"refs/tags/{tag}:refs/tags/{tag}")
     run("checkout", "-q", tag)

@@ -665,6 +665,20 @@ def ref_command(name):
                                        if flag else "")
 
 
+def _ref_run_ok(args, console):
+    """A reference run counts only if Linux finished its script and, in
+    the modes that connect, every ping round got replies."""
+    out = open(console, errors="replace").read()
+    if "RTWB-LINUX-DONE" not in out or "Kernel panic" in out:
+        return False
+    if (args.probe_only or args.updown or args.wide or args.monitor
+            or args.scan):
+        return True
+    pings = re.findall(r"(\d+) packets transmitted, (\d+) packets received",
+                       out)
+    return bool(pings) and all(int(rx) > 0 for _, rx in pings)
+
+
 def cmd_trace_linux(args):
     """Run stock Linux rtw89 against the card, recording all MMIO."""
     if args.save and args.no_trace:
@@ -721,6 +735,9 @@ def cmd_trace_linux(args):
     print(f"console: {vm.path('serial.log')}\nmmio trace: {vm.path('qemu.log')}")
     if args.save:
         name = ref_name(args)
+        if not _ref_run_ok(args, vm.path("serial.log")):
+            raise SystemExit(f"not saved as {name}: the run did not complete "
+                             "(see the console above)")
         os.makedirs(config.TRACES, exist_ok=True)
         for src, ext in (("qemu.log", ".log"), ("serial.log", ".console")):
             dst = os.path.join(config.TRACES, name + ext)
