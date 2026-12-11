@@ -4,6 +4,7 @@
 import argparse
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -644,8 +645,30 @@ def cmd_bench(args):
     return 0
 
 
+# The reference trace each `trace-linux' mode records, saved with --save
+# as vm/ref/traces/<name>.log (MMIO) and <name>.console (serial console).
+REF_NAMES = [("probe_only", "linux-probe"), ("updown", "linux-updown"),
+             ("wide", "linux-wide"), ("monitor", "linux-monitor"),
+             ("scan", "linux-scan"), ("suspend", "linux-suspend"),
+             ("wpa3", "linux-wpa3"), ("pmf", "linux-wpa-pmf"),
+             ("wpa", "linux-wpa")]
+REF_DEFAULT = "linux-connect-h2c"
+
+
+def ref_name(args):
+    return next((n for a, n in REF_NAMES if getattr(args, a)), REF_DEFAULT)
+
+
+def ref_command(name):
+    flag = next((a for a, n in REF_NAMES if n == name), None)
+    return "./t trace-linux --save" + (f" --{flag.replace('_', '-')}"
+                                       if flag else "")
+
+
 def cmd_trace_linux(args):
     """Run stock Linux rtw89 against the card, recording all MMIO."""
+    if args.save and args.no_trace:
+        raise SystemExit("--save needs the trace")
     if args.probe_only:
         script = ""
     elif args.updown:
@@ -696,6 +719,15 @@ def cmd_trace_linux(args):
         else:
             vm.wait(30)
     print(f"console: {vm.path('serial.log')}\nmmio trace: {vm.path('qemu.log')}")
+    if args.save:
+        name = ref_name(args)
+        os.makedirs(config.TRACES, exist_ok=True)
+        for src, ext in (("qemu.log", ".log"), ("serial.log", ".console")):
+            dst = os.path.join(config.TRACES, name + ext)
+            shutil.copyfile(vm.path(src), dst + ".part")
+            os.chmod(dst + ".part", 0o600)
+            os.replace(dst + ".part", dst)
+        print(f"saved as reference {config.TRACES}/{name}.{{log,console}}")
     return 0
 
 
@@ -703,12 +735,21 @@ def cmd_tracecheck(args):
     """Check our last MMIO trace against the Linux reference allowlist."""
     from rtwbt import regnames, trace
     ours = args.trace or os.path.join(config.RUN, "test", "qemu.log")
-    refs = [os.path.join(config.VM, "ref", "traces", f)
-            for f in ("linux-probe.log", "linux-connect.log",
-                      "linux-connect-2.log", "linux-connect-h2c.log",
-                      "linux-updown.log", "linux-wpa.log",
-                      "linux-wpa-pmf.log", "linux-wpa3.log",
-                      "linux-suspend.log")]
+    # linux-probe first: the trim check below uses its first reads.
+    need = ["linux-probe", "linux-connect-h2c", "linux-updown", "linux-wpa",
+            "linux-wpa-pmf", "linux-wpa3", "linux-suspend"]
+    missing = [n for n in need
+               if not os.path.exists(os.path.join(config.TRACES, n + ".log"))]
+    if missing:
+        print("missing Linux reference traces; record them with:")
+        for n in missing:
+            print(f"  {ref_command(n)}")
+        return 1
+    # Older recordings of the connect scenario, before the H2C kprobes,
+    # if present; each only adds registers Linux wrote.
+    extra = [n for n in ("linux-connect", "linux-connect-2")
+             if os.path.exists(os.path.join(config.TRACES, n + ".log"))]
+    refs = [os.path.join(config.TRACES, n + ".log") for n in need + extra]
     # Registers rtw89 writes only on data-dependent branches the reference
     # runs never took. Each entry must cite the rtw89 code that writes it.
     allowed = {
@@ -815,7 +856,8 @@ def main():
     sub.add_parser("build-up", help="start the build VM")
     sub.add_parser("build-down", help="shut down the build VM")
     sub.add_parser("fetch", help="download and verify the selected OpenBSD's "
-                   "install sets and kernel source (RTWB_OBSD)")
+                   "install sets and kernel source (RTWB_OBSD), and the "
+                   "Linux rtw89 reference source")
     b = sub.add_parser("boot", help="boot the test VM with the card and inspect it")
     b.add_argument("--stock", action="store_true", help="stock GENERIC.MP kernel from disk")
     b.add_argument("--no-card", action="store_true", help="don't pass the card through")
@@ -856,6 +898,9 @@ def main():
                          "per driver; it is the user's data plan)")
     tl = sub.add_parser("trace-linux", help="record Linux rtw89 reference trace")
     tl.add_argument("--no-trace", action="store_true")
+    tl.add_argument("--save", action="store_true",
+                    help="keep the trace as this mode's reference in "
+                         "vm/ref/traces (see REF_NAMES)")
     tl.add_argument("--probe-only", action="store_true",
                     help="only load the driver (attach path), no interface bring-up")
     tl.add_argument("--updown", action="store_true",

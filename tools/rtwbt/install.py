@@ -80,9 +80,18 @@ def _stage_tree():
     with open(os.path.join(http, "install.conf"), "w") as f:
         f.write(INSTALL_CONF.format(rootpw=_rootpw(), http=config.GUEST_HTTP_ADDR,
                                     rel=config.OBSD_REL, srel=config.OBSD_SETS_REL))
-    if os.path.exists(config.SSH_KEY + ".pub"):
-        shutil.copy(config.SSH_KEY + ".pub", os.path.join(http, "authorized_keys"))
+    _ssh_key()
+    shutil.copy(config.SSH_KEY + ".pub", os.path.join(http, "authorized_keys"))
     return tftp, http
+
+
+def _ssh_key():
+    """The harness' key for root ssh into the VMs (no passphrase; the VMs
+    only listen on 127.0.0.1)."""
+    if not os.path.exists(config.SSH_KEY):
+        os.makedirs(config.SSH_DIR, mode=0o700, exist_ok=True)
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "",
+                        "-C", "rtwb-harness", "-f", config.SSH_KEY], check=True)
 
 
 def _install(tftp, http, echo):

@@ -1,15 +1,16 @@
-"""Download what an OpenBSD version needs: install sets and kernel source.
+"""Download what an OpenBSD version needs: install sets and kernel source;
+and the Linux rtw89 source the harness uses as its reference.
 
-The sets come from the OpenBSD mirror and are checked against SHA256.sig.
-The host has no signify(1), so the signature is verified by the OpenBSD
-8.0 build VM, whose keys came with a signed release; the host then checks
-each file against the verified SHA256 list.
+The sets come from the OpenBSD mirror and are checked against SHA256.sig,
+whose signature the host verifies itself (signify.py: Ed25519 via
+openssl, OpenBSD's public keys pinned in the repository).
 
-A release has sys.tar.gz on the mirror. A snapshot has no source tarball:
-its kernel source is the tree at the last commit before the snapshot's
-build (BUILDINFO), taken from the GitHub mirror of the OpenBSD tree, so
-that the kernel we build matches the snapshot's userland (ifconfig and
-the net80211 ioctls in particular).
+A release has sys.tar.gz on the mirror, signed in the release
+directory's own SHA256.sig. A snapshot has no source tarball: its kernel
+source is the tree at the last commit before the snapshot's build
+(BUILDINFO), taken from the GitHub mirror of the OpenBSD tree, so that
+the kernel we build matches the snapshot's userland (ifconfig and the
+net80211 ioctls in particular).
 """
 
 import datetime
@@ -22,7 +23,7 @@ import subprocess
 import tarfile
 import urllib.request
 
-from . import config, ssh
+from . import config, signify
 
 MIRROR = "https://cdn.openbsd.org/pub/OpenBSD"
 GIT = "https://github.com/openbsd/src.git"
@@ -41,33 +42,46 @@ def _get(url, dest):
 
 
 def _verify_sig(sigfile):
-    """Have the 8.0 build VM verify SHA256.sig; return the signed list."""
-    if config.OBSD == "8.0":
-        raise SystemExit("the 8.0 sets cannot verify themselves")
-    port = config.BUILD_SSH_PORT
-    subprocess.run([os.path.join(config.ROOT, "t"), "build-up"],
-                   env=dict(os.environ, RTWB_OBSD="8.0"), check=True)
-    ssh.run(port, "cat > /tmp/SHA256.sig", input=open(sigfile, "rb").read())
-    for key in ("openbsd-81-base.pub", "openbsd-80-base.pub"):
-        r = ssh.run(port, f"signify -V -e -p /etc/signify/{key} "
-                    f"-x /tmp/SHA256.sig -m /tmp/SHA256", check=False,
-                    capture=True)
-        if r.returncode == 0:
-            print(f"SHA256.sig: signature verified with {key}")
-            return ssh.run(port, "cat /tmp/SHA256", capture=True).stdout.decode()
-    raise SystemExit("SHA256.sig: signature verification FAILED")
+    """Verify SHA256.sig; return the signed SHA256 list."""
+    signed, key = signify.verify_embedded(sigfile)
+    print(f"{os.path.basename(sigfile)}: signature verified with {key}")
+    return signed
 
 
-def _check_sums(signed, names):
+def _check_sums(signed, names, d=None):
     sums = dict(re.findall(r"SHA256 \((\S+)\) = ([0-9a-f]{64})", signed))
     for n in names:
         h = hashlib.sha256()
-        with open(os.path.join(config.DL, n), "rb") as f:
+        with open(os.path.join(d or config.DL, n), "rb") as f:
             for chunk in iter(lambda: f.read(1 << 20), b""):
                 h.update(chunk)
         if sums.get(n) != h.hexdigest():
             raise SystemExit(f"{n}: checksum mismatch")
     print(f"checksums OK: {', '.join(names)}")
+
+
+def _unpack_sys(tgz):
+    """Unpack sys.tar.gz into config.OBSD_SYS for the host compile check."""
+    top = os.path.dirname(config.OBSD_SYS)
+    shutil.rmtree(top, ignore_errors=True)
+    os.makedirs(top)
+    with tarfile.open(tgz) as t:
+        t.extractall(top, filter="data")
+
+
+def _release_sys():
+    """A release's sys.tar.gz, checked against the release directory's
+    signed SHA256 list."""
+    tgz = os.path.join(config.DL, "sys.tar.gz")
+    sig = os.path.join(config.DL, "src-SHA256.sig")
+    base = f"{MIRROR}/{config.OBSD_REL}"
+    if not os.path.exists(sig):
+        _get(f"{base}/SHA256.sig", sig)
+    if not os.path.exists(tgz):
+        print("fetching sys.tar.gz")
+        _get(f"{base}/sys.tar.gz", tgz)
+    _check_sums(_verify_sig(sig), ["sys.tar.gz"])
+    _unpack_sys(tgz)
 
 
 def _snapshot_sys(build_date):
@@ -122,3 +136,38 @@ def fetch():
     if config.OBSD == "snapshot":
         stamp = int(re.search(r"Build date: (\d+)", info)[1])
         _snapshot_sys(datetime.datetime.fromtimestamp(stamp, datetime.UTC))
+    else:
+        _release_sys()
+    fetch_linux()
+
+
+# The Linux source the reference traces come from: rtw89 (ported from,
+# and the register names tracecheck prints) and cfg80211's regulatory
+# code. It must be the version of the host kernel the reference VM boots
+# (linuxref.py uses the host's own kernel and modules).
+LINUX_GIT = "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git"
+LINUX_PATHS = ["drivers/net/wireless/realtek/rtw89", "net/wireless"]
+
+
+def fetch_linux():
+    dest = config.LINUX_SRC
+    tag = "v" + os.uname().release.split("-")[0]
+    run = lambda *a, **k: subprocess.run(["git", "-C", dest] + list(a),
+                                         check=True, **k)
+    if os.path.isdir(os.path.join(dest, ".git")):
+        have = run("describe", "--tags", "--exact-match", capture_output=True,
+                   text=True).stdout.strip()
+        if have == tag:
+            print(f"linux reference source: {tag} (present)")
+            return
+        print(f"linux reference source is {have}, host kernel is {tag}: "
+              "refetching")
+        shutil.rmtree(dest)
+    print(f"fetching linux reference source {tag} (rtw89, net/wireless)")
+    os.makedirs(dest)
+    run("init", "-q")
+    run("remote", "add", "origin", LINUX_GIT)
+    run("sparse-checkout", "set", "--no-cone", *LINUX_PATHS)
+    run("fetch", "-q", "--depth", "1", "--filter=blob:none", "origin",
+        f"refs/tags/{tag}:refs/tags/{tag}")
+    run("checkout", "-q", tag)

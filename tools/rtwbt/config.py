@@ -36,6 +36,11 @@ FW_NAME = "rtw8852b_fw-2.bin"
 FW_HOST = "/lib/firmware/rtw89/" + FW_NAME + ".zst"
 FW_DIR = os.path.join(VM, "fw")
 
+# Linux reference: rtw89 source (`./t fetch') and the MMIO traces of stock
+# rtw89 (`./t trace-linux --save').
+LINUX_SRC = os.path.join(VM, "ref", "linux")
+TRACES = os.path.join(VM, "ref", "traces")
+
 # The laptop's RTL8852BE. Only ever handed to VMs via the rtwb-vfio helper.
 WIFI_PCI = "0000:2b:00.0"
 VFIO_HELPER = "/usr/local/sbin/rtwb-vfio"
