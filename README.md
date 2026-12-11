@@ -1,0 +1,1 @@
+# RTL8852BE OpenBSD Driver
