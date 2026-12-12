@@ -24,7 +24,9 @@ already off, which OpenBSD needs. Its disk is the 256 GB KIOXIA NVMe:
 | nvme0n1p2 | 4 GB | Linux swap |
 | nvme0n1p3 | 234 GB | Alpine root, ext4, ~22 GB used |
 
-There is no free space yet.
+That was the layout before step 2. After the shrink (done 2026-12-12),
+nvme0n1p3 is 307200000 sectors (146.5 GiB) and the free space after it
+starts at sector 316639232, about 87.5 GiB.
 
 You need two USB sticks: one for the OpenBSD installer, one (FAT32) to
 carry files from Linux to OpenBSD.
@@ -74,6 +76,17 @@ shrinks the filesystem and the partition together.
    84 GiB for OpenBSD; 30 GiB or more is plenty for OpenBSD with the
    kernel sources.
 4. Apply, reboot into Linux, and check it still boots normally.
+5. Check that the filesystem really fits in the smaller partition (the
+   OpenBSD partition will start right after it). `dumpe2fs` is in the
+   e2fsprogs-extra package:
+
+       doas apk add e2fsprogs-extra
+       doas dumpe2fs -h /dev/nvme0n1p3 | grep 'Block count'
+       cat /sys/block/nvme0n1/nvme0n1p3/size
+
+   The block count (4096-byte blocks) must be at most the partition
+   size (512-byte sectors) divided by 8. With the 307200000 sectors
+   above, that is 38400000.
 
 ## 3. Prepare on Linux
 
@@ -148,17 +161,30 @@ Check and commit:
 ### 3c. Put the files on the FAT32 stick
 
 Format a stick as FAT32 if needed, mount it (here at /mnt/usb), and
-copy two things:
+copy three things:
 
 - the kernel source tree;
-- the stock Realtek firmware, decompressed but otherwise unmodified.
+- the stock Realtek firmware, decompressed but otherwise unmodified;
+- the ESP backup from step 1.
 
     tar -czf /mnt/usb/rtwb-sys.tar.gz -C ~/openbsd-src sys
     zstd -dc /lib/firmware/rtw89/rtw8852b_fw-2.bin.zst > /mnt/usb/rtw8852b_fw-2.bin
     sha256sum /mnt/usb/rtw8852b_fw-2.bin
     # 0b8b054e2e4ac0a5643bb13ad4618d0f1f369a02720602afb9ff0c8ec987aaba
+    doas cp -r /root/esp-backup /mnt/usb/
     cp ~/openbsd_wifi_driver/INSTALL.md /mnt/usb/    # to read on OpenBSD
     umount /mnt/usb
+
+Why the ESP backup goes on the stick: the OpenBSD installer writes its
+boot loader to the ESP. If OpenBSD can't mount the ESP, the installer
+repairs and then reformats it (installboot), which would delete GRUB.
+That is unlikely with a normal FAT32 ESP and didn't happen in the
+rehearsal. If it ever does, the backup on the stick can be copied back
+from OpenBSD (`mount_msdos` both, then `cp -r`), with no need to boot
+Linux first.
+
+If you already made the stick before the driver changed, redo 3b and
+this step, so the tarball has the current driver.
 
 ### 3d. Add OpenBSD to GRUB now
 
@@ -215,8 +241,11 @@ have good defaults; these matter:
   - `e 3` edits the first unused entry (if 3 is in use, pick the first
     free number). For the partition id, enter `A6` (OpenBSD). Accept
     the default offset and size: they are the start and size of the
-    free space (the size may be one sector less; that's fine). Name it
-    `OpenBSD`.
+    free space (the size may be one sector less; that's fine). On this
+    disk the default offset must be `316639232` and the size about
+    `183478926` sectors (fdisk picks the largest free gap, not the
+    small one before the ESP). If the offset is different, don't
+    write: `q` without `w` changes nothing. Name it `OpenBSD`.
   - `p` again: entries 0-2 must be unchanged, with `3: OpenBSD` after
     them.
   - `w` writes the table, `q` leaves.
@@ -300,7 +329,15 @@ on each boot relinks *your* kernel, with rtwb, in a new random order.
 messages is normal.
 
 This boot still goes straight to OpenBSD (the boot order is fixed in
-step 6). `dmesg | grep rtwb` should show `rtwb0 at pci...`.
+step 6). `dmesg | grep rtwb` should show `rtwb0 at pci...`, and this
+line:
+
+    rtwb0: ACPI SAR limits: 2 GHz 19 dBm, 5 GHz 15 dBm
+
+These are the laptop's own TX power caps from its ACPI tables, the ones
+Linux applies. If dmesg says `no ACPI SAR limits found` instead, rtwb
+refuses to bring the interface up (it would transmit louder than Linux);
+send me the full dmesg.
 
 If the new kernel misbehaves, the stock one is still there: at the
 `boot>` prompt, type `boot /obsd`.
@@ -316,13 +353,14 @@ OpenBSD system isn't allowed to write firmware variables. Linux can.
 
        efibootmgr
 
-   Before the install, `BootOrder` was `0000,2002,2001,2003`. Now a
-   new entry `Boot000X* OpenBSD` (X is some number, e.g. 3) is in front:
-   `BootOrder: 000X,0000,2002,2001,2003`.
+   Before the install, `BootOrder` was `0000,2003,2002,2001` (checked
+   2026-12-12). Now a new entry `Boot000X* OpenBSD` is in front:
+   `BootOrder: 000X,0000,2003,2002,2001`. X is a free number; 0003 is
+   already taken by a USB device entry, so it is probably 0004.
 3. Put "EFI Hard Drive" back first and OpenBSD's entry last, using
    the number you saw:
 
-       efibootmgr -o 0000,2002,2001,2003,000X
+       efibootmgr -o 0000,2003,2002,2001,000X
 
    (This only reorders the list; nothing is deleted.) Run `efibootmgr`
    again and check the BootOrder line.
@@ -378,7 +416,7 @@ The driver is the code tested in the VM against the real chip:
 - It never writes the chip's efuse or flash.
 - It uses only Realtek's stock firmware.
 - Its TX power stays at or below Linux's, including this laptop's ACPI
-  limits.
+  limits; without those limits it doesn't start (step 5c).
 
 If the interface acts strangely, do `ifconfig rtwb0 down`, then save
 `dmesg` (and, with RTWB_DEBUG, the output after `ifconfig rtwb0 debug
