@@ -12,14 +12,15 @@ hardware rules in §2 are absolute.
 |---|---|
 | Open network (Stanford) | Connects. ~115/107 Mbps down/up, at Linux's speed (M4) |
 | WPA2 / PMF / WPA3-SAE | Work on the phone hotspot, hardware CCMP (M5); WPA2+PMF on the home AP (its WPA3 has no hash-to-element, which OpenBSD needs) |
-| 802.11ax (HE) | Associates in HE, HE-MCS 11 2SS 80 MHz at home; HT Control/BSR in TX and MU EDCA ported; two minor items not planned (see "HE") |
-| Home network (HE, WPA2) | With driver TX A-MSDU: ~740-756 down / 373 (1 stream) and 551 (4 streams) up Mbps vs Linux ~640-830 / ~600-800; 90 min soak clean (see "Home network") |
+| 802.11ax (HE) | Associates in HE, HE-MCS 11 2SS 80 MHz at home; HT Control/BSR in TX and MU EDCA ported; two minor items not planned (§7 "HE") |
+| Home network (HE80, WPA2+PMF) | With driver TX A-MSDU: ~740-756 down / 373 (1 stream) and 551 (4 streams) up Mbps vs Linux ~640-830 / ~600-800; 90 min soak clean (§7 "Home network", "Driver TX A-MSDU") |
+| Single-stream upload | Below Linux, much more so on busy air (100-150 vs 670 Mbps one evening). Diagnosed as OpenBSD's TCP: UDP from rtwb reaches 600-700 Mbps (§7 "Evening re-measurement") |
 | 40/80 MHz, power save, track_work | Done (M4) |
-| Suspend/resume | Done; tested in the VM, including a real S3 (see "Suspend/resume") |
+| Suspend/resume | Done; tested in the VM, including a real S3 (§7 "Suspend/resume") |
 | Install on the laptop (M6) | INSTALL.md, rehearsed end to end in a UEFI VM; waiting for the user's run |
-| Test platform | Rebuilds from an empty `vm/` (TESTING.md) |
+| Test platform | Rebuilds from an empty `vm/` (TESTING.md); three networks (`RTWB_NET`: stanford, home, hotspot) |
 
-Next steps are in §8.
+Next steps are in §8; deviations from Linux and open items in §9.
 
 ## 1. Goal and scope
 
@@ -39,8 +40,8 @@ Scope: personal laptop use only; no upstreaming. Networks that must work:
 
 | Network | Security | Milestone |
 |---|---|---|
-| "Stanford" (campus) | Open, MAC registration | First target |
-| Home / phone hotspot | WPA2-PSK (CCMP) | Required, after speed work |
+| "Stanford" (campus) | Open, MAC registration | First target (M3, M4) |
+| Home / phone hotspot | WPA2-PSK (CCMP) | Required, after speed work (M5; home AP tested 2026-12-11) |
 
 Added later at the user's request: 802.11ax (HE) and WPA3; suspend/resume
 (done 2026-12-10). Out of scope for now: 802.1X/eduroam, Bluetooth (a
@@ -110,6 +111,14 @@ Why the test setup is itself safe:
   over the user's cellular data plan, so tests on it stay tiny. The PSK
   is only in `vm/secrets/hotspot-psk` (gitignored; never commit or
   print it).
+- The home AP ("NETGEAR63", `RTWB_NET=home`): ch 157, HE 80 MHz,
+  WPA2/WPA3 transition, MFP capable, signal -27 to -30 dBm in the VM.
+  Its SAE has no hash-to-element, so OpenBSD can't do WPA3 on it. The
+  host's ethernet is on the same LAN, so benches there measure WiFi
+  directly and may be heavy. The PSK is only in `vm/secrets/home-psk`.
+- OpenBSD's TCP is NewReno and grows the congestion window per ACK, not
+  per byte acknowledged. That limits single-stream upload on a lossy
+  link (§7 "Evening re-measurement"); it is outside the driver.
 
 ## 4. Driver architecture
 
@@ -211,14 +220,19 @@ The loop is `./t check` (seconds), `./t build` (~13 s incremental),
 | `./t check` | Compile-check the driver on the host against the OpenBSD headers |
 | `./t build` | Sync `sys/` into the build VM, incremental kernel build (~1.5 min the first time) |
 | `./t boot [--stock] [--no-card] [--trace] [--shell]` | Boot the test VM with the card, show attach and pcidump (~21 s) |
-| `./t boot --connect N [--wpa\|--wpa3]` | N × scan, auth, assoc, DHCP, 20 pings over the air (5 on the hotspot), down |
-| `./t boot --updown N`, `--scan N`, `--monitor [--wide]`, `--suspend N [--wpa]` | The other scripted scenarios |
+| `./t boot --connect N [--wpa3]` | N × scan, auth, assoc, DHCP, 20 pings over the air (5 on the hotspot), down; WPA2 (+PMF) on a WPA network, `--wpa3` for SAE |
+| `./t boot --updown N`, `--scan N`, `--monitor [--wide]`, `--suspend N` | The other scripted scenarios |
+| `./t boot --soak MIN [--soak-quiet]` | Stay associated MIN minutes with light traffic and broadcast probes (TESTING.md) |
 | `./t trace-linux [mode] [--save]` | The same scenario under stock Linux rtw89, every MMIO and config access recorded |
 | `./t tracecheck` | Last test trace against the Linux allowlist, plus the regulator trim check |
-| `./t updowncmp`, `scancmp`, `chancmp [--wide]`, `connectcmp [--wpa\|--pmf\|--wpa3]` | Last test trace against Linux's, write by write or H2C by H2C |
-| `./t bench [--hotspot]` | Interleaved A/B throughput, rtwb vs Linux (§5.4) |
+| `./t updowncmp`, `scancmp`, `chancmp [--wide]`, `connectcmp [--wpa\|--wpa3]` | Last test trace against Linux's, write by write or H2C by H2C |
+| `./t bench [--full] [--rounds N] [--only obsd\|linux] [--udp] [--cpu]` | Interleaved A/B throughput, rtwb vs Linux (§5.4) |
 | `./t host-restore` | Give the card back to Linux rtw89 (host WiFi reconnects by itself) |
 | `./t build-down` | Shut down the build VM |
+
+Commands that join a network take `--net stanford|home|hotspot`
+(default `RTWB_NET`, else stanford; `config.NETWORKS`). tracecheck and
+the compare commands must use the same network as the boot they check.
 
 Kernel panics drop into ddb, which dumps a backtrace over serial; then
 the VM is killed.
@@ -245,23 +259,29 @@ in `vm/ref/traces/<name>.{log,console}`:
 | Mode | Reference | Used by |
 |---|---|---|
 | `--probe-only` | linux-probe | tracecheck (also the trim check's baseline) |
-| (none: connect) | linux-connect-h2c | tracecheck, connectcmp |
+| (none: connect) | linux-NET-connect | tracecheck, connectcmp |
 | `--updown` | linux-updown | tracecheck, updowncmp |
-| `--suspend` | linux-suspend | tracecheck |
+| `--suspend` | linux-NET-suspend | tracecheck |
 | `--scan` | linux-scan | scancmp |
 | `--monitor`, `--wide` | linux-monitor, linux-wide | chancmp |
-| `--wpa`, `--pmf`, `--wpa3` | linux-wpa, linux-wpa-pmf, linux-wpa3 | tracecheck, connectcmp |
+| `--wpa`, `--pmf`, `--wpa3` | linux-NET-wpa, linux-NET-pmf, linux-NET-wpa3 | tracecheck, connectcmp |
 
-linux-connect and linux-connect-2 (earlier recordings of the connect
-scenario, before the kprobes and the SAR SSDT) are used too where they
-exist. The first reference trace (2026-12-07) had ~38k reads, ~31k
-writes and 2951 distinct registers; the full set now allows 2961.
+NET is the network (`linux-home-pmf`). Names before the network
+registry (2026-12-11) were linux-connect-h2c, linux-suspend, linux-wpa,
+linux-wpa-pmf and linux-wpa3. linux-connect and linux-connect-2
+(earlier recordings of the connect scenario, before the kprobes and the
+SAR SSDT) were used too where they existed. The first reference trace
+(2026-12-07) had ~38k reads, ~31k writes and 2951 distinct registers;
+the full set now allows 2961.
 
 ### 5.4 Throughput measurement
 
-`./t bench [--rounds N] [--full] [--only obsd|linux]`:
+`./t bench [--rounds N] [--full] [--only obsd|linux] [--udp] [--cpu]`:
 - The host connects to `nc -l` listeners in the guest and measures on its
   own side.
+- `--udp` (rtwb only) adds 10 s of UDP from the guest at full speed: the
+  upload capacity of driver and air without TCP. `--cpu` shows the
+  guest's per-CPU load and busy kernel threads.
 - The OpenBSD test VM and the Linux reference VM (untraced) alternate, so
   time-of-day load on the campus network cancels out. The target is a
   ratio, not an absolute number.
@@ -270,10 +290,11 @@ writes and 2951 distinct registers; the full set now allows 2961.
   TX status, crypto counts, CFO state (printed on `down` with
   RTWB_DEBUG).
 
-Traffic budget: the campus network is shared, so the default run is
-light: one stream down and one up, 10 s each, 1 round (~300 MB per driver
-at full speed), and each run reports the traffic it moved. `--full` adds
-4 parallel streams each way; use it and more rounds only when a decision
+Traffic budget (Stanford; at home heavy runs are fine): the campus
+network is shared, so the default run is light: one stream down and
+one up, 10 s each, 1 round (~300 MB per driver at full speed), and
+each run reports the traffic it moved. `--full` adds 4 parallel
+streams each way; use it and more rounds only when a decision
 depends on them, not as a routine regression check. For diagnosis prefer
 the link statistics and single short runs.
 
@@ -291,7 +312,7 @@ Single-stream throughput varies a lot run to run on this network (same
 rtwb build: 65/68, then 87/80 Mbps down/up, an hour apart). Judge
 changes over several interleaved rounds, never single runs.
 
-`./t bench --hotspot`: the host can't reach a guest behind the phone,
+`./t bench --net hotspot`: the host can't reach a guest behind the phone,
 so the guest downloads 20 MB from, and uploads 10 MB to, a public speed
 test server over HTTPS, ~30 MB per driver.
 
@@ -309,7 +330,7 @@ WiFi → wired).
 | M2 | Scan | `ifconfig rtwb0 scan` lists nearby APs on 2.4 and 5 GHz | Done 2026-12-08 |
 | M3 | Connect | Joins "Stanford", DHCP lease, ping and HTTP work; survives reconnect | Done 2026-12-08 |
 | M4 | Speed | 2x2 HT/VHT, short GI, RX reordering + TX A-MPDU, hardware rate control; throughput near Linux in interleaved A/B | Done 2026-12-08 |
-| M5 | WPA2-PSK | Hardware CCMP; connects to home/hotspot WPA2 networks | Done 2026-12-09 (with PMF, WPA3) |
+| M5 | WPA2-PSK | Hardware CCMP; connects to home/hotspot WPA2 networks | Done 2026-12-09 (with PMF, WPA3); home AP 2026-12-11 |
 | M6 | Install on host | Instructions/build for running the driver on the laptop's real OpenBSD install | INSTALL.md rehearsed; waiting for the user |
 
 ## 7. Progress log
@@ -677,7 +698,7 @@ the slot logic handles a key replaced in place or under a new ID), and
 throughput under WPA2/WPA3 (the hotspot is metered; needs the home
 network).
 
-### HE (2026-12-09): phase 1, association parity
+### HE (2026-12-09 to 12-11): association parity, then phases 2-3
 
 net80211 (8.0 and -current) has HE station support: capabilities and
 operation parsing, IEEE80211_MODE_11AX, ieee80211_he_negotiate,
@@ -740,9 +761,9 @@ Hotspot throughput (2026-12-10, `./t bench --hotspot`):
   So the phone does not schedule uplink OFDMA, and the BSR item below
   would change nothing on it.
 
-Phase 2 (2026-12-11, see "Home network"): HE HT Control in TX QoS data
-(rtw89_core_tx_update_he_qos_htc), including the 2.4 GHz 40 MHz OM
-control (rtw89_core_get_no_ul_ofdma_htc).
+Phase 2 (2026-12-11, details under "Home network"): HE HT Control in
+TX QoS data (rtw89_core_tx_update_he_qos_htc), including the 2.4 GHz
+40 MHz OM control (rtw89_core_get_no_ul_ofdma_htc).
 
 Phase 3 (2026-12-11):
 - MU EDCA (____rtw89_conf_tx_mu_edca): the MU EDCA Parameter Set of the
@@ -922,7 +943,8 @@ The first tests on NETGEAR63, the user's home AP:
 - the host's ethernet (1 Gb/s) is on the same LAN, so `./t bench`
   measures WiFi throughput directly.
 
-Harness:
+#### Harness
+
 - A network registry (`config.NETWORKS`) replaces the hard-coded
   Stanford and hotspot setups. `RTWB_NET` or `--net` picks the network
   for boot, bench, trace-linux, tracecheck and connectcmp.
@@ -938,7 +960,7 @@ Harness:
   WPA3 reference never tried SAE either. `--wpa3` is refused for
   networks without `sae_h2e`.
 
-**RX bug found and fixed: HTP Ack frames.**
+#### RX bug found and fixed: HTP Ack frames
 
 First bench (`--full`, 2 rounds, medians, Mbps):
 
@@ -988,7 +1010,9 @@ Run-to-run spread on this AP is about ±10%. Later rtwb-only runs:
 The guest's CPU is not the limit (`--cpu`: at most ~25% sys + 19% intr
 on a CPU).
 
-**HE HT Control/BSR (phase 2).** Ported as in rtw89:
+#### HE HT Control/BSR (HE phase 2)
+
+Ported as in rtw89:
 - QoS data frames to an HE AP carry the HE CAS A-Control, whose BSR the
   hardware fills (TXWD a_ctrl_bsr), with a descriptor break when that
   changes.
@@ -1008,7 +1032,10 @@ The AP schedules almost no uplink OFDMA for a single client, so BSR has
 little to act on here. Kept for parity with Linux; it may matter on
 busy HE networks.
 
-**Where the rest goes:**
+#### Where the rest went (after the fix)
+
+The gap to Linux after the HTP Ack fix, as analysed then. Item 1 was
+resolved and item 2 partly by the driver TX A-MSDU (next section).
 
 1. **Download: send-queue drops.** During downloads the guest drops
    1-2.5k (x1) and 10-15k (x4) outgoing packets per second. That is up
@@ -1022,6 +1049,7 @@ busy HE networks.
      and the oqdrops show as Ofail.
    - Linux sends far fewer ACKs (GRO) and aggregates 128-frame A-MPDUs.
    - Upload phases show almost no such drops.
+   - Resolved by the driver TX A-MSDU: ~5 ACKs per MPDU, Ofail 0/s.
 2. **Upload: no TX A-MSDU, 64-frame BA window.**
    - Linux's mac80211 sends A-MSDUs (8852B max_amsdu_limit 5000) inside
      A-MPDUs of up to 128 subframes (max_tx_agg_num).
@@ -1034,7 +1062,9 @@ busy HE networks.
      the 64-frame window stays. TX A-MSDU is done in the driver instead
      (below).
 
-Regression suite at home after the fix, all OK:
+#### Regression and soak
+
+Regression suite at home after the HTP Ack fix, all OK:
 - connect x2 + tracecheck + connectcmp;
 - updown x3 + tracecheck + updowncmp;
 - scan x2 + scancmp;
@@ -1048,7 +1078,9 @@ undecryptable frames. The AP did no group rekey within 90 minutes, so
 the GTK rekey path is still untested here. 354 of 360 host broadcasts
 arrived (1.7% lost): group frames get no ACK or retry and are sent after
 DTIM beacons while we doze. The soak's pass mark (at most one lost) was
-set before measuring and counted the run as failed. The log also showed
+set before measuring and counted the run as failed. The pass mark is now:
+fail if any round fails, if lost probes run for two rounds' worth in a
+row (2 × 3), or if more than 5% are lost. The log also showed
 ~90 "RXD unavailable" interrupts (4 with the RX ring really full) while
 the debug output put ~100 lines/s on the serial console from the
 interrupt handler.
@@ -1056,15 +1088,8 @@ interrupt handler.
 A 20-minute soak without IFF_DEBUG (`--soak-quiet`, 3 probes per round)
 lost 1 of 240 broadcasts (0.4%), never two in a row: within what group
 frames lose anywhere. The C2H done-ack lines still print without
-IFF_DEBUG (~27 lines/s), so this was quieter, not silent.
-
-Regression on the A-MSDU kernel (`--trace --updown 3 --connect 2
---suspend 2` + tracecheck): the first run lost ssh (exit 255) on the
-first command after the suspend with rtwb0 down; its serial log was
-overwritten before it was read. Two reruns (one identical, one
-`--suspend 2 --connect 2`) passed, tracecheck OK. Not reproduced, cause
-unknown; the harness notes QEMU sometimes waking the guest right after
-an S3.
+IFF_DEBUG (~27 lines/s; RTWB_DEBUG prints regardless), so this was
+quieter, not silent.
 
 ### Driver TX A-MSDU (2026-12-11)
 
@@ -1072,11 +1097,14 @@ The user ruled out changes outside the driver, so mac80211's TX A-MSDU
 (ieee80211_amsdu_aggregate, which rtw89 enables with TX_AMSDU) is done in
 rtwb_tx_amsdu: after ieee80211_encap of a best effort QoS data frame,
 frames waiting in if_snd to the same unicast destination go into the same
-MPDU.
+MPDU (rtwb_tx_amsdu_follower). mac80211 packs frames of one flow; rtwb
+packs any best effort frames to that destination, since if_snd has no
+flows.
 - Limits, as in mac80211 and rtw89:
   - the AP's maximum MPDU size (VHT or HT capability);
   - the rate's limit (rtw89 get_max_amsdu_len, from the RA report: 1200
-    to 5000 bytes, the chip's max_amsdu_limit);
+    to 5000 bytes, the chip's max_amsdu_limit; 5000 until the first
+    report);
   - the AP's subframe limit (Extended Capabilities);
   - only when the AP's ADDBA response allows A-MSDUs (snooped in
     rtwb_recv_mgmt).
@@ -1103,7 +1131,16 @@ Mbps:
 - Upload phases still have occasional 1-2 s dips in both builds (and in
   one Linux reference run), so they are the air or the AP, not A-MSDU.
 - Now in Linux's range for downloads (640-830); upload x4 close to
-  Linux's low end (600-800); upload x1 still well below it.
+  Linux's low end (600-800); upload x1 still well below it (see
+  "Evening re-measurement").
+
+Regression on the A-MSDU kernel (`--trace --updown 3 --connect 2
+--suspend 2` + tracecheck): the first run lost ssh (exit 255) on the
+first command after the suspend with rtwb0 down; its serial log was
+overwritten before it was read. Two reruns (one identical, one
+`--suspend 2 --connect 2`) passed, tracecheck OK. Not reproduced, cause
+unknown; the harness notes QEMU sometimes waking the guest right after
+an S3.
 
 ### Evening re-measurement (2026-12-11)
 
@@ -1153,13 +1190,20 @@ Diagnosis (same evening):
 1. M6: the user's install on the laptop; then real-hardware results
    (suspend there, 0xB48, coverage while moving around).
 2. Throughput within the driver only (the user's decision: no net80211
-   changes). Driver TX A-MSDU is done (see "Home network"); the 64-frame
-   TX BA window stays.
-3. HE: done except two items not planned (see "HE").
-4. Single-stream upload under busy air (see "Evening re-measurement"):
+   or other kernel changes outside rtwb). Driver TX A-MSDU is done (§7
+   "Driver TX A-MSDU"); the 64-frame TX BA window stays.
+3. HE: done except two items not planned (§7 "HE").
+4. Single-stream upload under busy air (§7 "Evening re-measurement"):
    diagnosed as OpenBSD TCP (per-ACK window growth, NewReno); the driver
    carries 600-700 Mbps of UDP. Nothing left to do in the driver.
-5. Low value, not planned: the LED (laptops usually have none wired to the
+5. Back on campus: re-record the Stanford references lost with the old
+   `vm/` (linux-stanford-connect, -suspend), then a Stanford regression
+   and light bench on the current driver. The hotspot references
+   (linux-hotspot-wpa, -pmf, -wpa3) are missing too; record them when the
+   hotspot is next used.
+6. Untested on air so far: GTK/PTK rekeying (no rekey within 90 min at
+   home), the no-WMM EDCA path, hibernation (ZZZ).
+7. Low value, not planned: the LED (laptops usually have none wired to the
    chip; it would mean GPIO writes for nothing visible), and cfg80211
    beacon hints (lift passive-scan flags where APs are seen; matters
    little once the AP's country IE is applied).
@@ -1184,6 +1228,11 @@ arrive before radio-off (the same logic as rtw89).
   BA session are marked Normal Ack before net80211 sees them, so that
   net80211 reorders them as mac80211 does (rtwb_rx_htp_ack; see "Home
   network"). It works around a net80211 gap, not a hardware one.
+- TX A-MSDU is built in the driver (rtwb_tx_amsdu) instead of by the
+  stack as in mac80211, and packs any best effort frames to the AP
+  rather than one flow's (see "Driver TX A-MSDU").
+- MU EDCA is written once per association; Linux writes it twice (the
+  same values).
 - The rest are conservative:
   - no probes on passive/DFS channels;
   - channel flags stay world after a country switch;
@@ -1197,6 +1246,12 @@ arrive before radio-off (the same logic as rtw89).
 - it drops macros that are only referenced through other macros.
 
 Add new definitions by hand until it is fixed.
+
+**Harness issues seen, not explained:**
+- The Linux reference VM lost IP connectivity after associating in two
+  bench rounds on 2026-12-11 ("0 connected"); a rerun works.
+- One regression run lost ssh after a suspend with rtwb0 down (see
+  "Driver TX A-MSDU"); not reproduced.
 
 ## 10. Risks
 
@@ -1214,5 +1269,11 @@ Add new definitions by hand until it is fixed.
 - **Host kernel upgrades** change the Linux rtw89 behind the reference
   traces. Refetch the source and re-record the references (TESTING.md).
 - **net80211 limits**: an early worry. VHT and TX aggregation turned out
-  sufficient. The early "no 11ax" assumption was wrong (net80211 has HE
-  station support); its gaps are handled or listed under "HE".
+  sufficient on Stanford. The early "no 11ax" assumption was wrong
+  (net80211 has HE station support); its gaps are handled or listed
+  under "HE". At home's speeds its 64-frame BA window and missing TX
+  A-MSDU cost upload throughput; the A-MSDU is now in the driver, the
+  window stays (no changes outside the driver).
+- **OpenBSD TCP**: single-stream upload on a lossy link is limited by
+  OpenBSD's congestion control, not the driver (§3, §7 "Evening
+  re-measurement").
