@@ -22,6 +22,13 @@
  *
  * All rings live below 4GB: the descriptors we write carry 32-bit
  * addresses with the high bits zero, as rtw89 does without 36-bit DMA.
+ *
+ * The DMA maps are deliberately created without BUS_DMA_64BIT. On amd64
+ * with memory above 4GB, mbufs can live there: the kernel lifts their
+ * constraint in cpu_configure (mbuf_dma_64bit_enable) if every interface
+ * attached by then is 64-bit capable, and rtwb attaches its interface
+ * later, from a mountroot hook. bus_dma then bounces those mbufs through
+ * pages below 4GB, which it reserves when each map is created.
  */
 
 #include <sys/param.h>
@@ -1394,19 +1401,20 @@ err_free:
  * hardware has filled is processed at once (NAPI would stop at its
  * budget and poll again), then the BDs are returned to the hardware.
  */
-static void
+static uint32_t
 rtwb_pci_poll_rxq(struct rtwb_softc *sc)
 {
 	struct rtwb_rx_ring *ring = &sc->sc_rx[RTWB_RXCH_RXQ];
-	uint32_t cnt;
+	uint32_t cnt, n;
 
-	cnt = rtwb_pci_rxbd_recalc(sc, ring);
+	n = cnt = rtwb_pci_rxbd_recalc(sc, ring);
 	if (cnt == 0)
-		return;
+		return 0;
 	while (cnt--)
 		rtwb_pci_rxbd_deliver_one(sc, ring);
 	rtwb_write16(sc, ring->regs->idx, ring->wp);
 	rtwb_rx_input(sc);
+	return n;
 }
 
 /*
@@ -1587,15 +1595,19 @@ rtwb_pci_check_and_reclaim_tx_resource(struct rtwb_softc *sc, int txch)
  * Interrupt handler: rtw89_pci_interrupt_handler masks the interrupts,
  * rtw89_pci_interrupt_threadfn acknowledges them and rtw89_pci_napi_poll
  * drains both RX rings and unmasks them again. Here the three run in one
- * go at IPL_NET.
+ * go at IPL_NET. The interrupt is claimed only if the chip raised it or
+ * a ring had work.
  */
 int
 rtwb_pci_intr(void *arg)
 {
 	struct rtwb_softc *sc = arg;
-	uint32_t halt_c2h, isrs0, isrs1;
+	uint32_t halt_c2h, isrs0, isrs1, work;
 
 	if (!sc->sc_intr_running)
+		return 0;
+	/* All ones: the device no longer answers (removed or powered off). */
+	if (rtwb_read32(sc, R_AX_HISR0) == 0xffffffff)
 		return 0;
 	rtwb_pci_disable_intr(sc);
 	sc->sc_stats.intr++;
@@ -1623,13 +1635,14 @@ rtwb_pci_intr(void *arg)
 	/* rtw89_pci_napi_poll */
 	rtwb_write32(sc, R_AX_PCIE_HISR00,
 	    B_AX_RPQDMA_INT | B_AX_RPQBD_FULL_INT);
-	if (rtwb_pci_poll_rpq(sc) != 0)
+	work = rtwb_pci_poll_rpq(sc);
+	if (work != 0)
 		rtwb_tx_resume(sc);
 	rtwb_write32(sc, R_AX_PCIE_HISR00,
 	    B_AX_RXP1DMA_INT | B_AX_RXDMA_INT | B_AX_RDU_INT);
-	rtwb_pci_poll_rxq(sc);
+	work += rtwb_pci_poll_rxq(sc);
 
 	if (sc->sc_intr_running)
 		rtwb_pci_enable_intr(sc);
-	return 1;
+	return (halt_c2h | isrs0 | isrs1 | work) != 0;
 }
