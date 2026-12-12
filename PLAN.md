@@ -407,7 +407,9 @@ arrive before radio-off (the same logic as rtw89).
   - no probes on passive/DFS channels;
   - channel flags stay world after a country switch;
   - the regdb country list is frozen at port time.
-- The interrupt handler always claims the interrupt (fine with MSI).
+- No ACPI SAR tables, no start: rtwb_init refuses (rtw89 would run
+  uncapped). Attach always prints the caps found, or that there are
+  none (HISTORY.md "Pre-install audit").
 
 **Tooling debt:** `tools/genregs.py` no longer reproduces the committed
 `if_rtwbreg.h`:

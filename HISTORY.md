@@ -854,3 +854,43 @@ Diagnosis (same evening):
   costly, but it is not what happens here.
 - Fixing it means changing OpenBSD's TCP, outside the driver, which the
   user ruled out. Multiple streams are less affected (up x4 260-500).
+
+## Pre-install audit (2026-12-12)
+
+A read-only safety review of the whole driver against rtw89, and of
+INSTALL.md against the laptop, before the user's install. Efuse
+(read-only, identical to rtw89), firmware, power on/off and the
+regulator trim gate, the PCI suspend/resume writes and SAR init were read
+directly. RF calibration, TX power/regulatory, DMA/memory safety, coex
+and the host tools were reviewed by independent read-only agents. Nothing
+was found that could damage the chip. Three changes followed:
+
+- SAR: rtwb_sar_init always prints the caps it found ("ACPI SAR limits:
+  2 GHz 19 dBm, 5 GHz 15 dBm" in the VM) or that there are none, and
+  rtwb_init refuses to start without them. The node lookup on the
+  laptop's own DSDT has never run; a failure would otherwise have meant
+  no cap, silently. The refusal path itself is untested (every VM with
+  the card gets the SSDT).
+- Interrupt handler: returns 0 when the device reads all ones (gone) and
+  claims the interrupt only when an ISR bit was set or a ring had work.
+  On a shared level-triggered line, returning 1 makes amd64 skip the
+  other handlers (vector.S, "1 means stop trying").
+- BUS_DMA_64BIT for the DMA maps was tried and reverted. It looked like
+  it would only drop ~56 MB of bounce page reservations on a machine with
+  more than 4GB, but mbufs can be above 4GB on amd64: mbuf_dma_64bit_enable
+  runs in cpu_configure, before rtwb's interface exists (mountroot hook).
+  Without bounce pages, every high mbuf would fail rtwb's below-4GB
+  checks. The test VM (2 GB) never exercises bouncing; the laptop
+  (23 GiB) will. Every RX frame then costs a copy of the full 11.5 KB
+  buffer out of its bounce page (CPU, not correctness).
+
+Results: `./t boot --trace --connect 2` (home) 0% loss; `--suspend 2`
+(one real S3, two aborted, one down cycle) all reconnected; tracecheck
+clean after both. Light bench twice (rtwb only): 687/248 and 647/180
+Mbps down/up, within the earlier runs; loaded loss during upload 18%,
+then 0%.
+
+The build VM's overlay had a corrupt root filesystem (unclean shutdown
+earlier); it was moved aside to
+`vm/obsd/snapshot/build.qcow2.broken-2026-12-12` and recreated from base.
+
