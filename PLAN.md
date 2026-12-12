@@ -12,7 +12,7 @@ hardware rules in §2 are absolute.
 |---|---|
 | Open network (Stanford) | Connects. ~115/107 Mbps down/up, at Linux's speed (M4) |
 | WPA2 / PMF / WPA3-SAE | Work on the phone hotspot, hardware CCMP (M5); WPA2+PMF on the home AP (its WPA3 has no hash-to-element, which OpenBSD needs) |
-| 802.11ax (HE) | Associates in HE, HE-MCS 11 2SS 80 MHz at home; HT Control/BSR in TX ported (see "HE", "Home network") |
+| 802.11ax (HE) | Associates in HE, HE-MCS 11 2SS 80 MHz at home; HT Control/BSR in TX and MU EDCA ported; two minor items not planned (see "HE") |
 | Home network (HE, WPA2) | With driver TX A-MSDU: ~740-756 down / 373 (1 stream) and 551 (4 streams) up Mbps vs Linux ~640-830 / ~600-800; 90 min soak clean (see "Home network") |
 | 40/80 MHz, power save, track_work | Done (M4) |
 | Suspend/resume | Done; tested in the VM, including a real S3 (see "Suspend/resume") |
@@ -744,13 +744,28 @@ Phase 2 (2026-12-11, see "Home network"): HE HT Control in TX QoS data
 (rtw89_core_tx_update_he_qos_htc), including the 2.4 GHz 40 MHz OM
 control (rtw89_core_get_no_ul_ofdma_htc).
 
-Not ported:
-- MU EDCA parameters: net80211 does not parse them, so MU EDCA stays off.
-  The hotspot sends none.
-- OBSS narrow-bandwidth RU tolerance on radar channels.
-- mac80211 narrows its HE capabilities to the connection's width
-  (ieee80211_get_adjusted_he_cap); rtwb always sends 40/80.
-- The HE GI/LTF and ER of RX rates in radiotap.
+Phase 3 (2026-12-11):
+- MU EDCA (____rtw89_conf_tx_mu_edca): the MU EDCA Parameter Set of the
+  association response, and of beacons when its count changes, parsed
+  in rtwb_recv_mgmt; written with the EDCA parameters on an HE
+  connection. At home the registers, their order and the enable bits
+  match Linux's join. Linux writes them twice per association (mac80211
+  applies the association response's parameters twice), rtwb once. The
+  AP changes the MU EDCA timer between sessions without changing the
+  set's count (0x40 when Linux was traced, 0x10 and 0x20 later; within a
+  session the association response and every beacon agree), so the
+  timer field differs from the reference trace.
+- ieee80211_get_adjusted_he_cap: for this chip the connection's limit is
+  40 MHz on 2 GHz and 80 MHz on 5 GHz, so the only change is DCM up to a
+  484-tone RU in 2 GHz association requests (996 on 5 GHz, as before).
+
+Not ported, and not planned:
+- OBSS narrow-bandwidth RU tolerance on radar channels
+  (rtw89_mac_set_he_obss_narrow_bw_ru): needs the Extended Capabilities
+  of every BSS overlapping ours, which net80211 does not keep; only for
+  HE on DFS channels; can't be tested at home.
+- The HE GI/LTF and ER of RX rates in radiotap: OpenBSD's radiotap has
+  no HE (or VHT) fields.
 
 ### Suspend/resume (2026-12-10)
 
@@ -1097,7 +1112,7 @@ Mbps:
 2. Throughput within the driver only (the user's decision: no net80211
    changes). Driver TX A-MSDU is done (see "Home network"); the 64-frame
    TX BA window stays.
-3. The remaining small HE items listed under "HE".
+3. HE: done except two items not planned (see "HE").
 4. Low value, not planned: the LED (laptops usually have none wired to the
    chip; it would mean GPIO writes for nothing visible), and cfg80211
    beacon hints (lift passive-scan flags where APs are seen; matters

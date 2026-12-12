@@ -495,8 +495,12 @@ struct rtwb_ba_cam_entry {
 #define RTWB_HE_PHY5_BFEE_NUM_SND_DIM_UNDER_80MHZ 0x07	/* phy_cap[5] */
 #define RTWB_HE_PHY6_PARTIAL_BW_EXT_RANGE	0x20	/* phy_cap[6] */
 #define RTWB_HE_PHY6_PPE_THRESHOLD_PRESENT	0x80	/* phy_cap[6] */
+#define RTWB_HE_PHY8_DCM_MAX_RU_484		0x40	/* phy_cap[8] */
+#define RTWB_HE_PHY8_DCM_MAX_RU_996		0x80	/* phy_cap[8] */
 #define RTWB_HE_PHY9_NOMINAL_PKT_PADDING_MASK	0xc0	/* phy_cap[9] */
 #define RTWB_HE_PHY9_NOMINAL_PKT_PADDING_SHIFT	6
+/* Element ID Extension of the MU EDCA Parameter Set (802.11ax) */
+#define RTWB_ELEMID_EXT_MU_EDCA			38
 /* HE Operation parameters, as a little-endian 32-bit word */
 #define RTWB_HE_OPER_ER_SU_DISABLE		0x00010000
 #define RTWB_HE_OPER_BSS_COLOR_MASK		0x3f000000
@@ -534,6 +538,13 @@ struct rtwb_sta {
 	uint8_t		he_ppe_thres[RTWB_HE_PPE_THRES_MAX_LEN];
 	uint8_t		er_cap;		/* rtw89_sta_link_can_er */
 	uint8_t		rx_nss;
+	/*
+	 * The AP's MU EDCA Parameter Set, by EDCA_AC_*: AIFSN, ECWmin/max,
+	 * MU EDCA timer. mu_edca_count is its parameter set count, -1
+	 * without one (mac80211's mu_edca_last_param_set).
+	 */
+	int8_t		mu_edca_count;
+	uint8_t		mu_edca[EDCA_NUM_AC][3];
 	uint32_t	htc_template;	/* HE HT-Control field, LE; 0: CAS */
 	/* TX A-MSDU limits (mac80211's, see rtwb_tx_amsdu) */
 	uint16_t	max_amsdu_len;	/* agg.max_amsdu_len: the AP's MPDU size */

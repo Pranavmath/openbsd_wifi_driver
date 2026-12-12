@@ -338,6 +338,20 @@ rtwb_he_phy_cap0(int band)
 }
 
 /*
+ * ieee80211_get_adjusted_he_cap: DCM up to the RU of the connection's
+ * width limit, which for this chip (40 MHz HT, VHT 80 MHz) is 40 MHz on
+ * 2 GHz and 80 MHz on 5 GHz. The other adjustments are for limits below
+ * 40 MHz or of 160 MHz, which do not occur.
+ */
+static uint8_t
+rtwb_he_phy_cap8(int band)
+{
+	/* HE_ER_SU_PPDU_4XLTF_AND_08_US_GI, HE_ER_SU_1XLTF_AND_08_US_GI */
+	return 0x01 | 0x10 | (band == RTW89_BAND_2G ?
+	    RTWB_HE_PHY8_DCM_MAX_RU_484 : RTWB_HE_PHY8_DCM_MAX_RU_996);
+}
+
+/*
  * rtw89_init_he_cap for a station: no 160 MHz, no PPE thresholds. As
  * net80211 has no names for most of the bits, they are listed here.
  */
@@ -382,9 +396,9 @@ rtwb_init_he_cap(struct rtwb_softc *sc)
 	phy[7] = 0x02 | 0x04 | 0x08;
 	/*
 	 * HE_ER_SU_PPDU_4XLTF_AND_08_US_GI, HE_ER_SU_1XLTF_AND_08_US_GI,
-	 * DCM_MAX_RU_996
+	 * DCM_MAX_RU_996 (rtwb_he_phy_cap8)
 	 */
-	phy[8] = 0x01 | 0x10 | 0x80;
+	phy[8] = rtwb_he_phy_cap8(RTW89_BAND_5G);
 	/*
 	 * LONGER_THAN_16_SIGB_OFDM_SYM, TX/RX_1024_QAM_LESS_THAN_242_TONE_RU,
 	 * RX_FULL_BW_SU_USING_MU_WITH_COMP_SIGB, _NON_COMP_SIGB, nominal
@@ -1085,6 +1099,7 @@ rtwb_bss_join(struct rtwb_softc *sc)
 	rtwb_set_channel(sc, &chan);
 	/* the band's HE capabilities, for the association request */
 	ic->ic_he_phy_cap[0] = rtwb_he_phy_cap0(chan.band_type);
+	ic->ic_he_phy_cap[8] = rtwb_he_phy_cap8(chan.band_type);
 	rtwb_bss_he_select(sc, ni);
 
 	IEEE80211_ADDR_COPY(vif->bssid, ni->ni_bssid);
@@ -1094,6 +1109,7 @@ rtwb_bss_join(struct rtwb_softc *sc)
 
 	memset(sta, 0, sizeof(*sta));
 	sta->mac_id = vif->mac_id;	/* rtw89_vif_get_main_macid */
+	sta->mu_edca_count = -1;
 	sta->added = 1;
 	rtwb_coex_ntfy_role_info(sc, BTC_ROLE_MSTS_STA_CONN_START);
 	rtwb_rfk_channel(sc);
@@ -1413,27 +1429,68 @@ rtwb_updateslot(struct ieee80211com *ic)
 	task_add(sc->sc_taskq, &sc->sc_conf_tx_task);
 }
 
+/* rtw89_aifsn_to_aifs: AIFS in microseconds */
+static uint8_t
+rtwb_aifsn_to_aifs(struct rtwb_softc *sc, uint8_t aifsn, int short_slot)
+{
+	uint8_t slot_time = short_slot ? 9 : 20;
+	uint8_t sifs = sc->sc_chan.band_type == RTW89_BAND_2G ? 10 : 16;
+
+	return aifsn * slot_time + sifs;
+}
+
 /*
- * __rtw89_conf_tx for one access category (net80211's EDCA_AC_*, which
- * is the firmware's numbering, ac_to_fw_idx): its EDCA parameters, with
- * ECW and TXOP limit in mac80211's units, and rtw89_aifsn_to_aifs. The
- * MU EDCA parameters an HE AP may give (____rtw89_conf_tx_mu_edca) are
- * not taken: net80211 does not parse them, so the hardware keeps MU EDCA
- * off and contends with these after trigger-based uplink too.
+ * ____rtw89_conf_tx_edca for one access category (net80211's EDCA_AC_*,
+ * which is the firmware's numbering, ac_to_fw_idx): its EDCA parameters,
+ * with ECW and TXOP limit in mac80211's units.
  */
 void
 rtwb_conf_tx_ac(struct rtwb_softc *sc, uint8_t ac, uint8_t aifsn,
     uint8_t ecwmin, uint8_t ecwmax, uint16_t txop, int short_slot)
 {
-	uint8_t slot_time = short_slot ? 9 : 20;
-	uint8_t sifs = sc->sc_chan.band_type == RTW89_BAND_2G ? 10 : 16;
 	uint32_t val;
 
 	val = FIELD_PREP(FW_EDCA_PARAM_TXOPLMT_MSK, txop) |
 	    FIELD_PREP(FW_EDCA_PARAM_CWMAX_MSK, ecwmax) |
 	    FIELD_PREP(FW_EDCA_PARAM_CWMIN_MSK, ecwmin) |
-	    FIELD_PREP(FW_EDCA_PARAM_AIFS_MSK, aifsn * slot_time + sifs);
+	    FIELD_PREP(FW_EDCA_PARAM_AIFS_MSK,
+	    rtwb_aifsn_to_aifs(sc, aifsn, short_slot));
 	rtwb_fw_h2c_set_edca(sc, ac, val);
+}
+
+/*
+ * ____rtw89_conf_tx_mu_edca: the MU EDCA parameters of an HE AP for one
+ * access category, which the hardware contends with for the MU EDCA
+ * timer after a trigger-based uplink. mac80211 takes them on an HE
+ * connection (rtwb_bss_he_select), known before RUN, when sta->he is not
+ * set yet. As in rtw89, MU EDCA stays enabled once set, until the chip is
+ * powered off.
+ */
+static void
+rtwb_conf_tx_mu_edca(struct rtwb_softc *sc, uint8_t ac, int short_slot)
+{
+	static const uint32_t regs[EDCA_NUM_AC] = {
+		[EDCA_AC_BE] = R_AX_MUEDCA_BE_PARAM_0,
+		[EDCA_AC_BK] = R_AX_MUEDCA_BK_PARAM_0,
+		[EDCA_AC_VI] = R_AX_MUEDCA_VI_PARAM_0,
+		[EDCA_AC_VO] = R_AX_MUEDCA_VO_PARAM_0,
+	};
+	struct ieee80211com *ic = &sc->sc_ic;
+	const struct rtwb_sta *sta = &sc->sc_sta;
+	const uint8_t *rec = sta->mu_edca[ac];
+	uint8_t aifsn = rec[0] & 0x0f;
+
+	if (!(ic->ic_flags & IEEE80211_F_HEON) ||
+	    !ieee80211_node_supports_he(ic->ic_bss) || sta->mu_edca_count < 0)
+		return;
+	rtwb_write32(sc, regs[ac],
+	    FIELD_PREP(B_AX_MUEDCA_BE_PARAM_0_TIMER_MASK, rec[2] << 8) |
+	    FIELD_PREP(B_AX_MUEDCA_BE_PARAM_0_CW_MASK, rec[1]) |
+	    FIELD_PREP(B_AX_MUEDCA_BE_PARAM_0_AIFS_MASK,
+	    aifsn ? rtwb_aifsn_to_aifs(sc, aifsn, short_slot) : 0));
+	/* rtw89_mac_set_hw_muedca_ctrl */
+	rtwb_write16_set(sc, R_AX_MUEDCA_EN,
+	    B_AX_MUEDCA_EN_0 | B_AX_SET_MUEDCATIMER_TF_0);
 }
 
 /*
@@ -1527,6 +1584,7 @@ rtwb_conf_tx_task(void *arg)
 		ac = &ic->ic_edca_ac[acs[i]];
 		rtwb_conf_tx_ac(sc, acs[i], ac->ac_aifsn, ac->ac_ecwmin,
 		    ac->ac_ecwmax, ac->ac_txoplimit, short_slot);
+		rtwb_conf_tx_mu_edca(sc, acs[i], short_slot);
 	}
 out:
 	rw_exit_write(&sc->sc_ioctl_rwl);
@@ -1708,13 +1766,50 @@ rtwb_sta_set_max_amsdu_subframes(struct rtwb_softc *sc, const uint8_t *ext,
 }
 
 /*
+ * ieee80211_parse_elems (WLAN_EID_EXT_HE_MU_EDCA) and the MU EDCA part of
+ * _ieee80211_sta_wmm_params: the MU EDCA Parameter Set among elements
+ * `frm' to `efrm', QoS Info then the records of BE, BK, VI and VO. Returns
+ * whether its parameter set count changed (or it came or went).
+ */
+static int
+rtwb_sta_update_mu_edca(struct rtwb_softc *sc, const uint8_t *frm,
+    const uint8_t *efrm)
+{
+	static const uint8_t acs[EDCA_NUM_AC] = {
+		EDCA_AC_BE, EDCA_AC_BK, EDCA_AC_VI, EDCA_AC_VO
+	};
+	struct rtwb_sta *sta = &sc->sc_sta;
+	const uint8_t *set = NULL;
+	int count, i;
+
+	for (; frm + 2 <= efrm && frm + 2 + frm[1] <= efrm;
+	    frm += 2 + frm[1]) {
+		if (frm[0] == IEEE80211_ELEMID_EXTENSION &&
+		    frm[1] >= 1 + 1 + sizeof(sta->mu_edca) &&
+		    frm[2] == RTWB_ELEMID_EXT_MU_EDCA) {
+			set = frm + 3;
+			break;
+		}
+	}
+	count = set != NULL ? (set[0] & 0x0f) : -1;
+	if (count == sta->mu_edca_count)
+		return 0;
+	sta->mu_edca_count = count;
+	for (i = 0; set != NULL && i < nitems(acs); i++)
+		memcpy(sta->mu_edca[acs[i]], set + 1 + 3 * i,
+		    sizeof(sta->mu_edca[0]));
+	return 1;
+}
+
+/*
  * net80211's management frame input. When a station has connected,
  * cfg80211 passes the Country element of the BSS to the regulatory code
  * (__cfg80211_connect_result); here that is the first beacon or probe
  * response from the BSS after association. The association response
- * has the AP's PPE thresholds (rtwb_sta_set_he_ppe) and its A-MSDU
- * subframe limit; its ADDBA responses say whether our TX Block Ack
- * agreements may carry A-MSDUs (rtwb_tx_amsdu).
+ * has the AP's PPE thresholds (rtwb_sta_set_he_ppe), its A-MSDU subframe
+ * limit and its MU EDCA parameters, which beacons may update; its ADDBA
+ * responses say whether our TX Block Ack agreements may carry A-MSDUs
+ * (rtwb_tx_amsdu).
  */
 void
 rtwb_recv_mgmt(struct ieee80211com *ic, struct mbuf *m,
@@ -1739,6 +1834,8 @@ rtwb_recv_mgmt(struct ieee80211com *ic, struct mbuf *m,
 		efrm = mtod(m, const uint8_t *) + m->m_len;
 		memset(sc->sc_sta.he_ppe_thres, 0,
 		    sizeof(sc->sc_sta.he_ppe_thres));
+		/* net80211 then announces the EDCA parameters (conf_tx) */
+		rtwb_sta_update_mu_edca(sc, frm, efrm);
 		while (frm + 2 <= efrm && frm + 2 + frm[1] <= efrm) {
 			if (frm[0] == IEEE80211_ELEMID_EXTENSION &&
 			    frm[1] >= 1 &&
@@ -1778,16 +1875,20 @@ rtwb_recv_mgmt(struct ieee80211com *ic, struct mbuf *m,
 	    subtype != IEEE80211_FC0_SUBTYPE_PROBE_RESP) ||
 	    m->m_len < sizeof(*wh) + 12)
 		goto input;
-	/* mac80211's have_beacon, which power save waits for */
-	if (subtype == IEEE80211_FC0_SUBTYPE_BEACON)
+	/* Elements follow timestamp, beacon interval and capabilities. */
+	frm = (const uint8_t *)&wh[1] + 12;
+	efrm = mtod(m, const uint8_t *) + m->m_len;
+	if (subtype == IEEE80211_FC0_SUBTYPE_BEACON) {
+		/* mac80211's have_beacon, which power save waits for */
 		sc->sc_have_beacon = 1;
+		/* ieee80211_rx_mgmt_beacon: new MU EDCA parameters */
+		if (rtwb_sta_update_mu_edca(sc, frm, efrm))
+			task_add(sc->sc_taskq, &sc->sc_conf_tx_task);
+	}
 	if (sc->sc_bss_country_done)
 		goto input;
 	sc->sc_bss_country_done = 1;
 
-	/* Elements follow timestamp, beacon interval and capabilities. */
-	frm = (const uint8_t *)&wh[1] + 12;
-	efrm = mtod(m, const uint8_t *) + m->m_len;
 	while (frm + 2 <= efrm && frm + 2 + frm[1] <= efrm) {
 		if (frm[0] == IEEE80211_ELEMID_COUNTRY) {
 			rtwb_regd_hint_country_ie(sc, frm);
