@@ -13,7 +13,7 @@ hardware rules in §2 are absolute.
 | Open network (Stanford) | Connects. ~115/107 Mbps down/up, at Linux's speed (M4) |
 | WPA2 / PMF / WPA3-SAE | Work on the phone hotspot, hardware CCMP (M5); WPA2+PMF on the home AP (its WPA3 has no hash-to-element, which OpenBSD needs) |
 | 802.11ax (HE) | Associates in HE, HE-MCS 11 2SS 80 MHz at home; HT Control/BSR in TX ported (see "HE", "Home network") |
-| Home network (HE, WPA2) | ~630-660 down / ~370-420 up Mbps vs Linux ~640-830 / ~600-800 (see "Home network") |
+| Home network (HE, WPA2) | With driver TX A-MSDU: ~740-756 down / 373 (1 stream) and 551 (4 streams) up Mbps vs Linux ~640-830 / ~600-800; 90 min soak clean (see "Home network") |
 | 40/80 MHz, power save, track_work | Done (M4) |
 | Suspend/resume | Done; tested in the VM, including a real S3 (see "Suspend/resume") |
 | Install on the laptop (M6) | INSTALL.md, rehearsed end to end in a UEFI VM; waiting for the user's run |

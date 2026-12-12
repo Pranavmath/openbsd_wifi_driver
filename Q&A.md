@@ -8,21 +8,26 @@ use on the laptop will settle it.
 What is shown:
 - **Throughput:** on Stanford, rtwb matched Linux's rtw89 in A/B
   benchmarks, about 115 down / 100–110 up Mbps against Linux's
-  120 / 94–110.
+  120 / 94–110. On the home 802.11ax network it downloads at about
+  740–756 Mbps, within Linux's 640–830. Uploads are about 373 Mbps on
+  one TCP stream and 551 on four, against Linux's 600–800: net80211
+  asks the AP for 64-frame aggregates where Linux asks for 128, and
+  that is outside the driver.
 - **Security and 802.11ax:** WPA2, PMF, WPA3 and 802.11ax work on the
   hotspot.
 - **Firmware commands:** the commands it sends the firmware match
   Linux's.
 
-But every run so far was short, at most minutes, and inside a VM. What
-is missing or untested:
+But every run so far was inside a VM, and the longest was a 90-minute
+soak at home (no drops or reconnects). What is missing or untested:
 - **Suspend/resume:** implemented and tested in the VM, including a
   real S3 sleep, but not yet on the laptop itself. Hibernation is
   untested.
-- **Long sessions:** no runs of hours or days, and no reconnects after
-  hours.
+- **Long sessions:** nothing longer than 90 minutes, no runs of days,
+  and no reconnects after hours.
 - **Roaming:** never tested while walking between access points.
-- **Rekeying:** WPA key renewal has never happened on air.
+- **Rekeying:** WPA key renewal has never happened on air; the home AP
+  did not renew its group key within 90 minutes.
 - **eduroam:** 802.1X is untested.
 
 The first weeks on real hardware will find bugs the VM couldn't. For

@@ -107,7 +107,8 @@ screen first):
 and connect references (connect on an open network; wpa and pmf on a
 WPA one, and wpa3 where the AP offers SAE hash-to-element); it prints
 the commands for any that are missing. Every other reference present
-adds to the allowlist.
+adds to the allowlist. Run it with the same `RTWB_NET` as the boot it
+checks, or it asks for another network's references.
 
 The traces depend on the host kernel's rtw89. After a kernel upgrade,
 run `./t fetch` again (it refetches the Linux source when the version
@@ -124,6 +125,7 @@ changed) and re-record the references.
     ./t boot --trace --suspend 2
     ./t boot --connect 2 --wpa3        # on a WPA network
     ./t boot --soak 75                 # stay associated 75 min, light traffic
+    ./t boot --soak 20 --soak-quiet    # the same without net80211's debug
     ./t bench                          # A/B vs Linux; see PLAN.md M4
     ./t bench --full --rounds 2        # home LAN: 4 streams too
 

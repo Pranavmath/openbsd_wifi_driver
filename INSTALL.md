@@ -133,8 +133,9 @@ GENERIC.MP (the multiprocessor kernel OpenBSD uses on this laptop)
 includes GENERIC, so it gets rtwb too.
 
 Optionally, also add `option RTWB_DEBUG` to GENERIC. It makes the
-driver print link statistics when the interface goes down, and more
-with `ifconfig rtwb0 debug`. That helps if you send me logs.
+driver print link statistics when the interface goes down, which helps
+if you send me logs. It also prints firmware messages all the time,
+tens of lines a second while connected, so leave it out for daily use.
 
 Check and commit:
 
