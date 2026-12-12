@@ -151,14 +151,15 @@ Format a stick as FAT32 if needed, mount it (here at /mnt/usb), and
 copy two things:
 
 - the kernel source tree;
-- the stock Realtek firmware, decompressed but otherwise unmodified.
-
-    `tar -czf /mnt/usb/rtwb-sys.tar.gz -C ~/openbsd-src sys`
-    `zstd -dc /lib/firmware/rtw89/rtw8852b_fw-2.bin.zst > /mnt/usb/rtw8852b_fw-2.bin`
-    `sha256sum /mnt/usb/rtw8852b_fw-2.bin`
-    `# 0b8b054e2e4ac0a5643bb13ad4618d0f1f369a02720602afb9ff0c8ec987aaba`
-    `cp ~/openbsd_wifi_driver/INSTALL.md /mnt/usb/    # to read on OpenBSD`
-    `umount /mnt/usb`
+- the stock Realtek firmware, decompressed but otherwise unmodified
+```
+    tar -czf /mnt/usb/rtwb-sys.tar.gz -C ~/openbsd-src sys
+    zstd -dc /lib/firmware/rtw89/rtw8852b_fw-2.bin.zst > /mnt/usb/rtw8852b_fw-2.bin
+    sha256sum /mnt/usb/rtw8852b_fw-2.bin
+    # 0b8b054e2e4ac0a5643bb13ad4618d0f1f369a02720602afb9ff0c8ec987aaba
+    cp ~/openbsd_wifi_driver/INSTALL.md /mnt/usb/    # to read on OpenBSD
+    umount /mnt/usb
+```
 
 ### 3d. Add OpenBSD to GRUB now
 
