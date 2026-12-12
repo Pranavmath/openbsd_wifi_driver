@@ -814,6 +814,18 @@ rtwb_init(struct ifnet *ifp)
 	if (sc->sc_flags & RTWB_F_SUSPENDED)
 		return 0;
 
+	/*
+	 * Deviation from rtw89: no SAR caps, no start. This laptop's ACPI
+	 * caps the TX power below the regulatory limits and Linux applies
+	 * those caps; without them the chip would transmit louder than
+	 * under Linux (rtwb_sar_init).
+	 */
+	if (sc->sc_sar == NULL) {
+		printf("%s: not starting without ACPI SAR limits\n",
+		    DEVNAME(sc));
+		return ENXIO;
+	}
+
 	if ((error = rtwb_core_start(sc)) != 0) {
 		printf("%s: could not start (%d)\n", DEVNAME(sc), error);
 		return error;

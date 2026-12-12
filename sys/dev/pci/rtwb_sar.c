@@ -26,6 +26,12 @@
  * the device is set up and caps every TX power limit with them
  * (rtw89_query_sar); with no such tables there is no SAR limit.
  *
+ * Deviation: rtwb does not start without them (rtwb_init). The laptop
+ * this driver is for has them, and Linux applies them there; without
+ * them the chip would transmit louder than under Linux. The caps found
+ * are always printed at attach, so a bare-metal boot shows whether the
+ * card's ACPI node was found.
+ *
  * The 8852B has no TAS (support_tas is false), so nothing but the ACPI
  * tables shapes the limit, and the common SAR source (nl80211 SAR specs
  * from userland) has no OpenBSD counterpart.
@@ -760,6 +766,53 @@ rtwb_sar_dump_table(struct rtwb_softc *sc, u_int idx,
 #endif
 }
 
+/* A value in 1/8 dBm (TXPWR_FACTOR_OF_RTW89_ACPI_SAR), in dBm. */
+static void
+rtwb_sar_print_dbm(int v)
+{
+	const int fct = TXPWR_FACTOR_OF_RTW89_ACPI_SAR;
+
+	if (v < 0) {
+		printf("-");
+		v = -v;
+	}
+	printf("%d", v >> fct);
+	if (v & ((1 << fct) - 1))
+		printf(".%03d", ((v & ((1 << fct) - 1)) * 1000) >> fct);
+}
+
+/*
+ * The caps in effect at attach, always printed: the larger of both paths
+ * in the 2 GHz band and over the 5 GHz subbands, from the world (WW)
+ * entries of the selected tables.
+ */
+static void
+rtwb_sar_print(struct rtwb_softc *sc)
+{
+	const struct rtwb_sar_cfg_acpi *cfg = sc->sc_sar;
+	const uint8_t *tblsel = cfg->indicator.tblsel;
+	const struct rtwb_sar_entry *ent_a, *ent_b;
+	int v2, v5, k;
+
+	ent_a = &cfg->tables[tblsel[RF_PATH_A]].entries[RTW89_WW];
+	ent_b = &cfg->tables[tblsel[RF_PATH_B]].entries[RTW89_WW];
+
+	k = RTW89_ACPI_SAR_2GHZ_SUBBAND;
+	v2 = MAX(ent_a->v[k][RF_PATH_A], ent_b->v[k][RF_PATH_B]);
+	k = RTW89_ACPI_SAR_5GHZ_SUBBAND_1;
+	v5 = MAX(ent_a->v[k][RF_PATH_A], ent_b->v[k][RF_PATH_B]);
+	for (k++; k <= RTW89_ACPI_SAR_5GHZ_SUBBAND_3_4; k++) {
+		v5 = MAX(v5, ent_a->v[k][RF_PATH_A]);
+		v5 = MAX(v5, ent_b->v[k][RF_PATH_B]);
+	}
+
+	printf("%s: ACPI SAR limits: 2 GHz ", DEVNAME(sc));
+	rtwb_sar_print_dbm(v2);
+	printf(" dBm, 5 GHz ");
+	rtwb_sar_print_dbm(v5);
+	printf(" dBm\n");
+}
+
 #endif /* NACPI > 0 */
 
 /*
@@ -775,10 +828,10 @@ rtwb_sar_init(struct rtwb_softc *sc)
 	int error;
 
 	if (acpi_softc == NULL)
-		return;
+		goto none;
 	sc->sc_acpi_node = acpi_find_pci(sc->sc_pc, sc->sc_tag);
 	if (sc->sc_acpi_node == NULL)
-		return;
+		goto none;
 
 	cfg = malloc(sizeof(*cfg), M_DEVBUF, M_WAITOK | M_ZERO);
 
@@ -800,11 +853,15 @@ rtwb_sar_init(struct rtwb_softc *sc)
 		rtwb_sar_dump_table(sc, i, &cfg->tables[i]);
 
 	sc->sc_sar = cfg;
+	rtwb_sar_print(sc);
 	return;
 
 fail:
 	free(cfg, M_DEVBUF, sizeof(*cfg));
+none:
 #endif
+	printf("%s: no ACPI SAR limits found; the interface will not start\n",
+	    DEVNAME(sc));
 }
 
 #if NACPI > 0
