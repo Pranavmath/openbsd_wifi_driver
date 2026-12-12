@@ -8,7 +8,7 @@ is in PLAN.md section 5.
 Checked on 2026-12-10 by cloning the repository into an empty directory
 and running the steps below. No file was copied from the old `vm/`
 except the hotspot passphrase, which is an input. Two exceptions (see
-PLAN.md "Test platform from scratch"): the WPA references (the hotspot
+HISTORY.md "Test platform from scratch"): the WPA references (the hotspot
 was off), and the 8.0 make-base.
 
 ## Host (Alpine Linux)
@@ -126,7 +126,7 @@ changed) and re-record the references.
     ./t boot --connect 2 --wpa3        # on a WPA network
     ./t boot --soak 75                 # stay associated 75 min, light traffic
     ./t boot --soak 20 --soak-quiet    # the same without net80211's debug
-    ./t bench                          # A/B vs Linux; see PLAN.md M4
+    ./t bench                          # A/B vs Linux; see HISTORY.md M4
     ./t bench --full --rounds 2        # home LAN: 4 streams too
     ./t bench --only obsd --udp        # also rtwb's UDP upload capacity
 
@@ -140,8 +140,9 @@ handshakes net80211 logged; those need rtwb's debug output, which
 `--soak-quiet` turns off.
 
 `./t bench` also prints the guest's per-second interface counters.
-Output failures there are drops from rtwb0's send queue (PLAN.md, "Home
-network").
+Output failures there are drops from rtwb0's send queue and frames that
+failed at the retry limit (HISTORY.md, "Home network" and "Evening
+re-measurement").
 
 `./t bench` on the hotspot (`--net hotspot`) does small guest-initiated
 transfers instead (the host can't reach a guest behind the phone).
