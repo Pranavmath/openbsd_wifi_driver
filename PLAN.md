@@ -1105,6 +1105,27 @@ Mbps:
 - Now in Linux's range for downloads (640-830); upload x4 close to
   Linux's low end (600-800); upload x1 still well below it.
 
+### Evening re-measurement (2026-12-11)
+
+Later the same day the air was worse for both drivers, and much worse
+for our uploads. Interleaved, `./t bench --full --rounds 2` (Linux's
+second round lost IP connectivity after associating, a harness or VM
+problem seen twice tonight):
+
+| Mbps | rtwb r1 | Linux r1 | rtwb r2 |
+|---|---|---|---|
+| down x1 | 666 | 708 | 503 |
+| down x4 | 621 | 748 | 710 |
+| up x1 | 138 | 669 | 152 |
+| up x4 | 260 | 463 | 503 |
+
+- The afternoon's A-MSDU kernel, re-run in the evening, uploads just as
+  poorly (up x1 100), so this isn't from the later changes (MU EDCA,
+  DCM, A-MSDU cap); MU EDCA on/off A/B showed no difference either.
+- During our single-stream upload: no send-queue drops, no retry-limit
+  failures and few TCP retransmissions, yet only ~8-11k packets/s go out
+  (afternoon ~35k). Not loss-limited; cause still open (next item in §8).
+
 ## 8. Next
 
 1. M6: the user's install on the laptop; then real-hardware results
@@ -1113,7 +1134,12 @@ Mbps:
    changes). Driver TX A-MSDU is done (see "Home network"); the 64-frame
    TX BA window stays.
 3. HE: done except two items not planned (see "HE").
-4. Low value, not planned: the LED (laptops usually have none wired to the
+4. Single-stream upload under busy air (see "Evening re-measurement"):
+   ~150 Mbps against Linux's ~670 at the same time, without loss or
+   queue drops. Investigate in the driver (TX path pacing, ring and
+   release-report latency, per-TXOP aggregation) before blaming the
+   64-frame window.
+5. Low value, not planned: the LED (laptops usually have none wired to the
    chip; it would mean GPIO writes for nothing visible), and cfg80211
    beacon hints (lift passive-scan flags where APs are seen; matters
    little once the AP's country IE is applied).
