@@ -142,11 +142,12 @@ def fetch():
 
 
 # The Linux source the reference traces come from: rtw89 (ported from,
-# and the register names tracecheck prints) and cfg80211's regulatory
-# code. It must be the version of the host kernel the reference VM boots
+# and the register names tracecheck prints), cfg80211's regulatory code
+# and mac80211 (the parts of it rtwb ports where net80211 has none). It must be the version of the host kernel the reference VM boots
 # (linuxref.py uses the host's own kernel and modules).
 LINUX_GIT = "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git"
-LINUX_PATHS = ["drivers/net/wireless/realtek/rtw89", "net/wireless"]
+LINUX_PATHS = ["drivers/net/wireless/realtek/rtw89", "net/wireless",
+               "net/mac80211"]
 
 
 def fetch_linux():
@@ -158,17 +159,20 @@ def fetch_linux():
         have = run("describe", "--tags", "--exact-match", capture_output=True,
                    text=True).stdout.strip()
         if have == tag:
+            # The fetch has every path's objects; a new path only needs
+            # checking out.
+            run("sparse-checkout", "set", "--no-cone", *LINUX_PATHS)
             print(f"linux reference source: {tag} (present)")
             return
         print(f"linux reference source is {have}, host kernel is {tag}: "
               "refetching")
         shutil.rmtree(dest)
-    print(f"fetching linux reference source {tag} (rtw89, net/wireless)")
+    print(f"fetching linux reference source {tag} ({', '.join(LINUX_PATHS)})")
     os.makedirs(dest)
     run("init", "-q")
     run("remote", "add", "origin", LINUX_GIT)
     run("sparse-checkout", "set", "--no-cone", *LINUX_PATHS)
-    # kernel.org has no partial clone; depth 1 of the two paths is ~300 MB.
+    # kernel.org has no partial clone; a depth 1 fetch is ~300 MB.
     run("fetch", "-q", "--depth", "1", "origin",
         f"refs/tags/{tag}:refs/tags/{tag}")
     run("checkout", "-q", tag)

@@ -1192,6 +1192,28 @@ rtwb_sta_set_caps(struct rtwb_softc *sc, struct ieee80211_node *ni)
 		}
 	}
 
+	/*
+	 * agg.max_amsdu_len (ieee80211_vht_cap_ie_to_sta_vht_cap,
+	 * ieee80211_ht_cap_ie_to_sta_ht_cap): the largest MPDU the AP takes.
+	 */
+	if (sta->vht)
+		switch (ni->ni_vhtcaps & IEEE80211_VHTCAP_MAX_MPDU_LENGTH_MASK) {
+		case IEEE80211_VHTCAP_MAX_MPDU_LENGTH_11454:
+			sta->max_amsdu_len = 11454;
+			break;
+		case IEEE80211_VHTCAP_MAX_MPDU_LENGTH_7991:
+			sta->max_amsdu_len = 7991;
+			break;
+		default:
+			sta->max_amsdu_len = 3895;
+			break;
+		}
+	else if (sta->ht)
+		sta->max_amsdu_len = (ni->ni_htcaps & IEEE80211_HTCAP_AMSDU7935) ?
+		    7935 : 3839;
+	else
+		sta->max_amsdu_len = 0;
+
 	sta->he = (ni->ni_flags & IEEE80211_NODE_HE) != 0;
 	if (sta->he) {
 		memcpy(sta->he_phy_cap, ni->ni_he_phy_cap,
@@ -1206,10 +1228,32 @@ rtwb_sta_set_caps(struct rtwb_softc *sc, struct ieee80211_node *ni)
 }
 
 /*
+ * rtw89_core_get_no_ul_ofdma_htc: the 8852B (dis_2g_40m_ul_ofdma) sends
+ * an Operating Mode A-Control instead of the CAS one when on 40 MHz in
+ * the 2.4 GHz band, which turns UL OFDMA off. Zero: the CAS default.
+ */
+static uint32_t
+rtwb_core_get_no_ul_ofdma_htc(struct rtwb_softc *sc)
+{
+	const struct rtwb_chan *chan = &sc->sc_chan;
+
+	if (chan->band_type != RTW89_BAND_2G ||
+	    chan->band_width != RTW89_CHANNEL_WIDTH_40)
+		return 0;
+	return htole32(
+	    FIELD_PREP(RTW89_HTC_MASK_VARIANT, RTW89_HTC_VARIANT_HE) |
+	    FIELD_PREP(RTW89_HTC_MASK_CTL_ID, RTW89_HTC_VARIANT_HE_CID_OM) |
+	    FIELD_PREP(RTW89_HTC_MASK_HTC_OM_RX_NSS, sc->sc_rx_nss - 1) |
+	    FIELD_PREP(RTW89_HTC_MASK_HTC_OM_CH_WIDTH,
+	    HTC_OM_CHANNEL_WIDTH_40) |
+	    FIELD_PREP(RTW89_HTC_MASK_HTC_OM_UL_MU_DIS, 1) |
+	    FIELD_PREP(RTW89_HTC_MASK_HTC_OM_TX_NSTS, sc->sc_tx_nss - 1));
+}
+
+/*
  * rtw89_core_sta_link_assoc for the AP. As in rtw89, the first rate
  * adaptation parameters go out before er_cap is known, so they have the
- * extended range only from the next update. rtw89_core_get_no_ul_ofdma_htc
- * only prepares HT Control fields rtwb does not send.
+ * extended range only from the next update.
  */
 int
 rtwb_core_sta_link_assoc(struct rtwb_softc *sc, struct ieee80211_node *ni)
@@ -1232,6 +1276,7 @@ rtwb_core_sta_link_assoc(struct rtwb_softc *sc, struct ieee80211_node *ni)
 	    (uint32_t)ni->ni_he_oper_params[3] << 24;
 	sta->er_cap = sta->he && !(he_oper & RTWB_HE_OPER_ER_SU_DISABLE);
 	rtwb_coex_ntfy_role_info(sc, BTC_ROLE_MSTS_STA_CONN_END);
+	sta->htc_template = rtwb_core_get_no_ul_ofdma_htc(sc);
 	rtwb_dm_ul_tb_assoc(sc);
 	if ((error = rtwb_fw_h2c_general_pkt(sc, ni)) != 0)
 		return error;
@@ -1642,11 +1687,34 @@ rtwb_sta_set_he_ppe(struct rtwb_softc *sc, const uint8_t *he, u_int len)
 }
 
 /*
+ * ieee80211_sta_set_max_amsdu_subframes: the AP's Extended Capabilities
+ * may limit the MSDUs in an A-MSDU to 32, 16 or 8.
+ */
+static void
+rtwb_sta_set_max_amsdu_subframes(struct rtwb_softc *sc, const uint8_t *ext,
+    u_int len)
+{
+	uint8_t val;
+
+	sc->sc_sta.max_amsdu_subframes = 0;
+	if (len < 8)
+		return;
+	/* bits 63 (octet 7, bit 7) and 64 (octet 8, bit 0) */
+	val = ext[7] >> 7;
+	if (len >= 9)
+		val |= (ext[8] & 1) << 1;
+	if (val)
+		sc->sc_sta.max_amsdu_subframes = 4 << (4 - val);
+}
+
+/*
  * net80211's management frame input. When a station has connected,
  * cfg80211 passes the Country element of the BSS to the regulatory code
  * (__cfg80211_connect_result); here that is the first beacon or probe
  * response from the BSS after association. The association response
- * has the AP's PPE thresholds (rtwb_sta_set_he_ppe).
+ * has the AP's PPE thresholds (rtwb_sta_set_he_ppe) and its A-MSDU
+ * subframe limit; its ADDBA responses say whether our TX Block Ack
+ * agreements may carry A-MSDUs (rtwb_tx_amsdu).
  */
 void
 rtwb_recv_mgmt(struct ieee80211com *ic, struct mbuf *m,
@@ -1674,11 +1742,33 @@ rtwb_recv_mgmt(struct ieee80211com *ic, struct mbuf *m,
 		while (frm + 2 <= efrm && frm + 2 + frm[1] <= efrm) {
 			if (frm[0] == IEEE80211_ELEMID_EXTENSION &&
 			    frm[1] >= 1 &&
-			    frm[2] == IEEE80211_ELEMID_EXT_HECAPS) {
+			    frm[2] == IEEE80211_ELEMID_EXT_HECAPS)
 				rtwb_sta_set_he_ppe(sc, frm + 3, frm[1] - 1);
-				break;
-			}
+			else if (frm[0] == IEEE80211_ELEMID_XCAPS)
+				rtwb_sta_set_max_amsdu_subframes(sc, frm + 2,
+				    frm[1]);
 			frm += 2 + frm[1];
+		}
+		goto input;
+	}
+
+	/* ieee80211_process_addba_resp: amsdu (IEEE80211_TXQ_NO_AMSDU) */
+	if (ic->ic_state == IEEE80211_S_RUN &&
+	    subtype == IEEE80211_FC0_SUBTYPE_ACTION &&
+	    !(wh->i_fc[1] & IEEE80211_FC1_PROTECTED) &&
+	    m->m_len >= sizeof(*wh) + 7) {
+		/* category, action, token, status, parameters */
+		frm = (const uint8_t *)&wh[1];
+		if (frm[0] == IEEE80211_CATEG_BA &&
+		    frm[1] == IEEE80211_ACTION_ADDBA_RESP &&
+		    (frm[3] | frm[4] << 8) == IEEE80211_STATUS_SUCCESS) {
+			uint16_t params = frm[5] | frm[6] << 8;
+			uint16_t bit = 1 << ((params >> 2) & 0xf);
+
+			if (params & IEEE80211_ADDBA_AMSDU)
+				sc->sc_sta.amsdu_tidmask |= bit;
+			else
+				sc->sc_sta.amsdu_tidmask &= ~bit;
 		}
 		goto input;
 	}
@@ -1790,12 +1880,14 @@ rtwb_core_stop(struct rtwb_softc *sc)
 
 	DPRINTF(("%s: stopped: %u intr, rx: %u c2h (%u rec ack, %u done ack, "
 	    "%u log, %u coex, %u other, %u dropped), %u ppdu sts, %u wifi, %u other, "
-	    "%u err; %u tx release reports\n", DEVNAME(sc),
+	    "%u err, %u crc/icv, %u pn/sn drops, %u desc unavailable; "
+	    "%u tx release reports\n", DEVNAME(sc),
 	    sc->sc_stats.intr, sc->sc_stats.rx_c2h, sc->sc_stats.c2h_rec_ack,
 	    sc->sc_stats.c2h_done_ack, sc->sc_stats.c2h_log,
 	    sc->sc_stats.c2h_btc, sc->sc_stats.c2h_other, sc->sc_stats.c2h_drop,
 	    sc->sc_stats.rx_ppdu_sts, sc->sc_stats.rx_wifi,
-	    sc->sc_stats.rx_other, sc->sc_stats.rx_err, sc->sc_stats.rpp));
+	    sc->sc_stats.rx_other, sc->sc_stats.rx_err, sc->sc_stats.rx_crc,
+	    sc->sc_stats.rx_pn_drop, sc->sc_stats.rx_rdu, sc->sc_stats.rpp));
 	rtwb_print_link_stats(sc);
 }
 
@@ -1834,6 +1926,10 @@ rtwb_print_link_stats(struct rtwb_softc *sc)
 	    ra->mcs, ra->nss, ra->gi_ltf, ra->bw);
 	printf("%s: crypto: rx %u hw %u sw, tx %u hw %u sw\n", DEVNAME(sc),
 	    ss->rx_hwdec, ss->rx_swdec, ss->tx_hwenc, ss->tx_swenc);
+	printf("%s: tx A-MSDU: %u, %u MSDUs; limits %u bytes (rate %u), "
+	    "%u subframes, TIDs %#x\n", DEVNAME(sc), ss->tx_amsdu,
+	    ss->tx_amsdu_msdu, sta->max_amsdu_len, sta->max_rc_amsdu_len,
+	    sta->max_amsdu_subframes, sta->amsdu_tidmask);
 	/* As `iw' prints them on Linux (signal avg), and rtw89's debugfs. */
 	printf("%s: signal avg %d dBm; rtw89 RSSI %d dBm, SNR %u\n",
 	    DEVNAME(sc), -(int)(sta->avg_signal >> 10),

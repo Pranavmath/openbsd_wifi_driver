@@ -247,6 +247,7 @@ struct rtwb_tx_desc_info {
 	uint8_t		sec_en;		/* hardware encrypts */
 	uint8_t		sec_type;	/* RTW89_SEC_KEY_TYPE_* */
 	uint8_t		sec_cam_idx;
+	uint8_t		a_ctrl_bsr;	/* hardware fills the HE BSR A-Control */
 };
 
 struct rtwb_rx_data {
@@ -412,6 +413,7 @@ struct rtwb_vif {
 	uint16_t	aid;		/* vif->cfg.aid */
 	uint16_t	beacon_int;	/* bss_conf->beacon_int, TU; 0: none */
 	uint8_t		dtim_period;	/* bss_conf->dtim_period */
+	uint8_t		last_a_ctrl;	/* a_ctrl_bsr of the last data frame */
 	struct rtwb_addr_cam_entry addr_cam;
 	struct rtwb_bssid_cam_entry bssid_cam;
 };
@@ -452,6 +454,11 @@ struct rtwb_ra_info {
 	uint8_t		csi_mode;
 };
 
+/* rtw8852b_chip_info.max_amsdu_limit: the largest A-MSDU rtw89 sends */
+#define RTWB_MAX_AMSDU_LIMIT	5000
+/* Leading space of an A-MSDU's buffer: CCMP header and HT Control */
+#define RTWB_AMSDU_HEADROOM	16
+
 /* What the firmware's RA status report says about our TX rate. */
 struct rtwb_ra_report {
 	int		valid;
@@ -460,6 +467,7 @@ struct rtwb_ra_report {
 	uint8_t		nss;		/* 1..4, HT/VHT/HE */
 	uint8_t		bw;		/* enum rtw89_bandwidth */
 	uint8_t		gi_ltf;		/* RTW89_GILTF_* (SGI when nonzero) */
+	uint8_t		might_fallback_legacy;	/* MCS 0-2 or legacy */
 	uint16_t	hw_rate;	/* RTW89_HW_RATE_MASK_MOD/VAL */
 };
 
@@ -526,6 +534,12 @@ struct rtwb_sta {
 	uint8_t		he_ppe_thres[RTWB_HE_PPE_THRES_MAX_LEN];
 	uint8_t		er_cap;		/* rtw89_sta_link_can_er */
 	uint8_t		rx_nss;
+	uint32_t	htc_template;	/* HE HT-Control field, LE; 0: CAS */
+	/* TX A-MSDU limits (mac80211's, see rtwb_tx_amsdu) */
+	uint16_t	max_amsdu_len;	/* agg.max_amsdu_len: the AP's MPDU size */
+	uint16_t	max_rc_amsdu_len; /* rtw89 get_max_amsdu_len; 0: none */
+	uint8_t		max_amsdu_subframes; /* the AP's limit; 0: none */
+	uint16_t	amsdu_tidmask;	/* TX BA agreements allowing A-MSDU */
 	uint16_t	supp_rates;	/* supp_rates[band] (rtwb_rate_bitmap) */
 	uint32_t	avg_rssi;	/* ewma_rssi internal value, see rtwb_rx.c */
 	uint32_t	avg_snr;	/* ewma_snr internal value (statistics) */
@@ -1244,6 +1258,9 @@ struct rtwb_stats {
 	uint32_t	rx_c2h;		/* firmware events */
 	uint32_t	rx_other;
 	uint32_t	rx_err;		/* dropped by the RX path */
+	uint32_t	rx_rdu;		/* RX descriptor unavailable interrupts */
+	uint32_t	rx_crc;		/* frames with CRC or ICV errors */
+	uint32_t	rx_pn_drop;	/* dropped by rtwb_rx_pn_valid */
 	uint32_t	rpp;		/* TX release reports */
 	uint32_t	tx_acked;	/* release reports, by status */
 	uint32_t	tx_retry_lmt;
@@ -1279,6 +1296,8 @@ struct rtwb_stats {
 	uint32_t	rx_swdec;
 	uint32_t	tx_hwenc;
 	uint32_t	tx_swenc;
+	uint32_t	tx_amsdu;	/* A-MSDUs built (rtwb_tx_amsdu) */
+	uint32_t	tx_amsdu_msdu;	/* the MSDUs in them */
 };
 
 /*

@@ -1237,9 +1237,97 @@ rtwb_phy_ra_rpt_to_node(struct rtwb_softc *sc,
 }
 
 /*
+ * cfg80211_calculate_bitrate for an HT, VHT or HE rate of the RA report,
+ * in 100 kb/s, at 20, 40 or 80 MHz (0 otherwise).
+ */
+static u_int
+rtwb_phy_ra_bitrate(const struct rtwb_ra_report *rpt)
+{
+	/* cfg80211_calculate_bitrate_vht: 1 SS, long GI, in 100 b/s */
+	static const uint32_t vht[3][12] = {
+		{ 65000, 130000, 195000, 260000, 390000, 520000, 585000,
+		  650000, 780000, 867000, 975000, 1083000 },
+		{ 135000, 270000, 405000, 540000, 810000, 1080000, 1215000,
+		  1350000, 1620000, 1800000, 2025000, 2250000 },
+		{ 293000, 585000, 878000, 1170000, 1755000, 2340000, 2633000,
+		  2925000, 3510000, 3900000, 4388000, 4875000 },
+	};
+	/* cfg80211_calculate_bitrate_he: rates_242/484/996 by GI */
+	static const uint32_t he[3][3] = {
+		{ 114711111, 108333333, 97500000 },
+		{ 229411111, 216666666, 195000000 },
+		{ 480388888, 453700000, 408333333 },
+	};
+	static const uint32_t he_div[12] = { 102399, 51201, 34134, 25599,
+	    17067, 12801, 11377, 10239, 8532, 7680, 6828, 6144 };
+	uint64_t r;
+	u_int gi;
+
+	if (rpt->bw > RTW89_CHANNEL_WIDTH_80)
+		return 0;
+	switch (rpt->mode) {
+	case RTW89_RA_RPT_MODE_HT:	/* cfg80211_calculate_bitrate_ht */
+		if (rpt->bw > RTW89_CHANNEL_WIDTH_40 || rpt->mcs >= 32)
+			return 0;
+		r = vht[rpt->bw][rpt->mcs & 7] * 100 * ((rpt->mcs >> 3) + 1);
+		break;
+	case RTW89_RA_RPT_MODE_VHT:
+		if (rpt->mcs > 11)
+			return 0;
+		r = (uint64_t)vht[rpt->bw][rpt->mcs] * 100 * rpt->nss;
+		break;
+	case RTW89_RA_RPT_MODE_HE:
+		if (rpt->mcs > 11)
+			return 0;
+		/* rtw89's he_gi: 0.8, 1.6 or 3.2 us */
+		if (rpt->gi_ltf == RTW89_GILTF_2XHE08 ||
+		    rpt->gi_ltf == RTW89_GILTF_1XHE08)
+			gi = 0;
+		else if (rpt->gi_ltf == RTW89_GILTF_2XHE16 ||
+		    rpt->gi_ltf == RTW89_GILTF_1XHE16)
+			gi = 1;
+		else
+			gi = 2;
+		r = (uint64_t)he[rpt->bw][gi] * 6144 / he_div[rpt->mcs] *
+		    rpt->nss / 8;
+		return r / 10000;
+	default:
+		return 0;
+	}
+	if (rpt->gi_ltf)	/* short GI */
+		r = r / 9 * 10;
+	return (r + 50000) / 100000;
+}
+
+/*
+ * get_max_amsdu_len: the A-MSDU size mac80211 may build at the rate the
+ * firmware reports (agg.max_rc_amsdu_len), from 1 (none) up to the
+ * chip's max_amsdu_limit.
+ */
+static uint16_t
+rtwb_phy_max_amsdu_len(const struct rtwb_ra_report *rpt)
+{
+	u_int bit_rate = rtwb_phy_ra_bitrate(rpt);
+
+	/* lower than ofdm, do not aggregate; nor at legacy rates */
+	if (bit_rate < 550 || rpt->might_fallback_legacy)
+		return 1;
+	/* lower than 20M vht 2ss mcs8, make it small */
+	if (bit_rate < 1800)
+		return 1200;
+	/* lower than 40M vht 2ss mcs9, make it medium */
+	if (bit_rate < 4000)
+		return 2600;
+	/* not yet 80M vht 2ss mcs8/9, make it twice regular packet size */
+	if (bit_rate < 7000)
+		return 3500;
+	return RTWB_MAX_AMSDU_LIMIT;
+}
+
+/*
  * __rtw89_phy_c2h_ra_rpt_iter (AX format) for the station: what rate
- * the firmware transmits at. rtw89 uses the bit rate for the A-MSDU
- * length limit of mac80211's TX path, which has no counterpart here.
+ * the firmware transmits at, and from it the A-MSDU length limit of the
+ * TX path (rtwb_tx_amsdu).
  */
 void
 rtwb_phy_c2h_ra_rpt(struct rtwb_softc *sc, const uint8_t *buf, uint32_t len)
@@ -1268,18 +1356,22 @@ rtwb_phy_c2h_ra_rpt(struct rtwb_softc *sc, const uint8_t *buf, uint32_t len)
 		if (rate > RTW89_HW_RATE_OFDM54)
 			return;
 		rpt.mcs = rate;
+		rpt.might_fallback_legacy = 1;
 		break;
 	case RTW89_RA_RPT_MODE_HT:
 		rpt.mcs = FIELD_GET(RTW89_RA_RATE_MASK_HT_MCS, rate);
+		rpt.might_fallback_legacy = (rpt.mcs & 0x07) <= 2;
 		break;
 	default:	/* VHT, HE */
 		rpt.mcs = FIELD_GET(RTW89_RA_RATE_MASK_MCS, rate);
 		rpt.nss = FIELD_GET(RTW89_RA_RATE_MASK_NSS, rate) + 1;
+		rpt.might_fallback_legacy = rpt.mcs <= 2;
 		break;
 	}
 	rpt.hw_rate = FIELD_PREP(RTW89_HW_RATE_MASK_MOD, rpt.mode) |
 	    FIELD_PREP(RTW89_HW_RATE_MASK_VAL, rate);
 	rpt.valid = 1;
+	sta->max_rc_amsdu_len = rtwb_phy_max_amsdu_len(&rpt);
 
 	if (memcmp(&rpt, &sta->ra_report, sizeof(rpt)) != 0 &&
 	    (sc->sc_ic.ic_if.if_flags & IFF_DEBUG))

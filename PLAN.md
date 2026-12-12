@@ -4,15 +4,16 @@ Agreed 2026-12-07; a living document, updated as facts change. Start of a
 new session: read this file, `AGENTS.md` and the memory notes. The
 hardware rules in §2 are absolute.
 
-## Status (2026-12-10)
+## Status (2026-12-11)
 
 `rtwb(4)` works in the VM test platform with the laptop's real card:
 
 | Area | State |
 |---|---|
 | Open network (Stanford) | Connects. ~115/107 Mbps down/up, at Linux's speed (M4) |
-| WPA2 / PMF / WPA3-SAE | Work on the phone hotspot, hardware CCMP (M5) |
-| 802.11ax (HE) | Phase 1 done: associates in HE, HE-MCS 9 2SS 80 MHz (see "HE") |
+| WPA2 / PMF / WPA3-SAE | Work on the phone hotspot, hardware CCMP (M5); WPA2+PMF on the home AP (its WPA3 has no hash-to-element, which OpenBSD needs) |
+| 802.11ax (HE) | Associates in HE, HE-MCS 11 2SS 80 MHz at home; HT Control/BSR in TX ported (see "HE", "Home network") |
+| Home network (HE, WPA2) | ~630-660 down / ~370-420 up Mbps vs Linux ~640-830 / ~600-800 (see "Home network") |
 | 40/80 MHz, power save, track_work | Done (M4) |
 | Suspend/resume | Done; tested in the VM, including a real S3 (see "Suspend/resume") |
 | Install on the laptop (M6) | INSTALL.md, rehearsed end to end in a UEFI VM; waiting for the user's run |
@@ -739,12 +740,11 @@ Hotspot throughput (2026-12-10, `./t bench --hotspot`):
   So the phone does not schedule uplink OFDMA, and the BSR item below
   would change nothing on it.
 
-Not ported (phase 2 or later):
-- HE HT Control in TX QoS data (rtw89_core_tx_update_he_qos_htc: HE
-  variant A-control with BSR, hardware-filled; skipped for EAPOL/ARP/DHCP
-  and when the RA report might fall back to legacy). This means editing
-  the MAC header ahead of the hardware CCMP header.
-- 2.4 GHz 40 MHz UL OFDMA disable (OM control in that HT Control field).
+Phase 2 (2026-12-11, see "Home network"): HE HT Control in TX QoS data
+(rtw89_core_tx_update_he_qos_htc), including the 2.4 GHz 40 MHz OM
+control (rtw89_core_get_no_ul_ofdma_htc).
+
+Not ported:
 - MU EDCA parameters: net80211 does not parse them, so MU EDCA stays off.
   The hotspot sends none.
 - OBSS narrow-bandwidth RU tolerance on radar channels.
@@ -899,14 +899,206 @@ Not done from scratch:
   showed `--save` must reject failed runs, which it now does;
 - `RTWB_OBSD=8.0 ./t make-base`: the same code path as the snapshot's.
 
+### Home network (2026-12-11)
+
+The first tests on NETGEAR63, the user's home AP:
+- HE 80 MHz on channel 157, signal -27 to -30 dBm;
+- WPA2/WPA3 transition mode, MFP capable;
+- the host's ethernet (1 Gb/s) is on the same LAN, so `./t bench`
+  measures WiFi throughput directly.
+
+Harness:
+- A network registry (`config.NETWORKS`) replaces the hard-coded
+  Stanford and hotspot setups. `RTWB_NET` or `--net` picks the network
+  for boot, bench, trace-linux, tracecheck and connectcmp.
+- Reference names now include the network (`linux-home-pmf`).
+- `./t bench` works on WPA networks. `--cpu` shows guest CPU load, and
+  the per-second interface counters show send-queue drops.
+- New `./t boot --soak MIN`: see TESTING.md.
+- The `vm/` rebuild (TESTING.md) worked again from an empty `vm/`.
+- References re-recorded at home: probe, updown, home-wpa, home-pmf,
+  home-suspend, scan, monitor, wide.
+- WPA3 is impossible on this AP. Its SAE has no hash-to-element (no
+  RSNX), and OpenBSD's SAE is H2E-only, so wpa_supplicant's run of the
+  WPA3 reference never tried SAE either. `--wpa3` is refused for
+  networks without `sae_h2e`.
+
+**RX bug found and fixed: HTP Ack frames.**
+
+First bench (`--full`, 2 rounds, medians, Mbps):
+
+| | rtwb | Linux |
+|---|---|---|
+| down x1 | 236 | 801 |
+| down x4 | 376 | 833 |
+| up x1 | 168 | 670 |
+| up x4 | 253 | 753 |
+
+It also showed 300-800 ms ping spikes, 1700-4100 host TCP retransmits
+per phase, and up to ~1900 "ccmp replayed frames" per run.
+
+Cause, found with a temporary PN-check probe in net80211:
+- The AP sends some DL frames with QoS ack policy 0b10. In 802.11ax
+  that means HTP Ack (DL MU, acknowledged in a trigger-based PPDU).
+  net80211 treats it as "no explicit ack". Combined with A-MSDU, the
+  QoS byte is 0xc0.
+- net80211 reorders only Normal and Block Ack frames, so it passed
+  these up at once. That moved the TID's replay counter past frames
+  still held in the reorder buffer, which were then dropped as replays.
+- mac80211 reorders every frame of a BA agreement except No Ack.
+
+Fix: rtwb_rx_htp_ack gives such frames (ack policy 0b10, TID with an
+agreed RX BA session) the Normal Ack policy before net80211 sees them.
+- The hardware has already acknowledged them.
+- The ack policy bits are masked out of the CCMP AAD, so decryption is
+  unaffected.
+
+Afterwards: 0 replays, 0 frames left missing in the reorder buffer, 1
+host retransmit per run.
+
+After the fix (`--full`, 2 rounds, medians, Mbps; loaded ping RTT p50):
+
+| | rtwb | Linux |
+|---|---|---|
+| down x1 | 631 | 641 |
+| down x4 | 646 | 832 |
+| up x1 | 416 | 599 |
+| up x4 | 479 | 798 |
+| loaded RTT | 7-21 ms | 29-86 ms |
+
+Run-to-run spread on this AP is about ±10%. Later rtwb-only runs:
+- down x1 590-670, down x4 530-700;
+- up x1 340-415, up x4 425-495.
+
+The guest's CPU is not the limit (`--cpu`: at most ~25% sys + 19% intr
+on a CPU).
+
+**HE HT Control/BSR (phase 2).** Ported as in rtw89:
+- QoS data frames to an HE AP carry the HE CAS A-Control, whose BSR the
+  hardware fills (TXWD a_ctrl_bsr), with a descriptor break when that
+  changes.
+- Not for frames coex tracks (DHCP/ARP/EAPOL/ICMP), nor while the RA
+  report says MCS <= 2 / legacy (might_fallback_legacy).
+- The field goes between the QoS Control field and the CCMP header;
+  hdr_llc_len includes it.
+- tracecheck clean, connect OK.
+
+A/B test, three rounds of `--full` each, alternating builds:
+- no throughput gain: up x1 mean 367 with vs 398 without, ranges
+  overlapping (340-406 vs 377-415); up x4 447 vs 454; down unchanged;
+- the AP did not trigger us more (rx trigger frames for us: 970-2800
+  per run either way).
+
+The AP schedules almost no uplink OFDMA for a single client, so BSR has
+little to act on here. Kept for parity with Linux; it may matter on
+busy HE networks.
+
+**Where the rest goes:**
+
+1. **Download: send-queue drops.** During downloads the guest drops
+   1-2.5k (x1) and 10-15k (x4) outgoing packets per second. That is up
+   to a third of its TCP ACKs, plus the bench's ping replies: 2-30% ping
+   loss under download.
+   - The guest sends ~30-45k ACKs/s, one per two segments, because
+     net80211 delivers frames one by one, so there is no LRO/GRO.
+   - TX gets roughly one A-MPDU per gap in the AP's long DL PPDUs, at
+     most 64 frames each (our BA window). That caps ACK TX near 30k/s.
+   - The 256-frame ring fills, the 256-packet if_snd queue overflows,
+     and the oqdrops show as Ofail.
+   - Linux sends far fewer ACKs (GRO) and aggregates 128-frame A-MPDUs.
+   - Upload phases show almost no such drops.
+2. **Upload: no TX A-MSDU, 64-frame BA window.**
+   - Linux's mac80211 sends A-MSDUs (8852B max_amsdu_limit 5000) inside
+     A-MPDUs of up to 128 subframes (max_tx_agg_num).
+   - net80211 has no TX A-MSDU, and ieee80211_addba_request always asks
+     for 64 (IEEE80211_BA_MAX_WINSZ). The AP grants 64 to us and asks
+     256 for its own TX.
+   - So each of our uplink PPDUs carries at most 64 × 1.5 kB, about half
+     or less of Linux's.
+   - The user decided against changing anything outside the driver, so
+     the 64-frame window stays. TX A-MSDU is done in the driver instead
+     (below).
+
+Regression suite at home after the fix, all OK:
+- connect x2 + tracecheck + connectcmp;
+- updown x3 + tracecheck + updowncmp;
+- scan x2 + scancmp;
+- monitor and wide + chancmp;
+- suspend x2 (WPA2+PMF) + tracecheck.
+
+Soak (`./t boot --soak 90`, WPA2+PMF, powersave on, debug on): 360
+rounds of pings to the gateway and 1.1.1.1 over 90 minutes, 0 failed;
+associated the whole time with no deauth, disassoc, scan, or replayed or
+undecryptable frames. The AP did no group rekey within 90 minutes, so
+the GTK rekey path is still untested here. 354 of 360 host broadcasts
+arrived (1.7% lost): group frames get no ACK or retry and are sent after
+DTIM beacons while we doze. The soak's pass mark (at most one lost) was
+set before measuring and counted the run as failed. The log also showed
+~90 "RXD unavailable" interrupts (4 with the RX ring really full) while
+the debug output put ~100 lines/s on the serial console from the
+interrupt handler.
+
+A 20-minute soak without IFF_DEBUG (`--soak-quiet`, 3 probes per round)
+lost 1 of 240 broadcasts (0.4%), never two in a row: within what group
+frames lose anywhere. The C2H done-ack lines still print without
+IFF_DEBUG (~27 lines/s), so this was quieter, not silent.
+
+Regression on the A-MSDU kernel (`--trace --updown 3 --connect 2
+--suspend 2` + tracecheck): the first run lost ssh (exit 255) on the
+first command after the suspend with rtwb0 down; its serial log was
+overwritten before it was read. Two reruns (one identical, one
+`--suspend 2 --connect 2`) passed, tracecheck OK. Not reproduced, cause
+unknown; the harness notes QEMU sometimes waking the guest right after
+an S3.
+
+### Driver TX A-MSDU (2026-12-11)
+
+The user ruled out changes outside the driver, so mac80211's TX A-MSDU
+(ieee80211_amsdu_aggregate, which rtw89 enables with TX_AMSDU) is done in
+rtwb_tx_amsdu: after ieee80211_encap of a best effort QoS data frame,
+frames waiting in if_snd to the same unicast destination go into the same
+MPDU.
+- Limits, as in mac80211 and rtw89:
+  - the AP's maximum MPDU size (VHT or HT capability);
+  - the rate's limit (rtw89 get_max_amsdu_len, from the RA report: 1200
+    to 5000 bytes, the chip's max_amsdu_limit);
+  - the AP's subframe limit (Extended Capabilities);
+  - only when the AP's ADDBA response allows A-MSDUs (snooped in
+    rtwb_recv_mgmt).
+- Frames coex is told about (DHCP, ARP, EAPOL, ICMP) and frames with a
+  non-best-effort DSCP or VLAN tag stay single. Only frames the hardware
+  encrypts are packed.
+- No register writes: tracecheck is unchanged.
+
+A/B at home, alternating builds (off, on, off; plus one earlier run with
+it on), `./t bench --full --rounds 2 --only obsd`, means of the rounds in
+Mbps:
+
+| | off (4 rounds) | on (4 rounds) |
+|---|---|---|
+| down x1 | 636 | 739 |
+| down x4 | 657 | 756 |
+| up x1 | 323 | 373 |
+| up x4 | 446 | 551 |
+| ping loss under download | 0-38% | 0% |
+
+- Downloads: about 5 TCP ACKs per MPDU (up to ~60 fit in 5000 bytes), so
+  the send queue no longer overflows (Ofail 0/s, was 1-15k/s).
+- Uploads: three 1.5 kB segments per MPDU, inside the 64-frame A-MPDUs.
+- Upload phases still have occasional 1-2 s dips in both builds (and in
+  one Linux reference run), so they are the air or the AP, not A-MSDU.
+- Now in Linux's range for downloads (640-830); upload x4 close to
+  Linux's low end (600-800); upload x1 still well below it.
+
 ## 8. Next
 
 1. M6: the user's install on the laptop; then real-hardware results
    (suspend there, 0xB48, coverage while moving around).
-2. HE phase 2 (see "HE"): HE HT Control/BSR in TX, then the smaller
-   items. Throughput under HE (and WPA2) can only be measured on an
-   unmetered network (the user's home router).
-3. Low value, not planned: the LED (laptops usually have none wired to the
+2. Throughput within the driver only (the user's decision: no net80211
+   changes). Driver TX A-MSDU is done (see "Home network"); the 64-frame
+   TX BA window stays.
+3. The remaining small HE items listed under "HE".
+4. Low value, not planned: the LED (laptops usually have none wired to the
    chip; it would mean GPIO writes for nothing visible), and cfg80211
    beacon hints (lift passive-scan flags where APs are seen; matters
    little once the AP's country IE is applied).
@@ -927,6 +1119,10 @@ arrive before radio-off (the same logic as rtw89).
 
 **Known deviations:**
 - TX A-MPDU on open networks (approved by the user, see M4).
+- RX: QoS data frames with ack policy 0b10 (HE HTP Ack) in an agreed
+  BA session are marked Normal Ack before net80211 sees them, so that
+  net80211 reorders them as mac80211 does (rtwb_rx_htp_ack; see "Home
+  network"). It works around a net80211 gap, not a hardware one.
 - The rest are conservative:
   - no probes on passive/DFS channels;
   - channel flags stay world after a country switch;

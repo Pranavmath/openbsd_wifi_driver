@@ -5,6 +5,7 @@ import argparse
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -40,12 +41,12 @@ def cmd_boot(args):
         if args.scan:
             scan_test(t, args.scan)
         if args.suspend:
-            ok = suspend_test(t, args.suspend,
-                              hotspot("wpa2") if args.wpa else STANFORD)
+            ok = suspend_test(t, args.suspend, _net(args), args.wpa3)
         if args.connect:
-            ok = connect_test(t, args.connect,
-                              hotspot("wpa3") if args.wpa3 else
-                              hotspot("wpa2") if args.wpa else STANFORD)
+            ok = connect_test(t, args.connect, _net(args), args.wpa3)
+        if args.soak:
+            ok = soak_test(t, args.soak, _net(args), args.wpa3,
+                           not args.soak_quiet) and ok
         if args.shell:
             os.system(f"ssh -i {config.SSH_KEY} -p {config.TEST_SSH_PORT} "
                       "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "
@@ -151,25 +152,14 @@ def scan_test(t, cycles):
          "grep -vE '^rtwb0: (h2c|c2h) ' | grep -vE 'hw scan: band' | tail -60")
 
 
-class Network:
-    """A network the connect test joins: its SSID, the WPA version used
-    with it (None: open; "wpa2": WPA2-PSK; "wpa3": WPA3-SAE, hash-to-
-    element only in OpenBSD; the passphrase comes from config.hotspot_psk),
-    whether only its 5 GHz BSSs count, and how many pings go over it."""
-
-    def __init__(self, ssid, wpa, only_5ghz, pings):
-        self.ssid, self.wpa, self.only_5ghz, self.pings = \
-            ssid, wpa, only_5ghz, pings
-
-
-# The campus network (open), and the phone hotspot (WPA2/WPA3 transition
-# mode) for WPA2 or WPA3: tiny traffic only there, it goes over the
-# user's data plan.
-STANFORD = Network("Stanford", wpa=None, only_5ghz=True, pings=20)
-
-
-def hotspot(wpa):
-    return Network(config.HOTSPOT_SSID, wpa=wpa, only_5ghz=False, pings=5)
+def _net(args):
+    """The network (config.Network) selected by --net, else RTWB_NET.
+    --wpa3 needs a WPA network."""
+    net = config.NETWORKS[getattr(args, "net", None) or config.NET]
+    if getattr(args, "wpa3", False) and not net.sae_h2e:
+        raise SystemExit(f"--wpa3: {net.name} has no SAE hash-to-element, "
+                         "the only WPA3 OpenBSD implements")
+    return net
 
 
 def _wait(t, cond, secs):
@@ -190,7 +180,7 @@ _SCAN_BSS = re.compile(r'nwid ("(?:[^"\\]|\\.)*"|\S+) chan (\d+) bssid (\S+) '
 
 def _pick_bss(t, net):
     """Scan from routing domain 1 and return the network's strongest BSS
-    (5 GHz only for the campus network, as linuxref.SCRIPT picks it) as
+    (5 GHz only if net.only_5ghz, as linuxref.NET_FUNCS picks it) as
     (bssid, chan, signal, unit), or None. rtwb0 stays in domain 1, which
     has no other interface, so all its traffic goes over the air (the
     test VM's own NIC is in domain 0)."""
@@ -217,17 +207,19 @@ def _pick_bss(t, net):
     return best
 
 
-def _put_psk(t):
-    """Copy the WPA passphrase to /tmp/psk in the guest, over ssh's stdin
-    (never on a command line or in a log)."""
-    t.sh("umask 077 && cat > /tmp/psk", input=config.hotspot_psk().encode())
+def _put_psk(t, net):
+    """Copy the network's WPA passphrase to /tmp/psk in the guest, over
+    ssh's stdin (never on a command line or in a log)."""
+    t.sh("umask 077 && cat > /tmp/psk", input=net.psk().encode())
 
 
-def _join(t, net, bss, tag, debug=True):
-    """Associate with BSS and get a DHCP lease; True on success."""
-    wpa = {None: "",
-           "wpa2": 'wpakey "$(cat /tmp/psk)" wpaprotos wpa2 wpaakms psk ',
-           "wpa3": 'wpakey "$(cat /tmp/psk)" wpaprotos wpa3 '}[net.wpa]
+def _join(t, net, bss, tag, wpa3=False, debug=True):
+    """Associate with BSS and get a DHCP lease; True on success. On a WPA
+    network: WPA2-PSK (with PMF if the AP offers it, IEEE80211_C_MFP),
+    or with wpa3 WPA3-SAE (hash-to-element only in OpenBSD)."""
+    wpa = ("" if not net.wpa else
+           'wpakey "$(cat /tmp/psk)" wpaprotos wpa3 ' if wpa3 else
+           'wpakey "$(cat /tmp/psk)" wpaprotos wpa2 wpaakms psk ')
     t.sh(f"echo RTWB-STAGE connect {tag} > /dev/console; "
          f"ifconfig rtwb0 nwid {_sh_quote(net.ssid)} {wpa}bssid {bss[0]} "
          f"{'debug ' if debug else ''}up", timeout=60)
@@ -243,12 +235,12 @@ def _join(t, net, bss, tag, debug=True):
     return True
 
 
-def connect_test(t, cycles, net=STANFORD):
+def connect_test(t, cycles, net, wpa3=False):
     """Station mode: connect to the network, get an address by DHCP and
     ping through it, then disconnect (`down'); N times."""
     t.sh("dmesg > /tmp/dmesg.boot")
     if net.wpa:
-        _put_psk(t)
+        _put_psk(t, net)
     best = _pick_bss(t, net)
     if best is None:
         print("connect: FAILED")
@@ -256,7 +248,7 @@ def connect_test(t, cycles, net=STANFORD):
     ok = True
     for i in range(1, cycles + 1):
         print(f"== connect {i}")
-        if not _join(t, net, best, i):
+        if not _join(t, net, best, i, wpa3):
             ok = False
         else:
             t.sh("route -T 1 -n get 1.1.1.1 | grep -E 'gateway|interface'; "
@@ -286,6 +278,95 @@ def connect_test(t, cycles, net=STANFORD):
     t.sh("dmesg | diff /tmp/dmesg.boot - | sed -n 's/^> //p' | "
          "grep -vE '^rtwb0: (h2c|c2h) ' | grep -vE 'hw scan: band' | tail -80")
     print("connect: " + ("OK" if ok else "FAILED"))
+    return ok
+
+
+SOAK_PORT = 47913           # UDP port of the host's broadcast probes
+SOAK_PERIOD = 15            # seconds between rounds
+SOAK_PROBES = 3             # broadcast probes per round, evenly spread
+
+
+def soak_test(t, minutes, net, wpa3=False, debug=True):
+    """Stay associated for MINUTES with light traffic: every SOAK_PERIOD
+    seconds a few pings to the gateway and 1.1.1.1, and SOAK_PROBES UDP
+    datagrams the host broadcasts on the LAN. The AP forwards those as
+    group addressed frames, encrypted with the GTK on a WPA network, so
+    they still arriving after a group key handshake shows the new GTK is
+    in use. The handshakes are only logged with DEBUG, which also puts
+    rtwb's debug output on the serial console."""
+    t.sh("dmesg > /tmp/dmesg.boot")
+    if net.wpa:
+        _put_psk(t, net)
+    best = _pick_bss(t, net)
+    if best is None or not _join(t, net, best, "soak", wpa3, debug):
+        t.sh("rm -f /tmp/psk")
+        print("soak: FAILED")
+        return False
+    t.sh("rm -f /tmp/psk")
+    r = t.sh("ifconfig rtwb0 | awk '/inet /{print $6}'; "
+             "route -T 1 -n get default | awk '/gateway:/{print $2}'",
+             capture=True, timeout=30)
+    bcast, gw = r.stdout.decode().split()
+    t.sh(f"(tcpdump -n -l -A -i rtwb0 udp port {SOAK_PORT} > /tmp/soak.bc "
+         "2>/dev/null &) </dev/null >/dev/null 2>&1")
+    log = t.vm.path("serial.log")
+    log_start = os.path.getsize(log)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    rounds, bad, sent = 0, [], []
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < minutes * 60:
+        start = time.monotonic()
+        rounds += 1
+        r = t.sh(f"ping -V 1 -q -c 3 -i 0.3 -w 2 {gw} && "
+                 "ping -V 1 -q -c 2 -i 0.3 -w 3 1.1.1.1; "
+                 "ifconfig rtwb0 | grep -q 'status: active'",
+                 check=False, capture=True, timeout=60)
+        if r.returncode != 0:
+            bad.append((rounds, round(start - t0)))
+            print(f"   round {rounds} at {start - t0:.0f}s: FAIL")
+        if rounds % (300 // SOAK_PERIOD) == 0:
+            print(f"   {(start - t0) / 60:.0f} min: {rounds} rounds, "
+                  f"{len(bad)} failed")
+        # The probes go out at fixed points of the round, after the pings.
+        for i in range(SOAK_PROBES):
+            at = start + 3 + i * (SOAK_PERIOD - 3) / SOAK_PROBES
+            time.sleep(max(0, at - time.monotonic()))
+            sent.append(f"{rounds}.{i}")
+            sock.sendto(f"soak {sent[-1]};".encode(), (bcast, SOAK_PORT))
+        time.sleep(max(0, SOAK_PERIOD - (time.monotonic() - start)))
+    sock.close()
+    time.sleep(2)
+    r = t.sh("pkill tcpdump; sleep 1; cat /tmp/soak.bc", capture=True,
+             check=False, timeout=30)
+    got = set(re.findall(r"soak (\d+\.\d+);",
+                         r.stdout.decode(errors="replace")))
+    lost = [i for i, p in enumerate(sent) if p not in got]
+    run = longest = 0
+    for p in sent:
+        run = run + 1 if p not in got else 0
+        longest = max(longest, run)
+    with open(log, errors="replace") as f:
+        f.seek(log_start)
+        con = f.read()
+    hs = re.findall(r"rtwb0: (received msg \d/\d of the (?:group key|4-way) "
+                    r"handshake)", con)
+    for k in sorted(set(hs)):
+        print(f"   {hs.count(k)} x {k}")
+    t.sh("netstat -W rtwb0 | grep -iE 'ccmp|crypt|replay|unencrypted|beacon "
+         "miss|deauth|disassoc' || true; dmesg | diff /tmp/dmesg.boot - | "
+         "sed -n 's/^> //p' | grep -vE '^rtwb0: (h2c|c2h|tx rate) ' | "
+         "grep -vE 'hw scan: band|handshake' | tail -30", timeout=30)
+    print(f"   {rounds} rounds over {minutes} min: {len(bad)} failed {bad[:20]}")
+    print(f"   group-addressed probes received: {len(sent) - len(lost)} of "
+          f"{len(sent)}, at most {longest} lost in a row; lost: "
+          f"{[sent[i] for i in lost][:30]}")
+    # Group frames have no ACK or retry and wait for DTIM beacons, so a
+    # few go missing on any client. A broken group key loses all of them.
+    ok = (not bad and longest < 2 * SOAK_PROBES and
+          len(lost) <= 0.05 * len(sent))
+    t.sh("ifconfig rtwb0 down -inet -nwid -bssid -wpakey -debug", timeout=60)
+    print("soak: " + ("OK" if ok else "FAILED"))
     return ok
 
 
@@ -344,16 +425,16 @@ def _ping_net(t, net, tag):
     return r.returncode == 0
 
 
-def suspend_test(t, cycles, net=STANFORD):
+def suspend_test(t, cycles, net, wpa3=False):
     """Suspend/resume (ACPI S3) with rtwb0 connected, N times: after each
     wakeup it must reconnect by itself (rtwb_activate brings it back up,
     dhcpleased renews) and pass traffic. Then once with rtwb0 down: it
     must stay down, and come up afterwards."""
     t.sh("dmesg > /tmp/dmesg.boot")
     if net.wpa:
-        _put_psk(t)
+        _put_psk(t, net)
     best = _pick_bss(t, net)
-    if best is None or not _join(t, net, best, "suspend") or \
+    if best is None or not _join(t, net, best, "suspend", wpa3) or \
             not _ping_net(t, net, "before"):
         print("suspend: FAILED")
         return False
@@ -402,15 +483,19 @@ def suspend_test(t, cycles, net=STANFORD):
     return ok
 
 
-def bench_obsd(verbose=False):
+def bench_obsd(net, verbose=False, cpu=False):
     """One benchmark run on OpenBSD/rtwb: boot, join, start the guest's
     listeners, run the phases. Returns the phases, or None."""
     with testvm.TestVM(echo=verbose) as t:
         if t.panicked:
             print(f"KERNEL PANIC; see {t.vm.path('serial.log')}")
             return None
-        bss = _pick_bss(t, STANFORD)
-        if bss is None or not _join(t, STANFORD, bss, "bench", debug=False):
+        if net.wpa:
+            _put_psk(t, net)
+        bss = _pick_bss(t, net)
+        ok = bss is not None and _join(t, net, bss, "bench", debug=False)
+        t.sh("rm -f /tmp/psk")
+        if not ok:
             return None
         r = t.sh("ifconfig rtwb0 | awk '/inet /{print $2}'", capture=True)
         ip = r.stdout.decode().strip()
@@ -418,7 +503,13 @@ def bench_obsd(verbose=False):
         t.sh(bench.listen_script("route -T 1 exec nc -l -d {port} </dev/null",
                                  "route -T 1 exec nc -l {port} </dev/zero"))
         t.sh("netstat -s -p tcp > /tmp/tcp.0; netstat -W rtwb0 > /tmp/w.0; "
-             "(vmstat -w 1 -c 75 > /tmp/vmstat 2>&1 &) </dev/null >/dev/null 2>&1")
+             "(vmstat -w 1 -c 75 > /tmp/vmstat 2>&1 &) </dev/null >/dev/null 2>&1; "
+             "(netstat -n -I rtwb0 -w 1 > /tmp/ifstat 2>&1 & echo $! > /tmp/ifstat.pid) "
+             "</dev/null >/dev/null 2>&1")
+        if cpu:
+            # Per-CPU load and the busiest kernel threads, every 2 s.
+            t.sh("(top -b -S -H -d 40 -s 2 > /tmp/top 2>&1 &) "
+                 "</dev/null >/dev/null 2>&1")
         time.sleep(1)
         res = bench.run(ip)
         t.sh("netstat -W rtwb0 > /tmp/w.1; echo '   net80211 counters changed:'; "
@@ -428,18 +519,29 @@ def bench_obsd(verbose=False):
              "grep -iE 'order|dup|retrans|discard|window|after|bad|SACK'; "
              "echo '   vmstat (1 s per line; the phases in order, "
              f"{bench.DURATION} s each, ~2 s apart):'; sed 's/^/     /' /tmp/vmstat | "
-             "cut -c1-140", timeout=30, check=False)
+             "cut -c1-140; kill $(cat /tmp/ifstat.pid); "
+             "echo '   rtwb0 per second (input/output packets and failures, "
+             "phases as for vmstat):'; sed 's/^/     /' /tmp/ifstat | head -80",
+             timeout=30, check=False)
         t.sh("echo '   rtwb0 Ipkts Ifail Opkts Ofail before/after:'; "
              "for f in /tmp/pkts.0; do awk '{print \"    \", $5, $6, $7, $8}' $f; "
              "done; netstat -I rtwb0 -n | sed -n 2p | "
              "awk '{print \"    \", $5, $6, $7, $8}'; ifconfig rtwb0 | "
              "grep media", timeout=30)
+        if cpu:
+            t.sh("echo '   top every 2 s (phases as for vmstat):'; "
+                 "awk '/^load averages/ {n++} /^CPU/ || "
+                 "(/^ *[0-9]+ / && $(NF-1)+0 >= 5) {print \"     \" n \": \" $0}' "
+                 "/tmp/top | cut -c1-130", timeout=30, check=False)
         # Going down prints the driver's link statistics (RTWB_DEBUG).
         t.sh("ifconfig rtwb0 down", timeout=30)
         time.sleep(1)
     log = open(t.vm.path("serial.log"), errors="replace").read()
-    for l in log.splitlines():
-        if re.match(r"rtwb0: (rx data|rx MPDUs|tx: |crypto: |signal avg|cfo: )", l):
+    # The statistics of the last `down' (the scan's downs print others).
+    i = log.rfind("rtwb0: stopped:")
+    for l in log[max(i, 0):].splitlines():
+        if re.match(r"rtwb0: (stopped|rx data|rx trigger|rx MPDUs|tx: |"
+                    r"crypto: |tx A-MSDU|signal avg|cfo: )", l):
             print("   " + l.strip())
     _obsd_link(log, res.link)
     return res
@@ -454,20 +556,32 @@ def _obsd_link(log, link):
     if m:
         link.signal, link.snr = int(m[1]), int(m[2])
     m = re.search(r"last RA report: valid mode (\d) mcs (\d+) nss (\d) gi (\d) bw (\d)", log)
+    bw = 20
     if m:
         mode, mcs, nss, gi, bw = map(int, m.groups())
-        if mode <= 2:
-            link.tx = bench.phy_rate(("legacy", "ht", "vht")[mode], mcs, nss,
-                                     gi != 0, (20, 40, 80)[min(bw, 2)])
-    m = re.search(r"rx data: (\d+) legacy, (\d+) HT, (\d+) short GI; VHT 1SS:((?: \d+){10}) 2SS:((?: \d+){10})", log)
+        bw = (20, 40, 80)[min(bw, 2)]
+        if mode <= 3:
+            # rtw89_gi_ltf: HE's GI by gi_ltf; HT/VHT: short GI if not 0.
+            link.tx = bench.phy_rate(("legacy", "ht", "vht", "he")[mode], mcs,
+                                     nss, gi != 0, bw,
+                                     he_gi=(3.2, .8, 1.6, .8, 1.6, .8)[gi % 6])
+    m = re.search(r"rx data: (\d+) legacy, (\d+) HT, (\d+) short GI; "
+                  r"VHT 1SS:((?: \d+){10}) 2SS:((?: \d+){10}); "
+                  r"HE 1SS:((?: \d+){12}) 2SS:((?: \d+){12})", log)
     if m:
-        vht = [[int(x) for x in m[4].split()], [int(x) for x in m[5].split()]]
-        total = sum(map(sum, vht))
-        if total:
-            nss, mcs = max(((n, i) for n in range(2) for i in range(10)),
-                           key=lambda k: vht[k[0]][k[1]])
-            # rtwb tunes 20 MHz only.
-            link.rx = bench.phy_rate("vht", mcs, nss + 1, int(m[3]) * 2 > total, 20)
+        # The most common VHT or HE rate. The RX statistics have neither
+        # the width (taken as the RA report's, which follows the BSS
+        # channel) nor HE's GI (0.8 us assumed).
+        hist = [(("vht", n + 1, i), int(c)) for n in range(2)
+                for i, c in enumerate(m[4 + n].split())]
+        hist += [(("he", n + 1, i), int(c)) for n in range(2)
+                 for i, c in enumerate(m[6 + n].split())]
+        vht = sum(c for (mode, _, _), c in hist if mode == "vht")
+        (mode, nss, mcs), top = max(hist, key=lambda h: h[1])
+        if top:
+            link.rx = bench.phy_rate(mode, mcs, nss, int(m[3]) * 2 > vht, bw)
+            if mode == "he":
+                link.rx = (link.rx[0], link.rx[1] + " (GI assumed)")
 
 
 def _linux_link(log, link):
@@ -481,11 +595,25 @@ def _linux_link(log, link):
             setattr(link, attr, (float(m[1]), m[2].strip()))
 
 
-def bench_linux(verbose=False):
-    """One benchmark run on Linux/rtw89 (reference VM, untraced)."""
-    script = linuxref.bench_script(bench.listen_script(
+def _linux_initramfs(script, net, pmf=False, sae=False, bins=()):
+    """The reference VM's image for a script that joins NET: with
+    wpa_supplicant, its configuration (passphrase included; the image
+    is private) and mac80211's crypto modules on a WPA network."""
+    if not net.wpa:
+        return linuxref.build_initramfs(script=script, bins=bins)
+    return linuxref.build_initramfs(
+        script=script, bins=["/sbin/wpa_supplicant", *bins],
+        modules=linuxref.CRYPTO_MODULES,
+        files={"/etc/wpa.conf": linuxref.wpa_conf(net.ssid, net.psk(),
+                                                  pmf=pmf, sae=sae)})
+
+
+def bench_linux(net, verbose=False):
+    """One benchmark run on Linux/rtw89 (reference VM, untraced). On a WPA
+    network it uses PMF when the AP offers it, as rtwb does."""
+    script = linuxref.bench_script(net, bench.listen_script(
         "nc -l -p {port} </dev/null", "nc -l -p {port} </dev/zero"))
-    img = linuxref.build_initramfs(script=script)
+    img = _linux_initramfs(script, net, pmf=True)
     card.to_vfio()
     res = None
     with Qemu("linuxref", kernel="/boot/vmlinuz-lts", initrd=img,
@@ -516,16 +644,15 @@ def _hotspot_ip():
     return socket.getaddrinfo(bench.HOTSPOT_SERVER, 443, socket.AF_INET)[0][4][0]
 
 
-def hotspot_bench_obsd(verbose=False, debug=False):
+def hotspot_bench_obsd(net, verbose=False, debug=False):
     """bench.hotspot_script on OpenBSD/rtwb over the WPA2 hotspot; the
     parsed transfers, or None."""
-    net = hotspot("wpa2")
     script = bench.hotspot_script(_hotspot_ip())
     with testvm.TestVM(echo=verbose) as t:
         if t.panicked:
             print(f"KERNEL PANIC; see {t.vm.path('serial.log')}")
             return None
-        _put_psk(t)
+        _put_psk(t, net)
         bss = _pick_bss(t, net)
         if bss is None or not _join(t, net, bss, "bench", debug=debug):
             return None
@@ -548,14 +675,10 @@ def hotspot_bench_obsd(verbose=False, debug=False):
     return bench.hotspot_parse(out)
 
 
-def hotspot_bench_linux(verbose=False):
+def hotspot_bench_linux(net, verbose=False):
     """bench.hotspot_script on Linux/rtw89 over the WPA2 hotspot."""
     script = linuxref.hotspot_bench_script(bench.hotspot_script(_hotspot_ip()))
-    img = linuxref.build_initramfs(
-        script=script, bins=["/sbin/wpa_supplicant", "/usr/bin/openssl"],
-        modules=linuxref.CRYPTO_MODULES,
-        files={"/etc/wpa.conf": linuxref.wpa_conf(
-            config.HOTSPOT_SSID, config.hotspot_psk())})
+    img = _linux_initramfs(script, net, bins=["/usr/bin/openssl"])
     card.to_vfio()
     with Qemu("linuxref", kernel="/boot/vmlinuz-lts", initrd=img,
               append="console=ttyS0 loglevel=7", mem=1024, smp=2,
@@ -572,16 +695,15 @@ def hotspot_bench_linux(verbose=False):
     return bench.hotspot_parse(log[i:j]) if 0 <= i < j else None
 
 
-def cmd_bench_hotspot(args):
+def cmd_bench_hotspot(args, net):
     """Small guest-initiated HTTPS transfers over the phone hotspot (see
     bench.hotspot_script); about 30 MB per run of each driver."""
-    sides = {"obsd": hotspot_bench_obsd, "linux": hotspot_bench_linux}
     order = [s for s in ("obsd", "linux") if args.only in (None, s)]
     for rnd in range(1, args.rounds + 1):
         for side in order:
-            print(f"== round {rnd}: {side} (hotspot)")
-            res = (sides[side](args.verbose, args.debug) if side == "obsd"
-                   else sides[side](args.verbose))
+            print(f"== round {rnd}: {side} ({net.name})")
+            res = (hotspot_bench_obsd(net, args.verbose, args.debug)
+                   if side == "obsd" else hotspot_bench_linux(net, args.verbose))
             if not res:
                 print("   run FAILED")
                 continue
@@ -592,9 +714,12 @@ def cmd_bench_hotspot(args):
 
 def cmd_bench(args):
     """Interleaved A/B throughput: OpenBSD/rtwb and Linux/rtw89, same card,
-    same access point, same host-side measurement."""
-    if args.hotspot:
-        return cmd_bench_hotspot(args)
+    same access point, same host-side measurement. On a network the host
+    can't reach the guest on (the hotspot), small guest-initiated
+    transfers instead."""
+    net = _net(args)
+    if not net.lan_bench:
+        return cmd_bench_hotspot(args, net)
     sides = {"obsd": bench_obsd, "linux": bench_linux}
     bench.PHASES = bench.FULL if args.full else bench.LIGHT
     total = 0
@@ -602,8 +727,9 @@ def cmd_bench(args):
     results = {s: [] for s in order}
     for rnd in range(1, args.rounds + 1):
         for side in order:
-            print(f"== round {rnd}: {side}")
-            res = sides[side](args.verbose)
+            print(f"== round {rnd}: {side} ({net.name})")
+            res = (bench_obsd(net, args.verbose, args.cpu) if side == "obsd"
+                   else bench_linux(net, args.verbose))
             if res is None:
                 print("   run FAILED")
                 continue
@@ -647,32 +773,43 @@ def cmd_bench(args):
 
 # The reference trace each `trace-linux' mode records, saved with --save
 # as vm/ref/traces/<name>.log (MMIO) and <name>.console (serial console).
-REF_NAMES = [("probe_only", "linux-probe"), ("updown", "linux-updown"),
-             ("wide", "linux-wide"), ("monitor", "linux-monitor"),
-             ("scan", "linux-scan"), ("suspend", "linux-suspend"),
-             ("wpa3", "linux-wpa3"), ("pmf", "linux-wpa-pmf"),
-             ("wpa", "linux-wpa")]
-REF_DEFAULT = "linux-connect-h2c"
+# Modes that join a network have the network in the name.
+NET_MODES = ["connect", "suspend", "wpa", "pmf", "wpa3"]
 
 
-def ref_name(args):
-    return next((n for a, n in REF_NAMES if getattr(args, a)), REF_DEFAULT)
+def trace_mode(args):
+    """The `trace-linux' mode selected by its flags."""
+    for m in ("probe_only", "updown", "wide", "monitor", "scan", "suspend",
+              "wpa3", "pmf", "wpa"):
+        if getattr(args, m):
+            return m
+    return "connect"
 
 
-def ref_command(name):
-    flag = next((a for a, n in REF_NAMES if n == name), None)
-    return "./t trace-linux --save" + (f" --{flag.replace('_', '-')}"
-                                       if flag else "")
+def ref_name(mode, net=None):
+    """Reference name of a mode; NET for the modes that join one."""
+    if mode in NET_MODES:
+        return f"linux-{net.name}-{mode}"
+    return "linux-" + {"probe_only": "probe"}.get(mode, mode)
 
 
-def _ref_run_ok(args, console):
+def ref_command(mode, net):
+    flag = "" if mode == "connect" else " --" + mode.replace("_", "-")
+    env = "" if net.name == config.NET else f"RTWB_NET={net.name} "
+    return f"{env}./t trace-linux --save{flag}"
+
+
+def ref_path(name, ext=".log"):
+    return os.path.join(config.TRACES, name + ext)
+
+
+def _ref_run_ok(mode, console):
     """A reference run counts only if Linux finished its script and, in
     the modes that connect, every ping round got replies."""
     out = open(console, errors="replace").read()
     if "RTWB-LINUX-DONE" not in out or "Kernel panic" in out:
         return False
-    if (args.probe_only or args.updown or args.wide or args.monitor
-            or args.scan):
+    if mode not in NET_MODES:
         return True
     pings = re.findall(r"(\d+) packets transmitted, (\d+) packets received",
                        out)
@@ -683,31 +820,24 @@ def cmd_trace_linux(args):
     """Run stock Linux rtw89 against the card, recording all MMIO."""
     if args.save and args.no_trace:
         raise SystemExit("--save needs the trace")
-    if args.probe_only:
-        script = ""
-    elif args.updown:
-        script = linuxref.UPDOWN_SCRIPT
-    elif args.wide:
-        script = linuxref.WIDE_SCRIPT
-    elif args.monitor:
-        script = linuxref.MONITOR_SCRIPT
-    elif args.scan:
-        script = linuxref.SCAN_SCRIPT
-    elif args.suspend:
-        script = linuxref.SUSPEND_SCRIPT
-    elif args.wpa or args.pmf or args.wpa3:
-        script = linuxref.WPA_SCRIPT
-    else:
-        script = linuxref.SCRIPT
-    if args.wpa or args.pmf or args.wpa3:
-        img = linuxref.build_initramfs(
-            script=script, bins=["/sbin/wpa_supplicant"],
-            modules=linuxref.CRYPTO_MODULES,
-            files={"/etc/wpa.conf": linuxref.wpa_conf(
-                config.HOTSPOT_SSID, config.hotspot_psk(), pmf=args.pmf,
-                sae=args.wpa3)})
-    else:
+    mode = trace_mode(args)
+    net = _net(args)
+    if mode in ("wpa", "pmf") and not net.wpa:
+        raise SystemExit(f"--{mode}: {net.name} is an open network")
+    if mode == "connect" and net.wpa:
+        raise SystemExit(f"{net.name} is a WPA network: use --wpa, --pmf "
+                         "or --wpa3")
+    script = {"probe_only": "", "updown": linuxref.UPDOWN_SCRIPT,
+              "wide": linuxref.WIDE_SCRIPT, "monitor": linuxref.MONITOR_SCRIPT,
+              "scan": linuxref.SCAN_SCRIPT}.get(mode)
+    if script is not None:
         img = linuxref.build_initramfs(script=script)
+    elif mode == "suspend":
+        # As rtwb (`./t boot --suspend'): PMF if the AP offers it.
+        img = _linux_initramfs(linuxref.suspend_script(net), net, pmf=True)
+    else:
+        img = _linux_initramfs(linuxref.connect_script(net), net,
+                               pmf=mode == "pmf", sae=mode == "wpa3")
     card.to_vfio()
     with Qemu("linuxref", kernel="/boot/vmlinuz-lts", initrd=img,
               append="console=ttyS0 loglevel=7", mem=1024, smp=2,
@@ -734,13 +864,13 @@ def cmd_trace_linux(args):
             vm.wait(30)
     print(f"console: {vm.path('serial.log')}\nmmio trace: {vm.path('qemu.log')}")
     if args.save:
-        name = ref_name(args)
-        if not _ref_run_ok(args, vm.path("serial.log")):
+        name = ref_name(mode, net)
+        if not _ref_run_ok(mode, vm.path("serial.log")):
             raise SystemExit(f"not saved as {name}: the run did not complete "
                              "(see the console above)")
         os.makedirs(config.TRACES, exist_ok=True)
         for src, ext in (("qemu.log", ".log"), ("serial.log", ".console")):
-            dst = os.path.join(config.TRACES, name + ext)
+            dst = ref_path(name, ext)
             shutil.copyfile(vm.path(src), dst + ".part")
             os.chmod(dst + ".part", 0o600)
             os.replace(dst + ".part", dst)
@@ -752,21 +882,25 @@ def cmd_tracecheck(args):
     """Check our last MMIO trace against the Linux reference allowlist."""
     from rtwbt import regnames, trace
     ours = args.trace or os.path.join(config.RUN, "test", "qemu.log")
-    # linux-probe first: the trim check below uses its first reads.
-    need = ["linux-probe", "linux-connect-h2c", "linux-updown", "linux-wpa",
-            "linux-wpa-pmf", "linux-wpa3", "linux-suspend"]
-    missing = [n for n in need
-               if not os.path.exists(os.path.join(config.TRACES, n + ".log"))]
+    # The references of the selected network's scenarios are required;
+    # linux-probe first: the trim check below uses its first reads. Every
+    # other reference present (other networks, scan, monitor) only adds
+    # registers Linux wrote.
+    net = _net(args)
+    modes = ["probe_only", "updown", "suspend"] + (
+        ["wpa", "pmf"] if net.wpa else ["connect"]) + (
+        ["wpa3"] if net.sae_h2e else [])
+    missing = [m for m in modes if not os.path.exists(ref_path(ref_name(m, net)))]
     if missing:
         print("missing Linux reference traces; record them with:")
-        for n in missing:
-            print(f"  {ref_command(n)}")
+        for m in missing:
+            print(f"  {ref_command(m, net)}")
         return 1
-    # Older recordings of the connect scenario, before the H2C kprobes,
-    # if present; each only adds registers Linux wrote.
-    extra = [n for n in ("linux-connect", "linux-connect-2")
-             if os.path.exists(os.path.join(config.TRACES, n + ".log"))]
-    refs = [os.path.join(config.TRACES, n + ".log") for n in need + extra]
+    refs = [ref_path(ref_name(m, net)) for m in modes]
+    refs += sorted(os.path.join(config.TRACES, f)
+                   for f in os.listdir(config.TRACES)
+                   if f.startswith("linux-") and f.endswith(".log") and
+                   os.path.join(config.TRACES, f) not in refs)
     # Registers rtw89 writes only on data-dependent branches the reference
     # runs never took. Each entry must cite the rtw89 code that writes it.
     allowed = {
@@ -838,12 +972,12 @@ def cmd_chancmp(args):
 def cmd_connectcmp(args):
     """Compare our last connect test with Linux's (messages, registers)."""
     from rtwbt import connectcmp
-    ref = os.path.join(config.VM, "ref", "traces")
     run = os.path.join(config.RUN, "test")
-    name = ("linux-wpa3" if args.wpa3 else "linux-wpa-pmf" if args.pmf
-            else "linux-wpa" if args.wpa else "linux-connect-h2c")
-    connectcmp.compare(os.path.join(ref, name + ".log"),
-                       os.path.join(ref, name + ".console"),
+    net = _net(args)
+    mode = ("wpa3" if args.wpa3 else "wpa" if args.wpa else
+            "pmf" if net.wpa else "connect")
+    name = ref_name(mode, net)
+    connectcmp.compare(ref_path(name), ref_path(name, ".console"),
                        os.path.join(run, "qemu.log"),
                        os.path.join(run, "serial.log"),
                        args.cycle, args.verbose)
@@ -867,6 +1001,12 @@ def main():
     p.add_argument("-v", "--verbose", action="store_true",
                    help="echo VM serial consoles to stdout")
     sub = p.add_subparsers(dest="cmd", required=True)
+
+    def add_net(sp):
+        sp.add_argument("--net", choices=list(config.NETWORKS),
+                        help=f"the network to join (default: RTWB_NET, "
+                             f"now {config.NET}; see config.NETWORKS)")
+
     sub.add_parser("make-base", help="install OpenBSD into vm/base.qcow2 (once)")
     sub.add_parser("check", help="compile-check the driver on the host (seconds)")
     sub.add_parser("build", help="build the RTWB kernel in the build VM")
@@ -891,16 +1031,22 @@ def main():
                    help="station mode: N up/scan/down cycles, then continuous "
                         "scanning (probe requests are transmitted)")
     b.add_argument("--connect", type=int, metavar="N", default=0,
-                   help="station mode: N times connect to Stanford, DHCP, "
+                   help="station mode: N times connect to the network, DHCP, "
                         "ping 1.1.1.1 over the air, down")
     b.add_argument("--suspend", type=int, metavar="N", default=0,
                    help="connect, then suspend/resume (ACPI S3) N times, "
                         "checking it reconnects; then once with rtwb0 down")
-    b.add_argument("--wpa", action="store_true",
-                   help="with --connect: the WPA2-PSK phone hotspot instead "
-                        "(5 pings; ask the user to open its hotspot screen)")
+    b.add_argument("--soak", type=int, metavar="MIN", default=0,
+                   help="connect and stay associated MIN minutes with light "
+                        "traffic, checking it keeps flowing (and group "
+                        "addressed frames across GTK rekeys)")
+    b.add_argument("--soak-quiet", action="store_true",
+                   help="soak without rtwb's debug output (GTK rekeys are "
+                        "then not seen)")
+    add_net(b)
     b.add_argument("--wpa3", action="store_true",
-                   help="as --wpa, with WPA3-SAE (hash-to-element)")
+                   help="on a WPA network: WPA3-SAE (hash-to-element) instead "
+                        "of WPA2-PSK")
     bn = sub.add_parser("bench", help="interleaved A/B throughput, rtwb vs "
                         "Linux rtw89, measured on the host's ethernet")
     bn.add_argument("--rounds", type=int, default=1)
@@ -908,11 +1054,10 @@ def main():
                     help="also 4 parallel streams each way (twice the traffic)")
     bn.add_argument("--only", choices=["obsd", "linux"])
     bn.add_argument("--debug", action="store_true",
-                    help="with --hotspot: rtwb's debug output on the console")
-    bn.add_argument("--hotspot", action="store_true",
-                    help="the WPA2 phone hotspot instead: small guest-initiated "
-                         "transfers to a public speed test server (~30 MB "
-                         "per driver; it is the user's data plan)")
+                    help="on the hotspot: rtwb's debug output on the console")
+    bn.add_argument("--cpu", action="store_true",
+                    help="rtwb: per-CPU load and busy kernel threads (top)")
+    add_net(bn)
     tl = sub.add_parser("trace-linux", help="record Linux rtw89 reference trace")
     tl.add_argument("--no-trace", action="store_true")
     tl.add_argument("--save", action="store_true",
@@ -930,9 +1075,10 @@ def main():
     tl.add_argument("--wide", action="store_true",
                     help="monitor mode on 40/80 MHz channels: 36 HT40+, 44 VHT80, "
                          "6 HT40+, then 1 (nothing transmitted)")
+    add_net(tl)
     tl.add_argument("--wpa", action="store_true",
-                    help="WPA2-PSK connect to the phone hotspot, DHCP, 5 pings "
-                         "(ask the user to open its hotspot screen first)")
+                    help="on a WPA network: WPA2-PSK connect, DHCP, pings "
+                         "(PMF off)")
     tl.add_argument("--pmf", action="store_true",
                     help="as --wpa, with management frame protection if the "
                          "AP offers it")
@@ -945,6 +1091,7 @@ def main():
     tl.add_argument("--timeout", type=int, default=240)
     sub.add_parser("host-restore", help="give the card back to Linux rtw89")
     tc = sub.add_parser("tracecheck", help="check last test trace against Linux allowlist")
+    add_net(tc)
     tc.add_argument("trace", nargs="?")
     uc = sub.add_parser("updowncmp",
                         help="compare last `boot --updown 3` trace with Linux's")
@@ -967,10 +1114,10 @@ def main():
                         help="compare last `boot --trace --connect N` with "
                              "Linux's `trace-linux`")
     nc.add_argument("--cycle", type=int, default=1)
+    add_net(nc)
     nc.add_argument("--wpa", action="store_true",
-                    help="against `trace-linux --wpa' (for `boot --connect N --wpa')")
-    nc.add_argument("--pmf", action="store_true",
-                    help="against `trace-linux --pmf' (for `boot --connect N --wpa')")
+                    help="on a WPA network: against `trace-linux --wpa' "
+                         "(PMF off) instead of --pmf")
     nc.add_argument("--wpa3", action="store_true",
                     help="against `trace-linux --wpa3' (for `boot --connect N --wpa3')")
     nc.add_argument("--verbose", action="store_true",

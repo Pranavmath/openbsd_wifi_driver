@@ -1608,8 +1608,10 @@ rtwb_pci_intr(void *arg)
 	rtwb_write32(sc, R_AX_PCIE_HISR00, isrs0);
 	rtwb_write32(sc, R_AX_PCIE_HISR10, isrs1);
 
-	if (isrs0 & B_AX_RDU_INT)
+	if (isrs0 & B_AX_RDU_INT) {
+		sc->sc_stats.rx_rdu++;
 		rtwb_pci_isr_rxd_unavail(sc);
+	}
 	/*
 	 * Error recovery (rtw89_ser_notify) is not ported. The watchdog
 	 * timeout rtw89 also tests for is not in the mask on AX chips.

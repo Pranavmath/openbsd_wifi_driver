@@ -3,8 +3,8 @@
 The guest under test, OpenBSD with rtwb or Linux with rtw89, only runs
 `nc -l' listeners on its WiFi address. The host connects to them from
 its wired port, so the traffic crosses the air, the access point and the
-campus network. (The host must initiate: the campus network drops TCP
-connections from WiFi clients to wired hosts, but passes the reverse.)
+LAN. (The host must initiate: the campus network drops TCP connections
+from WiFi clients to wired hosts, but passes the reverse.)
 
 For a download the host sends zeros and the guest's `nc' discards them;
 for an upload the guest's `nc' sends /dev/zero and the host discards it.
@@ -109,13 +109,25 @@ def ping(ip, secs):
 _MBPS = {20: [6.5, 13, 19.5, 26, 39, 52, 58.5, 65, 78, 86.7],
          40: [13.5, 27, 40.5, 54, 81, 108, 121.5, 135, 162, 180],
          80: [29.3, 58.5, 87.8, 117, 175.5, 234, 263.3, 292.5, 351, 390]}
+# HE, per spatial stream at 0.8 us GI (13.6 us symbols), MCS 0-11.
+_HE_MBPS = {20: [8.6, 17.2, 25.8, 34.4, 51.6, 68.8, 77.4, 86.0, 103.2, 114.7,
+                 129.0, 143.4],
+            40: [17.2, 34.4, 51.6, 68.8, 103.2, 137.6, 154.9, 172.1, 206.5,
+                 229.4, 258.1, 286.8],
+            80: [36.0, 72.1, 108.1, 144.1, 216.2, 288.2, 324.3, 360.3, 432.4,
+                 480.4, 540.4, 600.5]}
 _LEGACY = [1, 2, 5.5, 11, 6, 9, 12, 18, 24, 36, 48, 54]
 
 
-def phy_rate(mode, mcs, nss, sgi, mhz):
-    """(Mbit/s, description) of a PHY rate; mode legacy/ht/vht."""
+def phy_rate(mode, mcs, nss, sgi, mhz, he_gi=0.8):
+    """(Mbit/s, description) of a PHY rate; mode legacy/ht/vht/he. SGI is
+    HT/VHT's short GI, HE_GI HE's guard interval in us."""
     if mode == "legacy":
         return (_LEGACY[mcs] if mcs < len(_LEGACY) else 0), f"legacy {mcs}"
+    if mode == "he":
+        table = _HE_MBPS.get(mhz, _HE_MBPS[20])
+        r = table[min(mcs, 11)] * nss * 13.6 / (12.8 + he_gi)
+        return r, f"HE MCS{mcs} {nss}SS GI {he_gi} {mhz}MHz"
     if mode == "ht":
         nss, mcs = mcs // 8 + 1, mcs % 8
     r = _MBPS.get(mhz, _MBPS[20])[mcs] * nss * (10 / 9 if sgi else 1)

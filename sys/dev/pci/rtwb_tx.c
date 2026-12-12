@@ -22,7 +22,9 @@
  * output queue. Rates of data frames are chosen by the firmware's rate
  * adaptation; management frames go out at the lowest basic rate, as in
  * rtw89. The hardware aggregates QoS data frames of TIDs with a TX Block
- * Ack agreement (A-MPDU). There is no hardware encryption yet.
+ * Ack agreement (A-MPDU) and encrypts data frames whose key is in its
+ * security CAM. rtwb_tx_amsdu packs queued frames into A-MSDUs, as
+ * mac80211 does for rtw89.
  */
 
 #include <sys/param.h>
@@ -270,6 +272,17 @@ rtwb_core_tx_update_data_info(struct rtwb_softc *sc,
 	if (eapol)
 		desc->bk = 1;
 
+	/*
+	 * rtw89_core_tx_update_he_qos_htc: the hardware fills the BSR of
+	 * the HT Control field rtwb_tx_he_qos_htc added; a break between
+	 * frames with and without one.
+	 */
+	desc->a_ctrl_bsr = ieee80211_has_htc(wh);
+	if (sc->sc_vif.last_a_ctrl != desc->a_ctrl_bsr) {
+		sc->sc_vif.last_a_ctrl = desc->a_ctrl_bsr;
+		desc->bk = 1;
+	}
+
 	/* in units of 2 bytes */
 	desc->hdr_llc_len = hdrlen >> 1;
 }
@@ -358,6 +371,7 @@ rtwb_core_fill_txdesc(const struct rtwb_tx_desc_info *desc, void *txdesc)
 	    FIELD_PREP(RTW89_TXWD_INFO0_MULTIPORT_ID, desc->port));
 	info[1] = htole32(
 	    FIELD_PREP(RTW89_TXWD_INFO1_MAX_AGGNUM, desc->ampdu_num) |
+	    FIELD_PREP(RTW89_TXWD_INFO1_A_CTRL_BSR, desc->a_ctrl_bsr) |
 	    FIELD_PREP(RTW89_TXWD_INFO1_DATA_RTY_LOWEST_RATE,
 	    desc->data_retry_lowest_rate));
 	info[2] = htole32(
@@ -372,32 +386,17 @@ rtwb_core_fill_txdesc(const struct rtwb_tx_desc_info *desc, void *txdesc)
 }
 
 /*
- * rtw89_core_tx_btc_spec_pkt_notify: which of the frames coex is told
- * about (BTC_PKT_*) a data frame, not yet encrypted, is. rtw89's DHCP
- * frames are longer than 282 bytes, 802.11 header (and CCMP header)
- * included; DHCP messages are at least 300 bytes of BOOTP alone.
+ * The part of rtw89_core_tx_btc_spec_pkt_notify after the LLC header:
+ * `off' is where the frame's network layer header starts, `len' its
+ * length as an 802.11 frame.
  */
 static int
-rtwb_tx_spec_pkt(struct mbuf *m)
+rtwb_tx_spec_pkt_type(struct mbuf *m, uint16_t type, u_int off, u_int len)
 {
-	const struct ieee80211_frame *wh = mtod(m, struct ieee80211_frame *);
-	struct llc llc;
 	struct ip ip;
 	struct udphdr uh;
-	u_int len = m->m_pkthdr.len, off;
 
-	if ((wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) !=
-	    IEEE80211_FC0_TYPE_DATA ||
-	    (wh->i_fc[0] & IEEE80211_FC0_SUBTYPE_NODATA))
-		return BTC_PKT_NONE;
-	off = ieee80211_get_hdrlen(wh);
-	if (len < off + LLC_SNAPFRAMELEN)
-		return BTC_PKT_NONE;
-	m_copydata(m, off, LLC_SNAPFRAMELEN, &llc);
-	if (llc.llc_dsap != LLC_SNAP_LSAP || llc.llc_ssap != LLC_SNAP_LSAP ||
-	    llc.llc_control != LLC_UI)
-		return BTC_PKT_NONE;
-	switch (ntohs(llc.llc_snap.ether_type)) {
+	switch (type) {
 	case ETHERTYPE_EAPOL:
 		return BTC_PKT_EAPOL;
 	case ETHERTYPE_ARP:
@@ -408,8 +407,7 @@ rtwb_tx_spec_pkt(struct mbuf *m)
 		return BTC_PKT_NONE;
 	}
 
-	off += LLC_SNAPFRAMELEN;
-	if (len < off + sizeof(ip))
+	if (m->m_pkthdr.len < off + sizeof(ip))
 		return BTC_PKT_NONE;
 	m_copydata(m, off, sizeof(ip), &ip);
 	if (ip.ip_p == IPPROTO_ICMP)
@@ -417,7 +415,7 @@ rtwb_tx_spec_pkt(struct mbuf *m)
 	if (ip.ip_p != IPPROTO_UDP)
 		return BTC_PKT_NONE;
 	off += ip.ip_hl << 2;
-	if (len < off + sizeof(uh))
+	if (m->m_pkthdr.len < off + sizeof(uh))
 		return BTC_PKT_NONE;
 	m_copydata(m, off, sizeof(uh), &uh);
 	if (((uh.uh_sport == htons(67) && uh.uh_dport == htons(68)) ||
@@ -426,6 +424,56 @@ rtwb_tx_spec_pkt(struct mbuf *m)
 		return BTC_PKT_DHCP;
 	return BTC_PKT_NONE;
 }
+
+/*
+ * rtw89_core_tx_btc_spec_pkt_notify: which of the frames coex is told
+ * about (BTC_PKT_*) a data frame, not yet encrypted, is. rtw89's DHCP
+ * frames are longer than 282 bytes, 802.11 header (and CCMP header)
+ * included; DHCP messages are at least 300 bytes of BOOTP alone.
+ */
+static int
+rtwb_tx_spec_pkt(struct mbuf *m)
+{
+	const struct ieee80211_frame *wh = mtod(m, struct ieee80211_frame *);
+	struct llc llc;
+	u_int off;
+
+	if ((wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) !=
+	    IEEE80211_FC0_TYPE_DATA ||
+	    (wh->i_fc[0] & IEEE80211_FC0_SUBTYPE_NODATA))
+		return BTC_PKT_NONE;
+	/* rtwb_tx_amsdu packs only BTC_PKT_NONE frames */
+	if (ieee80211_has_qos(wh) &&
+	    (ieee80211_get_qos(wh) & IEEE80211_QOS_AMSDU))
+		return BTC_PKT_NONE;
+	off = ieee80211_get_hdrlen(wh);
+	if (m->m_pkthdr.len < off + LLC_SNAPFRAMELEN)
+		return BTC_PKT_NONE;
+	m_copydata(m, off, LLC_SNAPFRAMELEN, &llc);
+	if (llc.llc_dsap != LLC_SNAP_LSAP || llc.llc_ssap != LLC_SNAP_LSAP ||
+	    llc.llc_control != LLC_UI)
+		return BTC_PKT_NONE;
+	return rtwb_tx_spec_pkt_type(m, ntohs(llc.llc_snap.ether_type),
+	    off + LLC_SNAPFRAMELEN, m->m_pkthdr.len);
+}
+
+/*
+ * The same for an Ethernet frame still in the send queue, as it would
+ * be once net80211 encapsulated it in a QoS data frame.
+ */
+static int
+rtwb_tx_spec_pkt_ether(struct mbuf *m)
+{
+	struct ether_header eh;
+
+	if (m->m_pkthdr.len < sizeof(eh))
+		return BTC_PKT_NONE;
+	m_copydata(m, 0, sizeof(eh), &eh);
+	return rtwb_tx_spec_pkt_type(m, ntohs(eh.ether_type), sizeof(eh),
+	    m->m_pkthdr.len - sizeof(eh) + sizeof(struct ieee80211_qosframe) +
+	    LLC_SNAPFRAMELEN);
+}
+
 
 /*
  * The CCMP header of a frame the hardware encrypts, which mac80211
@@ -459,6 +507,261 @@ rtwb_tx_ccmp_encap(struct mbuf *m, struct ieee80211_key *k)
 }
 
 /*
+ * rtw89_core_tx_update_he_qos_htc: a QoS data frame to an HE AP carries
+ * an HE HT Control field, the CAS A-Control (or htc_template), whose
+ * buffer status report the hardware fills in (a_ctrl_bsr), so the AP
+ * schedules our uplink in its trigger frames. Not for frames coex
+ * watches (DHCP, ARP, EAPOL, ICMP: AP interoperability issues), nor at
+ * rates the firmware might drop to legacy for. The field goes after
+ * the QoS Control field, before the CCMP header if any; the CCMP AAD
+ * leaves out both it and the Order bit, so the hardware-built MIC and
+ * the PN are unaffected. Frames net80211 encrypts are left alone.
+ */
+static struct mbuf *
+rtwb_tx_he_qos_htc(struct rtwb_softc *sc, struct mbuf *m, int pkt, int swenc)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct rtwb_sta *sta = &sc->sc_sta;
+	struct ieee80211_frame *wh = mtod(m, struct ieee80211_frame *);
+	struct mbuf *n;
+	uint8_t *qos;
+	uint32_t htc;
+	int off;
+
+	if (pkt != BTC_PKT_NONE || swenc || !sta->he ||
+	    ic->ic_opmode != IEEE80211_M_STA ||
+	    sta->ra_report.might_fallback_legacy ||
+	    (wh->i_fc[0] & (IEEE80211_FC0_TYPE_MASK |
+	    IEEE80211_FC0_SUBTYPE_MASK)) !=
+	    (IEEE80211_FC0_TYPE_DATA | IEEE80211_FC0_SUBTYPE_QOS) ||
+	    ieee80211_has_htc(wh))
+		return m;
+
+	n = m_makespace(m, ieee80211_get_hdrlen(wh), RTWB_HT_CTL_LEN,
+	    &off);
+	if (n == NULL) {
+		m_freem(m);
+		return NULL;
+	}
+	htc = sta->htc_template ? sta->htc_template :
+	    htole32(FIELD_PREP(RTW89_HTC_MASK_VARIANT, RTW89_HTC_VARIANT_HE) |
+	    FIELD_PREP(RTW89_HTC_MASK_CTL_ID, RTW89_HTC_VARIANT_HE_CID_CAS));
+	memcpy(mtod(n, uint8_t *) + off, &htc, sizeof(htc));
+
+	/* m_makespace leaves the header where it was */
+	wh = mtod(m, struct ieee80211_frame *);
+	qos = ieee80211_has_addr4(wh) ?
+	    ((struct ieee80211_qosframe_addr4 *)wh)->i_qos :
+	    ((struct ieee80211_qosframe *)wh)->i_qos;
+	qos[0] |= IEEE80211_QOS_EOSP;
+	wh->i_fc[1] |= IEEE80211_FC1_ORDER;
+	return m;
+}
+
+/*
+ * Whether ieee80211_classify would give an Ethernet frame the best effort
+ * user priority (0) without counting it against its video and voice
+ * rate limits: not VLAN tagged, and no DSCP that maps elsewhere.
+ */
+static int
+rtwb_tx_ether_is_be(struct mbuf *m)
+{
+	struct ether_header eh;
+	struct ip ip;
+	uint32_t flow;
+	uint8_t ds;
+
+	if (m->m_flags & M_VLANTAG)
+		return 0;
+	m_copydata(m, 0, sizeof(eh), &eh);
+	switch (ntohs(eh.ether_type)) {
+	case ETHERTYPE_IP:
+		if (m->m_pkthdr.len < sizeof(eh) + sizeof(ip))
+			return 0;
+		m_copydata(m, sizeof(eh), sizeof(ip), &ip);
+		if (ip.ip_v != 4)
+			return 1;
+		ds = ip.ip_tos;
+		break;
+	case ETHERTYPE_IPV6:
+		if (m->m_pkthdr.len < sizeof(eh) + sizeof(flow))
+			return 0;
+		m_copydata(m, sizeof(eh), sizeof(flow), &flow);
+		flow = ntohl(flow);
+		if ((flow >> 28) != 6)
+			return 1;
+		ds = (flow >> 20) & 0xff;
+		break;
+	default:
+		return 1;
+	}
+	switch (ds & 0xfc) {
+	case IPTOS_DSCP_CS7:
+	case IPTOS_DSCP_CS6:
+	case IPTOS_DSCP_EF:
+	case IPTOS_DSCP_VA:
+	case IPTOS_DSCP_CS5:
+	case IPTOS_DSCP_AF41:
+	case IPTOS_DSCP_AF42:
+	case IPTOS_DSCP_AF43:
+	case IPTOS_DSCP_CS4:
+	case IPTOS_DSCP_AF31:
+	case IPTOS_DSCP_AF32:
+	case IPTOS_DSCP_AF33:
+	case IPTOS_DSCP_CS3:
+	case IPTOS_DSCP_CS1:
+		return 0;
+	default:
+		return 1;
+	}
+}
+
+/*
+ * Whether rtwb_tx_amsdu may pack Ethernet frame `m' behind a head frame
+ * to `da'.
+ */
+static int
+rtwb_tx_amsdu_follower(struct mbuf *m, const uint8_t *da)
+{
+	struct ether_header eh;
+
+	if (m->m_pkthdr.len < sizeof(eh))
+		return 0;
+	m_copydata(m, 0, sizeof(eh), &eh);
+	return memcmp(eh.ether_dhost, da, ETHER_ADDR_LEN) == 0 &&
+	    rtwb_tx_ether_is_be(m) &&
+	    rtwb_tx_spec_pkt_ether(m) == BTC_PKT_NONE;
+}
+
+/*
+ * mac80211's TX A-MSDU (ieee80211_amsdu_aggregate, for rtw89's
+ * IEEE80211_HW_TX_AMSDU), which net80211 has no counterpart of: frames
+ * waiting in the send queue behind `m', a best effort QoS data frame of
+ * an agreement that allows A-MSDUs, go out in one MPDU with it. As in
+ * mac80211, the A-MSDU stays within the AP's MPDU size, the rate's
+ * limit (rtwb_phy_max_amsdu_len, up to the chip's 5000 bytes) and the
+ * AP's subframe limit. Frames coex is told about stay single, so its
+ * view of DHCP, ARP, EAPOL and ICMP is rtw89's, and only frames the
+ * hardware encrypts are packed. Where mac80211 packs frames of one flow,
+ * here any best effort frames to the head's (unicast) destination go
+ * together. Each subframe is the MSDU's Ethernet addresses and length,
+ * then its LLC header and payload, padded to 4 bytes. Without A-MSDUs, a TCP ACK costs a whole MPDU of the 64 in an
+ * A-MPDU (net80211's TX Block Ack window); with them, a download's ACKs
+ * no longer overflow the send queue, and an upload's A-MPDUs carry three
+ * times the data.
+ */
+static struct mbuf *
+rtwb_tx_amsdu(struct rtwb_softc *sc, struct mbuf *m, struct ieee80211_node *ni)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct ifnet *ifp = &ic->ic_if;
+	struct rtwb_sta *sta = &sc->sc_sta;
+	struct ieee80211_qosframe *qwh = mtod(m, struct ieee80211_qosframe *);
+	const u_int hdrlen = sizeof(*qwh);
+	struct mbuf_list ml = MBUF_LIST_INITIALIZER();
+	struct mbuf *a, *n;
+	struct ether_header eh;
+	struct llc *llc;
+	uint8_t *p;
+	u_int maxlen, len, sublen, pad, nsub;
+
+	/* Before the first RA report, the chip's limit. */
+	maxlen = MIN(sta->max_amsdu_len, sta->max_rc_amsdu_len ?
+	    sta->max_rc_amsdu_len : RTWB_MAX_AMSDU_LIMIT);
+	if (ic->ic_opmode != IEEE80211_M_STA || ni != ic->ic_bss ||
+	    maxlen <= m->m_pkthdr.len + ETHER_HDR_LEN ||
+	    ifq_empty(&ifp->if_snd) || m->m_len < hdrlen ||
+	    (qwh->i_fc[0] & (IEEE80211_FC0_TYPE_MASK |
+	    IEEE80211_FC0_SUBTYPE_MASK)) !=
+	    (IEEE80211_FC0_TYPE_DATA | IEEE80211_FC0_SUBTYPE_QOS) ||
+	    (qwh->i_fc[1] & IEEE80211_FC1_DIR_MASK) != IEEE80211_FC1_DIR_TODS ||
+	    IEEE80211_IS_MULTICAST(qwh->i_addr3) ||
+	    (qwh->i_qos[0] & IEEE80211_QOS_TID) != 0 ||
+	    ni->ni_tx_ba[0].ba_state != IEEE80211_BA_AGREED ||
+	    !(sta->amsdu_tidmask & 1) ||
+	    rtwb_tx_spec_pkt(m) != BTC_PKT_NONE)
+		return m;
+	if ((qwh->i_fc[1] & IEEE80211_FC1_PROTECTED) &&
+	    rtwb_cam_hw_key(sc, ieee80211_get_txkey(ic,
+	    (struct ieee80211_frame *)qwh, ni)) == NULL)
+		return m;
+
+	/*
+	 * Room for the CCMP header and HT Control field, which
+	 * m_makespace then makes by moving the 802.11 header forward.
+	 */
+	a = MCLGETL(NULL, M_DONTWAIT, RTWB_AMSDU_HEADROOM + maxlen);
+	if (a == NULL)
+		return m;
+
+	/* The head frame's subframe: header, LLC and payload. */
+	len = m->m_pkthdr.len + ETHER_HDR_LEN;
+	for (nsub = 1; sta->max_amsdu_subframes == 0 ||
+	    nsub < sta->max_amsdu_subframes; nsub++) {
+		if ((n = ifq_deq_begin(&ifp->if_snd)) == NULL)
+			break;
+		sublen = n->m_pkthdr.len + LLC_SNAPFRAMELEN;
+		pad = -(len - hdrlen) & 3;
+		if (len + pad + sublen > maxlen ||
+		    !rtwb_tx_amsdu_follower(n, qwh->i_addr3)) {
+			ifq_deq_rollback(&ifp->if_snd, n);
+			break;
+		}
+		ifq_deq_commit(&ifp->if_snd, n);
+#if NBPFILTER > 0
+		if (ifp->if_bpf != NULL)
+			bpf_mtap(ifp->if_bpf, n, BPF_DIRECTION_OUT);
+#endif
+		ml_enqueue(&ml, n);
+		len += pad + sublen;
+	}
+	if (ml_empty(&ml)) {
+		m_freem(a);
+		return m;
+	}
+
+	a->m_data += RTWB_AMSDU_HEADROOM;
+	p = mtod(a, uint8_t *);
+	m_copydata(m, 0, hdrlen, p);
+	((struct ieee80211_qosframe *)p)->i_qos[0] |= IEEE80211_QOS_AMSDU;
+	p += hdrlen;
+	/* to the DS: i_addr2 is the source, i_addr3 the destination */
+	memcpy(eh.ether_dhost, qwh->i_addr3, ETHER_ADDR_LEN);
+	memcpy(eh.ether_shost, qwh->i_addr2, ETHER_ADDR_LEN);
+	eh.ether_type = htons(m->m_pkthdr.len - hdrlen);
+	memcpy(p, &eh, sizeof(eh));
+	m_copydata(m, hdrlen, m->m_pkthdr.len - hdrlen, p + sizeof(eh));
+	p += sizeof(eh) + m->m_pkthdr.len - hdrlen;
+	while ((n = ml_dequeue(&ml)) != NULL) {
+		pad = -(p - mtod(a, uint8_t *) - hdrlen) & 3;
+		memset(p, 0, pad);
+		p += pad;
+		m_copydata(n, 0, sizeof(eh), &eh);
+		llc = (struct llc *)(p + sizeof(eh));
+		llc->llc_dsap = llc->llc_ssap = LLC_SNAP_LSAP;
+		llc->llc_control = LLC_UI;
+		llc->llc_snap.org_code[0] = 0;
+		llc->llc_snap.org_code[1] = 0;
+		llc->llc_snap.org_code[2] = 0;
+		llc->llc_snap.ether_type = eh.ether_type;
+		eh.ether_type = htons(n->m_pkthdr.len - ETHER_HDR_LEN +
+		    LLC_SNAPFRAMELEN);
+		memcpy(p, &eh, sizeof(eh));
+		p += sizeof(eh) + LLC_SNAPFRAMELEN;
+		m_copydata(n, ETHER_HDR_LEN, n->m_pkthdr.len - ETHER_HDR_LEN,
+		    p);
+		p += n->m_pkthdr.len - ETHER_HDR_LEN;
+		m_freem(n);
+	}
+	a->m_len = a->m_pkthdr.len = p - mtod(a, uint8_t *);
+	KASSERT(a->m_len == len);
+	m_freem(m);
+	sc->sc_stats.tx_amsdu++;
+	sc->sc_stats.tx_amsdu_msdu += nsub;
+	return a;
+}
+
+/*
  * rtw89_core_tx_write and rtw89_core_tx_kick_off: queue one frame,
  * protected frames encrypted first, by the hardware if their key is in
  * the security CAM (data frames only), else by net80211. Consumes `m'
@@ -473,7 +776,7 @@ rtwb_tx(struct rtwb_softc *sc, struct mbuf *m, struct ieee80211_node *ni)
 	struct rtwb_tx_desc_info desc;
 	struct ieee80211_key *k;
 	const struct rtwb_key *key = NULL;
-	int pkt, error;
+	int pkt, swenc = 0, error;
 
 	pkt = rtwb_tx_spec_pkt(m);
 	rtwb_coex_ntfy_tx_packet(sc, pkt);
@@ -488,10 +791,13 @@ rtwb_tx(struct rtwb_softc *sc, struct mbuf *m, struct ieee80211_node *ni)
 		} else {
 			m = ieee80211_encrypt(ic, m, k);
 			sc->sc_stats.tx_swenc++;
+			swenc = 1;
 		}
 		if (m == NULL)
 			return ENOBUFS;
 	}
+	if ((m = rtwb_tx_he_qos_htc(sc, m, pkt, swenc)) == NULL)
+		return ENOBUFS;
 
 	rtwb_traffic_stats_accu(sc, m, 1);
 	/* rtw89_core_tx_wake: the 8852B wakes for MGMT frames only. */
@@ -591,6 +897,7 @@ rtwb_start(struct ifnet *ifp)
 			ifp->if_oerrors++;
 			continue;
 		}
+		m = rtwb_tx_amsdu(sc, m, ni);
 sendit:
 #if NBPFILTER > 0
 		if (ic->ic_rawbpf != NULL)

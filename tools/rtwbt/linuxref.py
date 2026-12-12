@@ -175,65 +175,129 @@ ip link set wlan0 down
 sleep 1
 """ + FTRACE_DUMP
 
-# Default script: bring-up, scan, connect to the campus network, DHCP,
-# ping, disconnect, down; with firmware messages and TX descriptors. The
-# stages match `./t boot --connect`.
-SCRIPT = FTRACE_SETUP + r"""
+# Joining a test network (config.Network), as shell functions:
+#   pick    scan; the network's strongest BSS (5 GHz only if only_5ghz,
+#           as `./t boot' picks it) in $FREQ/$BSS
+#   join    associate with it: iw for an open network; wpa_supplicant
+#           with /etc/wpa.conf (wpa_conf; the BSSID is filled in here)
+#   rejoin  after a resume: cfg80211 disconnects on a suspend without
+#           WoWLAN; for an open network join again, else wait until
+#           wpa_supplicant has reconnected by itself
+#   dhcp, leave
+NET_FUNCS = r"""
+SSID=@SSID@
+MINF=@MINF@
+WPA=@WPA@
+pick() {
+	iw dev wlan0 scan > /tmp/scan
+	awk '/^BSS/ {b=substr($2,1,17)} /freq:/ {f=int($2)} /signal:/ {s=$2}
+	    /^\tSSID: / {sub(/^\tSSID: /, ""); print "RTWB:   " b, f, s, $0}' \
+	    /tmp/scan | head -60
+	set -- $(awk -v ssid="$SSID" -v minf=$MINF '
+	    /^BSS/ {b=substr($2,1,17)} /freq:/ {f=int($2)} /signal:/ {s=$2}
+	    /^\tSSID: / {x=$0; sub(/^\tSSID: /, "", x); if (x == ssid && f > minf) print s, f, b}' \
+	    /tmp/scan | sort -rn | head -1)
+	echo "RTWB: best $*"
+	FREQ=$2 BSS=$3
+	[ -n "$BSS" ]
+}
+wpa_connected() {
+	i=0
+	until [ $(grep -c CTRL-EVENT-CONNECTED /tmp/wpa.log) -ge $1 ] || [ $i -ge 40 ]; do
+		sleep 1; i=$((i+1))
+	done
+	grep -E 'CTRL-EVENT|WPA:' /tmp/wpa.log | sed 's/^/RTWB: wpa: /'
+	[ $i -lt 40 ]
+}
+join() {
+	if [ $WPA = 0 ]; then
+		iw dev wlan0 connect -w "$SSID" $FREQ $BSS
+	else
+		sed "s/^#BSSID\$/	bssid=$BSS/" /etc/wpa.conf > /tmp/wpa.conf
+		wpa_supplicant -D nl80211 -i wlan0 -c /tmp/wpa.conf > /tmp/wpa.log 2>&1 &
+		wpa_connected 1
+	fi
+}
+rejoin() {
+	if [ $WPA = 0 ]; then
+		pick && join
+	else
+		wpa_connected 2
+	fi
+}
+dhcp() {
+	udhcpc -i wlan0 -n -q -t 10 -s /usr/share/udhcpc/default.script
+}
+leave() {
+	if [ $WPA = 0 ]; then
+		iw dev wlan0 disconnect
+		sleep 1
+	else
+		killall wpa_supplicant
+		sleep 2
+	fi
+}
+"""
+
+
+def _shq(s):
+    return "'" + s.replace("'", "'\\''") + "'"
+
+
+def net_funcs(net):
+    return (NET_FUNCS.replace("@SSID@", _shq(net.ssid))
+            .replace("@MINF@", "5000" if net.only_5ghz else "0")
+            .replace("@WPA@", "1" if net.wpa else "0"))
+
+
+# Connect: bring-up, scan, connect, DHCP, ping, disconnect, down; with
+# firmware messages and TX descriptors. The stages match
+# `./t boot --connect'.
+CONNECT_BODY = r"""
 mark up
 ip link set wlan0 up
 sleep 1
 mark scan
-iw dev wlan0 scan > /tmp/scan
-grep -E '^BSS|SSID:|freq:|signal:' /tmp/scan | head -80
-# Strongest 5 GHz BSS of the campus network.
-set -- $(awk '/^BSS/ {b=substr($2,1,17)} /freq:/ {f=int($2)}
-    /signal:/ {s=$2} /SSID: Stanford$/ && f > 5000 {print s, f, b}' /tmp/scan |
-    sort -rn | head -1)
-echo "RTWB: best $*"
+pick
 mark connect
-iw dev wlan0 connect -w Stanford $2 $3
+join
 iw dev wlan0 link
 mark dhcp
-udhcpc -i wlan0 -n -q -t 10 -s /usr/share/udhcpc/default.script
+dhcp
 mark ping
-ping -c 20 -W 2 1.1.1.1
+ping -c @PINGS@ -W 2 1.1.1.1
 iw dev wlan0 link
 iw dev wlan0 station dump
 mark disconnect
-iw dev wlan0 disconnect
-sleep 1
+leave
 mark down
 ip link set wlan0 down
 sleep 1
-""" + FTRACE_DUMP
+"""
+
+
+def connect_script(net):
+    return (FTRACE_SETUP + net_funcs(net) +
+            CONNECT_BODY.replace("@PINGS@", str(net.pings)) + FTRACE_DUMP)
+
 
 # Suspend/resume (ACPI S3) with a connection, as `./t boot --suspend':
-# connect to the campus network, ping, suspend to RAM ("deep", which
-# the VM offers with Qemu's s3; the host wakes it over QMP), then
-# reconnect (cfg80211 disconnects on a suspend without WoWLAN), ping,
-# disconnect, down. Stages are marked in the MMIO trace.
-SUSPEND_SCRIPT = r"""
+# connect, ping, suspend to RAM ("deep", which the VM offers with Qemu's
+# s3; the host wakes it over QMP), reconnect, ping, disconnect, down.
+# Stages are marked in the MMIO trace.
+SUSPEND_BODY = r"""
 mark() {
 	echo "RTWB-STAGE $1"
 	dd if=/sys/bus/pci/devices/0000:01:00.0/config of=/dev/null bs=1 skip=3 \
 	    count=1 2>/dev/null
 }
-connect() {
-	iw dev wlan0 scan > /tmp/scan
-	set -- $(awk '/^BSS/ {b=substr($2,1,17)} /freq:/ {f=int($2)}
-	    /signal:/ {s=$2} /SSID: Stanford$/ && f > 5000 {print s, f, b}' /tmp/scan |
-	    sort -rn | head -1)
-	echo "RTWB: best $*"
-	iw dev wlan0 connect -w Stanford $2 $3
-	udhcpc -i wlan0 -n -q -t 10 -s /usr/share/udhcpc/default.script
-}
 mark up
 ip link set wlan0 up
 sleep 1
 mark connect
-connect
+pick && join && dhcp
 mark ping
-ping -c 10 -W 2 1.1.1.1
+ping -c @PINGS@ -W 2 1.1.1.1
 echo "RTWB: mem_sleep $(cat /sys/power/mem_sleep)"
 echo deep > /sys/power/mem_sleep
 mark suspend
@@ -241,50 +305,19 @@ echo mem > /sys/power/state
 mark resumed
 iw dev wlan0 link
 mark reconnect
-connect
+rejoin && dhcp
 mark "ping after"
-ping -c 10 -W 2 1.1.1.1
+ping -c @PINGS@ -W 2 1.1.1.1
 mark disconnect
-iw dev wlan0 disconnect
-sleep 1
+leave
 mark down
 ip link set wlan0 down
 sleep 1
 """
 
-# WPA2-PSK (CCMP, no management frame protection) to the phone hotspot,
-# with the same stages as `./t boot --connect N --wpa`: wpa_supplicant
-# joins, DHCP, 5 pings (the hotspot uses the user's data plan), then
-# disconnect. /etc/wpa.conf (with the passphrase) is only in the
-# initramfs, which build_initramfs keeps private.
-WPA_SCRIPT = FTRACE_SETUP + r"""
-mark up
-ip link set wlan0 up
-sleep 1
-mark scan
-iw dev wlan0 scan > /tmp/scan
-awk '/^BSS/ {b=substr($2,1,17)} /freq:/ {f=int($2)} /signal:/ {s=$2}
-    /SSID:/ {sub(/^[ \t]*SSID: /, ""); print "RTWB:   " b, f, s, $0}' /tmp/scan
-mark connect
-wpa_supplicant -D nl80211 -i wlan0 -c /etc/wpa.conf > /tmp/wpa.log 2>&1 &
-i=0
-until grep -q CTRL-EVENT-CONNECTED /tmp/wpa.log || [ $i -ge 40 ]; do
-	sleep 1; i=$((i+1))
-done
-grep -E 'CTRL-EVENT|WPA:' /tmp/wpa.log | sed 's/^/RTWB: wpa: /'
-iw dev wlan0 link
-mark dhcp
-udhcpc -i wlan0 -n -q -t 10 -s /usr/share/udhcpc/default.script
-mark ping
-ping -c 5 -W 2 1.1.1.1
-iw dev wlan0 station dump
-mark disconnect
-killall wpa_supplicant
-sleep 2
-mark down
-ip link set wlan0 down
-sleep 1
-""" + FTRACE_DUMP
+
+def suspend_script(net):
+    return net_funcs(net) + SUSPEND_BODY.replace("@PINGS@", str(min(net.pings, 10)))
 
 
 def wpa_conf(ssid, psk, pmf=False, sae=False):
@@ -292,7 +325,8 @@ def wpa_conf(ssid, psk, pmf=False, sae=False):
     protection off, or with `pmf' used if the AP can (as net80211 does
     with IEEE80211_C_MFP), which brings in the SHA256 PSK AKM; or with
     `sae', WPA3-SAE with hash-to-element only (sae_pwe 1, as OpenBSD's
-    `wpaprotos wpa3') and PMF required."""
+    `wpaprotos wpa3') and PMF required. The `#BSSID' line is replaced by
+    the chosen BSS (NET_FUNCS's join)."""
     def q(s):
         if '"' in s or "\n" in s:
             raise SystemExit("unsupported character in SSID or passphrase")
@@ -307,22 +341,17 @@ def wpa_conf(ssid, psk, pmf=False, sae=False):
             f"network={{\n\tssid={q(ssid)}\n\tpsk={q(psk)}\n"
             f"\tkey_mgmt={akm}\n"
             "\tproto=RSN\n\tpairwise=CCMP\n\tgroup=CCMP\n"
-            f"\tieee80211w={mfp}\n\tscan_ssid=0\n}}\n")
+            f"\tieee80211w={mfp}\n\tscan_ssid=0\n#BSSID\n}}\n")
 
 
-# Throughput benchmark (see bench.py): join as SCRIPT does, start the
-# listeners, report the address, wait for the host to say "done" on the
-# console, report the link. No ftrace, and the VM runs untraced.
+# Throughput benchmark (see bench.py): join as the connect script does,
+# start the listeners, report the address, wait for the host to say
+# "done" on the console, report the link. No ftrace, and the VM runs
+# untraced.
 BENCH_JOIN = r"""
 ip link set wlan0 up
 sleep 1
-iw dev wlan0 scan > /tmp/scan
-set -- $(awk '/^BSS/ {b=substr($2,1,17)} /freq:/ {f=int($2)}
-    /signal:/ {s=$2} /SSID: Stanford$/ && f > 5000 {print s, f, b}' /tmp/scan |
-    sort -rn | head -1)
-echo "RTWB: best $*"
-iw dev wlan0 connect -w Stanford $2 $3
-udhcpc -i wlan0 -n -q -t 10 -s /usr/share/udhcpc/default.script
+pick && join && dhcp
 ip=$(ip -4 addr show wlan0 | awk '/inet /{sub("/.*", "", $2); print $2}')
 """
 
@@ -335,13 +364,14 @@ else
 	echo "RTWB-BENCH failed"
 fi
 iw dev wlan0 station dump
-iw dev wlan0 disconnect
+leave
 ip link set wlan0 down
 """
 
 
-def bench_script(listeners):
-    return BENCH_JOIN + "[ -n \"$ip\" ] && {\n" + listeners + "}\n" + BENCH_DONE
+def bench_script(net, listeners):
+    return (net_funcs(net) + BENCH_JOIN + "[ -n \"$ip\" ] && {\n" +
+            listeners + "}\n" + BENCH_DONE)
 
 
 MODULES = ["af_packet", "rtw89_8852be"]
@@ -385,7 +415,7 @@ def _btf_offsets():
             "@DESCLEN@": desc_size}
 
 
-def build_initramfs(script=SCRIPT, bins=(), files=None, modules=()):
+def build_initramfs(script="", bins=(), files=None, modules=()):
     """The reference VM's initramfs: busybox, iw and `bins', the rtw89
     modules and firmware, the init and `script'. `files' maps paths in
     the image to contents; with any, the image is readable only by the
@@ -446,8 +476,9 @@ def build_initramfs(script=SCRIPT, bins=(), files=None, modules=()):
     return img
 
 
-# Hotspot throughput (bench.hotspot_script): join as WPA_SCRIPT does, run
-# the guest-initiated transfers, report the link. No ftrace, untraced.
+# Hotspot throughput (bench.hotspot_script): wpa_supplicant joins any BSS
+# of the hotspot; run the guest-initiated transfers, report the link. No
+# ftrace, untraced.
 HOTSPOT_BENCH = r"""
 ip link set wlan0 up
 sleep 1

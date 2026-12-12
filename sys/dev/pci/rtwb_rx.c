@@ -936,6 +936,39 @@ rtwb_rx_stats_frame(struct rtwb_softc *sc, const struct rtwb_rx_phy_ppdu *phy,
 }
 
 /*
+ * A QoS data frame of a TID with an RX Block Ack agreement whose ack
+ * policy is 0b10 (802.11ax HTP Ack: an HE AP's DL MU frames, acknowledged
+ * in a trigger-based PPDU) is part of the agreement, and mac80211 reorders
+ * it (ieee80211_rx_reorder_ampdu skips only No Ack). net80211 reorders
+ * only Normal Ack and Block Ack frames and passes these up at once, ahead
+ * of frames still held for reordering, which its replay check then drops
+ * (seen with a NETGEAR HE AP: bursts of tens of frames per second lost).
+ * So such frames are given the Normal Ack policy before net80211 sees
+ * them. The acknowledgment is the hardware's, sent already, and the ack
+ * policy is not part of the CCMP AAD.
+ */
+static void
+rtwb_rx_htp_ack(struct ieee80211com *ic, struct ieee80211_node *ni,
+    struct mbuf *m)
+{
+	struct ieee80211_frame *wh = mtod(m, struct ieee80211_frame *);
+	uint8_t *qos;
+
+	if (ni != ic->ic_bss ||
+	    (wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) != IEEE80211_FC0_TYPE_DATA ||
+	    !ieee80211_has_qos(wh) || m->m_len < ieee80211_get_hdrlen(wh))
+		return;
+	qos = ieee80211_has_addr4(wh) ?
+	    ((struct ieee80211_qosframe_addr4 *)wh)->i_qos :
+	    ((struct ieee80211_qosframe *)wh)->i_qos;
+	if ((qos[0] & IEEE80211_QOS_ACK_POLICY_MASK) ==
+	    IEEE80211_QOS_ACK_POLICY_NOEXPLACK &&
+	    ni->ni_rx_ba[qos[0] & IEEE80211_QOS_TID].ba_state ==
+	    IEEE80211_BA_AGREED)
+		qos[0] &= ~IEEE80211_QOS_ACK_POLICY_MASK;
+}
+
+/*
  * rtw89_core_rx_to_mac80211, with the part of mac80211 that applies:
  * drop frames with a rate it rejects, strip the FCS (rtw89 sets
  * RX_INCLUDES_FCS), tap, and pass the frame to net80211. rxi_rssi is the
@@ -1006,6 +1039,7 @@ rtwb_rx_to_mac80211(struct rtwb_softc *sc, const struct rtwb_rx_phy_ppdu *phy,
 
 	wh = mtod(m, struct ieee80211_frame *);
 	ni = ieee80211_find_rxnode(ic, wh);
+	rtwb_rx_htp_ack(ic, ni, m);
 	ieee80211_inputm(ifp, m, ni, &rxi, &sc->sc_rxinfo->ml);
 	ieee80211_release_node(ic, ni);
 }
@@ -1185,6 +1219,8 @@ rtwb_rx(struct rtwb_softc *sc, struct rtwb_rx_desc_info *desc,
 	 * mac80211 drops (FCSFAIL is not enabled).
 	 */
 	if (desc->icv_err || desc->crc32_err || !rtwb_rx_len_ok(m)) {
+		if (desc->icv_err || desc->crc32_err)
+			sc->sc_stats.rx_crc++;
 		sc->sc_ic.ic_if.if_ierrors++;
 		m_freem(m);
 		return;
@@ -1195,6 +1231,7 @@ rtwb_rx(struct rtwb_softc *sc, struct rtwb_rx_desc_info *desc,
 	rtwb_rx_stats(sc, desc);
 
 	if (!rtwb_rx_pn_valid(sc, desc, m)) {
+		sc->sc_stats.rx_pn_drop++;
 		m_freem(m);
 		return;
 	}

@@ -52,17 +52,60 @@ TEST_SSH_PORT = 2202
 # Address the guest uses to reach the harness' HTTP server (slirp guestfwd).
 GUEST_HTTP_ADDR = "10.0.2.100"
 
-# The WPA2/WPA3 test network: the user's phone hotspot (only visible while
-# its Personal Hotspot screen is open; traffic goes over their data plan,
-# so tests over it stay tiny). The passphrase lives only in this file
-# (gitignored, mode 600) and must never be printed, logged or committed.
-HOTSPOT_SSID = "Pranav Phone"
-HOTSPOT_PSK_FILE = os.path.join(VM, "secrets", "hotspot-psk")
+# The networks the tests join. RTWB_NET picks the default one for
+# `./t boot --connect', `--suspend', `trace-linux' and `bench' (`--net'
+# overrides it): "stanford" on campus, "home" at home. WPA passphrases
+# live only in vm/secrets/ (gitignored, mode 600) and must never be
+# printed, logged or committed.
+SECRETS = os.path.join(VM, "secrets")
 
 
-def hotspot_psk():
-    with open(HOTSPOT_PSK_FILE) as f:
-        psk = f.read().strip()
-    if not 8 <= len(psk) <= 63:
-        raise SystemExit(f"{HOTSPOT_PSK_FILE}: not a WPA passphrase")
-    return psk
+class Network:
+    """A test network: its SSID, its passphrase file (None: open), whether
+    only its 5 GHz BSSs count, how many pings a connect test sends over
+    it, whether the host can reach a guest on it from its ethernet (the
+    LAN benchmark; else only small guest-initiated transfers), and
+    whether its WPA3 offers SAE hash-to-element (an RSNX element), the
+    only SAE OpenBSD's net80211 implements."""
+
+    def __init__(self, name, ssid, psk_file, only_5ghz, pings, lan_bench,
+                 sae_h2e=False):
+        self.name, self.ssid, self.only_5ghz, self.pings, self.lan_bench = \
+            name, ssid, only_5ghz, pings, lan_bench
+        self.sae_h2e = sae_h2e
+        self.psk_file = psk_file and os.path.join(SECRETS, psk_file)
+
+    @property
+    def wpa(self):
+        return self.psk_file is not None
+
+    def psk(self):
+        try:
+            with open(self.psk_file) as f:
+                psk = f.read().strip()
+        except FileNotFoundError:
+            raise SystemExit(f"{self.psk_file} is missing; see TESTING.md")
+        if not 8 <= len(psk) <= 63:
+            raise SystemExit(f"{self.psk_file}: not a WPA passphrase")
+        return psk
+
+
+NETWORKS = {n.name: n for n in [
+    # Campus: open, 5 GHz ch36 at 20 MHz, VHT. Shared, so benchmarks
+    # there stay light.
+    Network("stanford", "Stanford", None, only_5ghz=True, pings=20,
+            lan_bench=True),
+    # The user's home router: WPA2/WPA3 transition (MFP capable), HE,
+    # 5 GHz ch157 at 80 MHz. The host's ethernet is on the same LAN. Its
+    # SAE is hunting-and-pecking only (no RSNX), so no WPA3 for OpenBSD.
+    Network("home", "NETGEAR63", "home-psk", only_5ghz=True, pings=20,
+            lan_bench=True),
+    # The user's phone hotspot (only visible while its Personal Hotspot
+    # screen is open; traffic goes over their data plan, so tests over it
+    # stay tiny).
+    Network("hotspot", "Pranav Phone", "hotspot-psk", only_5ghz=False,
+            pings=5, lan_bench=False, sae_h2e=True),
+]}
+NET = os.environ.get("RTWB_NET", "stanford")
+if NET not in NETWORKS:
+    raise SystemExit(f"RTWB_NET={NET}: not one of {', '.join(NETWORKS)}")
