@@ -483,7 +483,7 @@ def suspend_test(t, cycles, net, wpa3=False):
     return ok
 
 
-def bench_obsd(net, verbose=False, cpu=False):
+def bench_obsd(net, verbose=False, cpu=False, udp=False):
     """One benchmark run on OpenBSD/rtwb: boot, join, start the guest's
     listeners, run the phases. Returns the phases, or None."""
     with testvm.TestVM(echo=verbose) as t:
@@ -512,6 +512,11 @@ def bench_obsd(net, verbose=False, cpu=False):
                  "</dev/null >/dev/null 2>&1")
         time.sleep(1)
         res = bench.run(ip)
+        if udp:
+            per = bench.udp_upload(t.sh, ip)
+            mean = sum(per) / len(per) if per else 0.0
+            print(f"   udp up: {mean:.1f} Mbps  [{' '.join(f'{x:.0f}' for x in per)}]"
+                  " (guest Ofail counts its send-queue overflows)")
         t.sh("netstat -W rtwb0 > /tmp/w.1; echo '   net80211 counters changed:'; "
              "diff /tmp/w.0 /tmp/w.1 | sed -n 's/^> /     /p'; "
              "netstat -s -p tcp > /tmp/tcp.1; echo '   guest TCP counters changed:'; "
@@ -728,7 +733,8 @@ def cmd_bench(args):
     for rnd in range(1, args.rounds + 1):
         for side in order:
             print(f"== round {rnd}: {side} ({net.name})")
-            res = (bench_obsd(net, args.verbose, args.cpu) if side == "obsd"
+            res = (bench_obsd(net, args.verbose, args.cpu, args.udp)
+                   if side == "obsd"
                    else bench_linux(net, args.verbose))
             if res is None:
                 print("   run FAILED")
@@ -1055,6 +1061,9 @@ def main():
     bn.add_argument("--only", choices=["obsd", "linux"])
     bn.add_argument("--debug", action="store_true",
                     help="on the hotspot: rtwb's debug output on the console")
+    bn.add_argument("--udp", action="store_true",
+                    help="rtwb: after the TCP phases, 10 s of UDP from the "
+                         "guest at full speed (TX capacity without TCP)")
     bn.add_argument("--cpu", action="store_true",
                     help="rtwb: per-CPU load and busy kernel threads (top)")
     add_net(bn)

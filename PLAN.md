@@ -1122,9 +1122,31 @@ problem seen twice tonight):
 - The afternoon's A-MSDU kernel, re-run in the evening, uploads just as
   poorly (up x1 100), so this isn't from the later changes (MU EDCA,
   DCM, A-MSDU cap); MU EDCA on/off A/B showed no difference either.
-- During our single-stream upload: no send-queue drops, no retry-limit
-  failures and few TCP retransmissions, yet only ~8-11k packets/s go out
-  (afternoon ~35k). Not loss-limited; cause still open (next item in §8).
+- During our single-stream upload only ~8-11k packets/s go out
+  (afternoon ~35k), with 1-4 frames per phase lost at the retry limit
+  and few TCP retransmissions.
+
+Diagnosis (same evening):
+- UDP from the guest at full speed (`./t bench --udp`) reaches 600-700
+  Mbps on the host, Linux's TCP upload rate at the time, while a single
+  TCP stream in the same session gets 200-320. So the driver and the air
+  carry Linux-level upload; the single-stream limit is OpenBSD's TCP.
+- OpenBSD's TCP is NewReno and grows snd_cwnd per ACK, not per byte
+  acknowledged (tcp_input: maxseg per ACK in slow start, maxseg^2/cwnd
+  in congestion avoidance; no RFC 3465 byte counting). The host's GRO
+  acknowledges ~4-6 of our segments per ACK, so the window grows that
+  much slower, and each loss (a frame failing at the retry limit, 1-4
+  per 10 s) costs a halving that takes seconds to win back. In slow
+  single-stream runs ping under load stays ~10 ms: little is queued, the
+  sender is window-limited. Linux's CUBIC with byte counting is not.
+- Ruled out: the send queue. Its overflows are rare (the output failures
+  in the per-second counters are mostly the retry-limit drops, which the
+  driver also counts as output errors), and a 1024-packet if_snd instead
+  of 256 changed nothing measurable (A/B, two rounds each). tcp_output
+  does collapse cwnd to one segment on ENOBUFS, so an overflow would be
+  costly, but it is not what happens here.
+- Fixing it means changing OpenBSD's TCP, outside the driver, which the
+  user ruled out. Multiple streams are less affected (up x4 260-500).
 
 ## 8. Next
 
@@ -1135,10 +1157,8 @@ problem seen twice tonight):
    TX BA window stays.
 3. HE: done except two items not planned (see "HE").
 4. Single-stream upload under busy air (see "Evening re-measurement"):
-   ~150 Mbps against Linux's ~670 at the same time, without loss or
-   queue drops. Investigate in the driver (TX path pacing, ring and
-   release-report latency, per-TXOP aggregation) before blaming the
-   64-frame window.
+   diagnosed as OpenBSD TCP (per-ACK window growth, NewReno); the driver
+   carries 600-700 Mbps of UDP. Nothing left to do in the driver.
 5. Low value, not planned: the LED (laptops usually have none wired to the
    chip; it would mean GPIO writes for nothing visible), and cfg80211
    beacon hints (lift passive-scan flags where APs are seen; matters

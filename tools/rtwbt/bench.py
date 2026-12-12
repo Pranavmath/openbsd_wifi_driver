@@ -52,6 +52,59 @@ def _ports(i):
     return [BASE_PORT + 10 * i + j for j in range(PHASES[i][1])]
 
 
+UDP_PORT = 5390         # the host's port for udp_upload
+UDP_LEN = 1452          # UDP payload: one 1500-byte IP packet
+
+# Guest side of udp_upload: datagrams to the host as fast as Perl can send
+# them for DURATION seconds; send errors (a full send queue) are ignored.
+UDP_SENDER = """use IO::Socket::INET;
+my $s = IO::Socket::INET->new(PeerAddr => '%s:%d', Proto => 'udp') or die $!;
+my $d = 'x' x %d;
+my $e = time + %d;
+while (time < $e) { $s->send($d) for 1 .. 1000 }
+"""
+
+
+def udp_upload(sh, guest_ip):
+    """Guest-to-host UDP at full speed: the driver's TX capacity without
+    TCP's congestion control in the way. SH runs a guest shell command
+    (testvm.TestVM.sh). Returns the Mbps the host received, per second."""
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    probe.connect((guest_ip, 9))
+    host_ip = probe.getsockname()[0]
+    probe.close()
+    rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    rx.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8 << 20)
+    rx.bind((host_ip, UDP_PORT))
+    rx.settimeout(0.2)
+    stop, per_sec = threading.Event(), []
+
+    def receive():
+        n, t0 = 0, time.monotonic()
+        while not stop.is_set():
+            try:
+                n += len(rx.recv(65536))
+            except socket.timeout:
+                pass
+            now = time.monotonic()
+            if now - t0 >= 1:
+                per_sec.append(n * 8 / (now - t0) / 1e6)
+                n, t0 = 0, now
+
+    th = threading.Thread(target=receive)
+    th.start()
+    sh("cat > /tmp/udp.pl",
+       input=(UDP_SENDER % (host_ip, UDP_PORT, UDP_LEN, DURATION)).encode())
+    sh("route -T 1 exec perl /tmp/udp.pl", check=False,
+       timeout=DURATION + 30)
+    time.sleep(1)
+    stop.set()
+    th.join()
+    rx.close()
+    # The first and last seconds are partial.
+    return per_sec[1:-1]
+
+
 def listen_script(listen_down, listen_up):
     """Guest shell starting one single-connection listener per port of
     every phase, in the background. LISTEN_DOWN/LISTEN_UP are command

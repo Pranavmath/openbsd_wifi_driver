@@ -128,6 +128,7 @@ changed) and re-record the references.
     ./t boot --soak 20 --soak-quiet    # the same without net80211's debug
     ./t bench                          # A/B vs Linux; see PLAN.md M4
     ./t bench --full --rounds 2        # home LAN: 4 streams too
+    ./t bench --only obsd --udp        # also rtwb's UDP upload capacity
 
 `--soak` pings the gateway and 1.1.1.1 every 15 s. Each round the host
 also broadcasts three UDP datagrams on the LAN. The AP forwards them
