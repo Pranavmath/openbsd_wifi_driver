@@ -164,9 +164,14 @@ Format a stick as FAT32 if needed, mount it (here at /mnt/usb), and
 copy three things:
 
 - the kernel source tree;
+<<<<<<< HEAD
 - the stock Realtek firmware, decompressed but otherwise unmodified;
 - the ESP backup from step 1.
 
+=======
+- the stock Realtek firmware, decompressed but otherwise unmodified
+```
+>>>>>>> 5c86ae4de64f1cbad672c3fd94e0b3f43e9998ef
     tar -czf /mnt/usb/rtwb-sys.tar.gz -C ~/openbsd-src sys
     zstd -dc /lib/firmware/rtw89/rtw8852b_fw-2.bin.zst > /mnt/usb/rtw8852b_fw-2.bin
     sha256sum /mnt/usb/rtw8852b_fw-2.bin
@@ -174,6 +179,7 @@ copy three things:
     doas cp -r /root/esp-backup /mnt/usb/
     cp ~/openbsd_wifi_driver/INSTALL.md /mnt/usb/    # to read on OpenBSD
     umount /mnt/usb
+```
 
 Why the ESP backup goes on the stick: the OpenBSD installer writes its
 boot loader to the ESP. If OpenBSD can't mount the ESP, the installer
