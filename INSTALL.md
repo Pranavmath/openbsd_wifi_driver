@@ -168,10 +168,14 @@ copy three things:
 - the stock Realtek firmware, decompressed but otherwise unmodified;
 - the ESP backup from step 1.
 
+<<<<<<< HEAD
 =======
 - the stock Realtek firmware, decompressed but otherwise unmodified
 ```
 >>>>>>> 5c86ae4de64f1cbad672c3fd94e0b3f43e9998ef
+=======
+```
+>>>>>>> 6680a6480e4d633ffd778109b143b8351ab336f4
     tar -czf /mnt/usb/rtwb-sys.tar.gz -C ~/openbsd-src sys
     zstd -dc /lib/firmware/rtw89/rtw8852b_fw-2.bin.zst > /mnt/usb/rtw8852b_fw-2.bin
     sha256sum /mnt/usb/rtw8852b_fw-2.bin
