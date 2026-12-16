@@ -1,1 +1,1 @@
-# RTL8852BE OpenBSD Driver
+# RTL8852BE WiFi Chip OpenBSD Driver
